@@ -1,37 +1,12 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using ExamService.Domain;
 using ExamService.Models;
 using MongoDB.Driver;
 
 namespace ExamService.Services
 {
-    public interface IExamAnalyticsProvider
-    {
-        Task<ExamStatisticsDto> GetExamStatisticsAsync(Exam exam);
-        Task<PerformanceMetricsDto> GetPerformanceMetricsAsync(Exam exam);
-        Task<CompletionStatsDto> GetCompletionStatsAsync(Exam exam);
-        Task<QuestionAnalysisDto> GetQuestionAnalysisAsync(Exam exam);
-    }
-
-    public interface IExamQuestionAutomation
-    {
-        Task<ExamCsvImportResponse> ImportExamCsvAsync(
-            string csvContent,
-            string createdBy,
-            string? examId,
-            string? targetSectionTitle,
-            bool dryRun,
-            bool skipInvalidRows);
-
-        Task<AutoGenerateExamQuestionsResponse> SelectRandomBankQuestionsAsync(
-            AutoGenerateExamQuestionsRequest request);
-
-        Task BindExclusiveQuestionsAsync(IEnumerable<string> questionIds, string examId);
-
-        (byte[] Bytes, string ContentType, string FileName) GenerateExamSectionCsvTemplate();
-    }
-
     public class ExamManagementService
     {
         private readonly MongoDbService _mongoDb;
@@ -47,6 +22,11 @@ namespace ExamService.Services
             _analyticsProvider = analyticsProvider;
             _questionAutomation = questionAutomation;
         }
+
+        private static FilterDefinition<Exam> ExamKeyFilter(string examId) =>
+            Builders<Exam>.Filter.Or(
+                Builders<Exam>.Filter.Eq(e => e.ExamId, examId),
+                Builders<Exam>.Filter.Eq(e => e.Id, examId));
 
         private async Task<string> GenerateUniqueExamIdAsync()
         {
@@ -99,7 +79,7 @@ namespace ExamService.Services
                 DiscountPrice = Math.Max(0m, request.DiscountPrice),
                 AllowedStudents = (request.AllowedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList(),
                 BlockedStudents = (request.BlockedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList(),
-                InstructionsHtml = request.InstructionsHtml,
+                InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(request.InstructionsHtml),
                 CreatedBy = userId,
                 CreatedAt = DateTime.UtcNow,
                 Status = request.Status ?? ExamStatus.Draft,
@@ -166,6 +146,7 @@ namespace ExamService.Services
             updatedExam.BlockedStudents = (updatedExam.BlockedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
             updatedExam.Price = Math.Max(0m, updatedExam.Price);
             updatedExam.DiscountPrice = Math.Max(0m, updatedExam.DiscountPrice);
+            updatedExam.InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(updatedExam.InstructionsHtml);
             updatedExam.CreatedBy = existing.CreatedBy;
             updatedExam.CreatedAt = existing.CreatedAt;
             updatedExam.UpdatedAt = DateTime.UtcNow;
@@ -210,48 +191,63 @@ namespace ExamService.Services
             if (_questionAutomation == null)
                 throw new InvalidOperationException("Question bank automation service is not configured.");
 
+            Exam? targetExam = null;
+            if (attachToExam && !string.IsNullOrWhiteSpace(examId))
+            {
+                targetExam = await GetExamByIdAsync(examId);
+                if (targetExam == null)
+                {
+                    return new ExamCsvImportResponse
+                    {
+                        Message = "Target exam not found.",
+                        DryRun = dryRun,
+                        FailedCount = 1,
+                        Errors = new List<ExamCsvErrorDto>
+                        {
+                            new() { RowNumber = 0, Error = "Target exam does not exist." }
+                        }
+                    };
+                }
+            }
+
             var result = await _questionAutomation.ImportExamCsvAsync(
                 csvContent,
                 createdBy,
-                examId,
+                targetExam?.ExamId ?? examId,
                 targetSectionTitle,
                 dryRun,
                 skipInvalidRows);
 
-            if (attachToExam && !dryRun && !string.IsNullOrWhiteSpace(examId) && result.Sections.Count > 0)
+            if (attachToExam && !dryRun && targetExam != null && result.Sections.Count > 0)
             {
-                var exam = await GetExamByIdAsync(examId);
-                if (exam != null)
+                foreach (var importedSec in result.Sections)
                 {
-                    foreach (var importedSec in result.Sections)
+                    var existingSec = targetExam.Sections.FirstOrDefault(s =>
+                        s.Title.Trim().Equals(importedSec.SectionTitle.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (existingSec == null)
                     {
-                        var existingSec = exam.Sections.FirstOrDefault(s =>
-                            s.Title.Trim().Equals(importedSec.SectionTitle.Trim(), StringComparison.OrdinalIgnoreCase));
-                        if (existingSec == null)
+                        existingSec = new ExamSection
                         {
-                            existingSec = new ExamSection
-                            {
-                                Title = importedSec.SectionTitle.Trim(),
-                                OrderIndex = exam.Sections.Count,
-                                QuestionIds = new List<string>()
-                            };
-                            exam.Sections.Add(existingSec);
-                        }
-
-                        foreach (var qId in importedSec.QuestionIds)
-                        {
-                            if (!existingSec.QuestionIds.Contains(qId))
-                                existingSec.QuestionIds.Add(qId);
-                        }
+                            Title = importedSec.SectionTitle.Trim(),
+                            OrderIndex = targetExam.Sections.Count,
+                            QuestionIds = new List<string>()
+                        };
+                        targetExam.Sections.Add(existingSec);
                     }
 
-                    if (exam.TotalMarks <= 0)
-                        exam.TotalMarks = Math.Max(1, (int)Math.Round(result.Sections.Sum(s => s.TotalMarks)));
-
-                    exam.UpdatedAt = DateTime.UtcNow;
-                    await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
-                    await BindExamExclusiveQuestionsAsync(exam);
+                    foreach (var qId in importedSec.QuestionIds)
+                    {
+                        if (!existingSec.QuestionIds.Contains(qId))
+                            existingSec.QuestionIds.Add(qId);
+                    }
                 }
+
+                if (targetExam.TotalMarks <= 0)
+                    targetExam.TotalMarks = Math.Max(1, (int)Math.Round(result.Sections.Sum(s => s.TotalMarks)));
+
+                targetExam.UpdatedAt = DateTime.UtcNow;
+                await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == targetExam.Id, targetExam);
+                await BindExamExclusiveQuestionsAsync(targetExam);
             }
 
             return result;
@@ -269,6 +265,9 @@ namespace ExamService.Services
             AutoCreateExamRequest request,
             string createdBy)
         {
+            if (request.DiscountPrice > 0 && request.DiscountPrice > request.Price)
+                return (false, "Discount price cannot exceed regular price.", null, new AutoGenerateExamQuestionsResponse());
+
             var generation = await AutoGenerateQuestionsAsync(request);
             if (!generation.Success || generation.TotalQuestions == 0)
                 return (false, generation.Message, null, generation);
@@ -282,6 +281,10 @@ namespace ExamService.Services
 
             int totalMarks = Math.Max(1, (int)Math.Round(generation.TotalMarks));
             int passingMarks = request.PassingMarks ?? Math.Max(1, (int)Math.Ceiling(totalMarks * 0.4));
+            var (validRules, ruleError) = ExamDomainRules.ValidateScheduleAndPricing(
+                null, null, totalMarks, Math.Max(0, passingMarks), Math.Max(0m, request.Price), Math.Max(0m, request.DiscountPrice));
+            if (!validRules)
+                return (false, ruleError ?? "Invalid exam configuration.", null, generation);
 
             var exam = new Exam
             {
@@ -297,10 +300,10 @@ namespace ExamService.Services
                 Settings = request.Settings ?? new ExamSettings(),
                 Grading = request.Grading ?? new ExamGrading(),
                 TotalMarks = totalMarks,
-                PassingMarks = Math.Min(passingMarks, totalMarks),
+                PassingMarks = Math.Max(0, passingMarks),
                 Price = Math.Max(0m, request.Price),
                 DiscountPrice = Math.Max(0m, request.DiscountPrice),
-                InstructionsHtml = request.InstructionsHtml,
+                InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(request.InstructionsHtml),
                 CreatedBy = createdBy,
                 CreatedAt = DateTime.UtcNow,
                 Version = "1.0",
@@ -355,7 +358,9 @@ namespace ExamService.Services
                             updates.Add(Builders<Exam>.Update.Set(e => e.DiscountPrice, dp));
                             break;
                         case "instructionshtml":
-                            updates.Add(Builders<Exam>.Update.Set(e => e.InstructionsHtml, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            updates.Add(Builders<Exam>.Update.Set(
+                                e => e.InstructionsHtml,
+                                v.ValueKind == JsonValueKind.Null ? null : ExamDomainRules.SanitizeInstructionsHtml(v.GetString())));
                             break;
                         case "scheduledstarttime":
                             if (v.ValueKind == JsonValueKind.Null)
@@ -443,7 +448,7 @@ namespace ExamService.Services
                 .Set(e => e.Status, ExamStatus.Scheduled)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -457,33 +462,37 @@ namespace ExamService.Services
         public async Task<bool> UpdateExamSettingsAsync(string examId, ExamSettings settings)
         {
             var update = Builders<Exam>.Update.Set(e => e.Settings, settings).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
         public async Task<bool> UpdateExamScheduleAsync(string examId, ScheduleRequest request)
         {
+            if (request.EndTime.HasValue && request.EndTime.Value < request.StartTime)
+                return false;
+
             var update = Builders<Exam>.Update
                 .Set(e => e.ScheduledStartTime, request.StartTime)
                 .Set(e => e.ScheduledEndTime, request.EndTime)
                 .Set(e => e.Status, ExamStatus.Scheduled)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
         public async Task<bool> UpdateExamInstructionsAsync(string examId, string instructionsHtml)
         {
-            var update = Builders<Exam>.Update.Set(e => e.InstructionsHtml, instructionsHtml).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var sanitized = ExamDomainRules.SanitizeInstructionsHtml(instructionsHtml) ?? string.Empty;
+            var update = Builders<Exam>.Update.Set(e => e.InstructionsHtml, sanitized).Set(e => e.UpdatedAt, DateTime.UtcNow);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
         public async Task<bool> UpdateExamGradingAsync(string examId, ExamGrading grading)
         {
             var update = Builders<Exam>.Update.Set(e => e.Grading, grading).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -497,7 +506,7 @@ namespace ExamService.Services
             var update = Builders<Exam>.Update
                 .AddToSet(e => e.QuestionIds, questionId)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -521,8 +530,9 @@ namespace ExamService.Services
 
         public async Task<bool> ReorderQuestionsAsync(string examId, List<string> orderedIds)
         {
-            var update = Builders<Exam>.Update.Set(e => e.QuestionIds, orderedIds).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var deduplicated = (orderedIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
+            var update = Builders<Exam>.Update.Set(e => e.QuestionIds, deduplicated).Set(e => e.UpdatedAt, DateTime.UtcNow);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -553,7 +563,7 @@ namespace ExamService.Services
             };
 
             var update = Builders<Exam>.Update.Push(e => e.Sections, newSection).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            await _mongoDb.Exams.UpdateOneAsync(e => e.Id == exam.Id, update);
             return newSection.Id;
         }
 
@@ -567,17 +577,17 @@ namespace ExamService.Services
 
             section.Title = request.Title;
             section.Description = request.Description;
-            section.QuestionIds = request.QuestionIds;
+            section.QuestionIds = (request.QuestionIds ?? new List<string>()).Where(q => !string.IsNullOrWhiteSpace(q)).Distinct().ToList();
             exam.UpdatedAt = DateTime.UtcNow;
 
-            var result = await _mongoDb.Exams.ReplaceOneAsync(e => e.ExamId == examId, exam);
+            var result = await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
             return result.MatchedCount > 0;
         }
 
         public async Task<bool> DeleteSectionAsync(string examId, string sectionId)
         {
             var update = Builders<Exam>.Update.PullFilter(e => e.Sections, s => s.Id == sectionId).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.ModifiedCount > 0;
         }
 
@@ -586,7 +596,13 @@ namespace ExamService.Services
             var exam = await GetExamByIdAsync(examId);
             if (exam == null) return false;
 
-            var reordered = orderedIds
+            var distinctIds = (orderedIds ?? new List<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (distinctIds.Count != exam.Sections.Count) return false;
+
+            var reordered = distinctIds
                 .Select(id => exam.Sections.FirstOrDefault(s => s.Id == id))
                 .Where(s => s != null)
                 .ToList();
@@ -595,7 +611,7 @@ namespace ExamService.Services
             for (int i = 0; i < reordered.Count; i++) reordered[i]!.OrderIndex = i;
 
             var update = Builders<Exam>.Update.Set(e => e.Sections, reordered!).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.Id == exam.Id, update);
             return result.MatchedCount > 0;
         }
 
@@ -607,14 +623,14 @@ namespace ExamService.Services
         {
             if (userIds == null || userIds.Count == 0) return false;
             var update = Builders<Exam>.Update.AddToSetEach(e => e.AllowedStudents, userIds).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
         public async Task<bool> RemoveCandidateAsync(string examId, string userId)
         {
             var update = Builders<Exam>.Update.Pull(e => e.AllowedStudents, userId).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -625,7 +641,7 @@ namespace ExamService.Services
                 .AddToSet(e => e.BlockedStudents, userId)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -636,7 +652,7 @@ namespace ExamService.Services
                 .AddToSet(e => e.AllowedStudents, userId)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
-            var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId, update);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
             return result.MatchedCount > 0;
         }
 
@@ -688,14 +704,16 @@ namespace ExamService.Services
 
             var rootId = original.ParentExamId ?? original.ExamId;
 
+            var existingVersionStrings = await _mongoDb.Exams
+                .Find(e => e.ExamId == rootId || e.ParentExamId == rootId)
+                .Project(e => e.Version)
+                .ToListAsync();
+
             await _mongoDb.Exams.UpdateManyAsync(
                 e => e.ExamId == rootId || e.ParentExamId == rootId,
                 Builders<Exam>.Update.Set(e => e.IsLatestVersion, false));
 
-            double currentVersion = double.TryParse(original.Version, NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed)
-                ? parsed
-                : 1.0;
-            var newVersionValue = (currentVersion + 0.1).ToString("0.0", CultureInfo.InvariantCulture);
+            var newVersionValue = ExamDomainRules.ComputeNextMinorVersion(existingVersionStrings, original.Version);
 
             original.ParentExamId = rootId;
             original.Id = Guid.NewGuid().ToString();
@@ -706,6 +724,7 @@ namespace ExamService.Services
             original.CreatedBy = userId;
             original.CreatedAt = DateTime.UtcNow;
             original.UpdatedAt = null;
+            original.InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(original.InstructionsHtml);
 
             await _mongoDb.Exams.InsertOneAsync(original);
             return original.ExamId;
@@ -837,19 +856,42 @@ namespace ExamService.Services
         public async Task<bool> CompleteExamAsync(string examId) =>
             await ChangeExamStatusAsync(examId, ExamStatus.Completed);
 
-        public async Task<List<Exam>> GetUpcomingExamsAsync()
+        public async Task<List<Exam>> GetUpcomingExamsAsync(string? userId = null, string? role = null)
         {
-            var filter = Builders<Exam>.Filter.And(
-                Builders<Exam>.Filter.In(e => e.Status, new[] { ExamStatus.Scheduled, ExamStatus.Published }),
-                Builders<Exam>.Filter.Gt(e => e.ScheduledStartTime, DateTime.UtcNow)
+            var builder = Builders<Exam>.Filter;
+            var filter = builder.And(
+                builder.In(e => e.Status, new[] { ExamStatus.Scheduled, ExamStatus.Published }),
+                builder.Gt(e => e.ScheduledStartTime, DateTime.UtcNow)
             );
+
+            if (role is not ("Teacher" or "Admin" or "SuperAdmin"))
+            {
+                filter = builder.And(
+                    filter,
+                    builder.Not(builder.AnyEq(e => e.BlockedStudents, userId ?? string.Empty)),
+                    builder.Or(
+                        builder.Size(e => e.AllowedStudents, 0),
+                        builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)));
+            }
 
             return await _mongoDb.Exams.Find(filter).SortBy(e => e.ScheduledStartTime).ToListAsync();
         }
 
-        public async Task<List<Exam>> GetActiveExamsAsync()
+        public async Task<List<Exam>> GetActiveExamsAsync(string? userId = null, string? role = null)
         {
-            var filter = Builders<Exam>.Filter.Eq(e => e.Status, ExamStatus.Active);
+            var builder = Builders<Exam>.Filter;
+            var filter = builder.Eq(e => e.Status, ExamStatus.Active);
+
+            if (role is not ("Teacher" or "Admin" or "SuperAdmin"))
+            {
+                filter = builder.And(
+                    filter,
+                    builder.Not(builder.AnyEq(e => e.BlockedStudents, userId ?? string.Empty)),
+                    builder.Or(
+                        builder.Size(e => e.AllowedStudents, 0),
+                        builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)));
+            }
+
             return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
         }
     }

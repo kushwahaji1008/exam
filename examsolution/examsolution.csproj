@@ -12,6 +12,12 @@
     <PackageReference Include="Swashbuckle.AspNetCore" Version="7.2.0" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\BuildingBlocks\Common\BuildingBlocks.Common.csproj" />
+    <ProjectReference Include="..\BuildingBlocks\Abstractions\BuildingBlocks.Abstractions.csproj" />
+    <ProjectReference Include="..\BuildingBlocks\Security\BuildingBlocks.Security.csproj" />
+    <ProjectReference Include="..\BuildingBlocks\Persistence\BuildingBlocks.Persistence.csproj" />
+    <ProjectReference Include="..\BuildingBlocks\Messaging\BuildingBlocks.Messaging.csproj" />
+    <ProjectReference Include="..\BuildingBlocks\Observability\BuildingBlocks.Observability.csproj" />
     <ProjectReference Include="..\Modules\AuthService\AuthService.csproj" />
     <ProjectReference Include="..\Modules\ExamService\ExamService.csproj" />
     <ProjectReference Include="..\Modules\CourseService\CourseService.csproj" />

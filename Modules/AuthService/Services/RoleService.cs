@@ -1,5 +1,6 @@
 using MongoDB.Driver;
 using MongoDB.Bson;
+using AuthService.Domain;
 using AuthService.Models;
 using System.Text.Json;
 
@@ -25,6 +26,9 @@ namespace AuthService.Services
 
         public async Task<(bool Success, string Message, string? RoleId)> CreateRoleAsync(CreateRoleRequest request)
         {
+            if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
+                return (false, "Cannot create custom roles matching reserved built-in system roles.", null);
+
             // Check if role name already exists
             var exists = await _mongoDb.Roles.Find(r => r.Name.ToLower() == request.Name.ToLower()).AnyAsync();
             if (exists) return (false, "A role with this name already exists.", null);
@@ -47,6 +51,9 @@ namespace AuthService.Services
 
         public async Task<bool> UpdateRoleAsync(string roleId, UpdateRoleRequest request)
         {
+            if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
+                return false;
+
             // Check if another role is already using this name
             var existingRole = await _mongoDb.Roles.Find(r => r.Name.ToLower() == request.Name.ToLower() && r.Id != roleId).AnyAsync();
             if (existingRole) return false; // Name conflict
@@ -78,7 +85,7 @@ namespace AuthService.Services
                     if (kvp.Key.Equals("name", StringComparison.OrdinalIgnoreCase) && kvp.Value.ValueKind == JsonValueKind.String)
                     {
                         var newName = kvp.Value.GetString();
-                        if (string.IsNullOrWhiteSpace(newName)) continue;
+                        if (string.IsNullOrWhiteSpace(newName) || IdentityDomainRules.IsReservedSystemRoleName(newName)) return false;
                         var duplicate = await _mongoDb.Roles.Find(r => r.Name.ToLower() == newName.ToLower() && r.Id != roleId).AnyAsync();
                         if (duplicate) return false;
                         updates.Add(Builders<Role>.Update.Set(r => r.Name, newName));

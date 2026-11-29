@@ -1,3 +1,4 @@
+using ExamService.Models;
 using ExamService.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -17,9 +18,20 @@ namespace ExamService.Controllers.V1
             _examService = examService;
         }
 
+        private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamAsync(string examId)
+        {
+            var exam = await _examService.GetExamByIdAsync(examId);
+            if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
+            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            return (exam, null);
+        }
+
         [HttpGet]
         public async Task<IActionResult> GetVersions(string examId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var versions = await _examService.GetExamVersionsAsync(examId);
             return Ok(new { versions });
         }
@@ -27,6 +39,9 @@ namespace ExamService.Controllers.V1
         [HttpGet("{versionId}")]
         public async Task<IActionResult> GetVersionById(string examId, string versionId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var version = await _examService.GetVersionAsync(examId, versionId);
             return version != null ? Ok(new { versionId = version.Version, data = version }) : NotFound(new { message = "Version not found" });
         }
@@ -34,7 +49,10 @@ namespace ExamService.Controllers.V1
         [HttpPost]
         public async Task<IActionResult> CreateNewVersion(string examId)
         {
-            var userId = User.FindFirst("userId")?.Value ?? "SYSTEM";
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
+            var userId = ExamAuthorizationHelper.GetUserId(User) ?? "SYSTEM";
             var newExamId = await _examService.CreateNewVersionAsync(examId, userId);
             if (newExamId == null) return NotFound(new { message = "Exam not found" });
 
@@ -45,6 +63,9 @@ namespace ExamService.Controllers.V1
         [HttpPost("{versionId}/publish")]
         public async Task<IActionResult> PublishVersion(string examId, string versionId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.PublishVersionAsync(examId, versionId);
             return success ? Ok(new { message = $"Version {versionId} published as active" }) : NotFound(new { message = "Exam or version not found" });
         }
@@ -52,6 +73,9 @@ namespace ExamService.Controllers.V1
         [HttpPost("{versionId}/restore")]
         public async Task<IActionResult> RestoreVersion(string examId, string versionId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.RestoreVersionAsync(examId, versionId);
             return success ? Ok(new { message = $"Rolled back to version {versionId}" }) : NotFound(new { message = "Exam or version not found" });
         }

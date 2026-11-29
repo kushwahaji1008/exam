@@ -6,11 +6,6 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace ExamService.Controllers.V1
 {
-    public interface IExamQuestionDetailResolver
-    {
-        Task<List<object>> ResolveQuestionsByIdsAsync(IReadOnlyList<string> questionIds);
-    }
-
     [ApiVersion("1.0")]
     [ApiController]
     [Route("api/v{version:apiVersion}/exams/{examId}/questions")]
@@ -26,13 +21,21 @@ namespace ExamService.Controllers.V1
             _questionResolver = questionResolver;
         }
 
+        private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamAsync(string examId)
+        {
+            var exam = await _examService.GetExamByIdAsync(examId);
+            if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
+            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            return (exam, null);
+        }
+
         [HttpGet]
         public async Task<IActionResult> GetQuestions(string examId)
         {
-            var exam = await _examService.GetExamByIdAsync(examId);
-            if (exam == null) return NotFound(new { message = "Exam not found" });
+            var (exam, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
 
-            var allIds = exam.QuestionIds
+            var allIds = exam!.QuestionIds
                 .Concat(exam.Sections.SelectMany(s => s.QuestionIds))
                 .Distinct()
                 .ToList();
@@ -49,6 +52,9 @@ namespace ExamService.Controllers.V1
         [HttpPost]
         public async Task<IActionResult> AddQuestion(string examId, [FromBody] JsonElement body)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             string? questionId = null;
             if (body.ValueKind == JsonValueKind.Object)
             {
@@ -67,8 +73,8 @@ namespace ExamService.Controllers.V1
         [HttpPut("{questionId}")]
         public async Task<IActionResult> UpdateQuestion(string examId, string questionId, [FromBody] JsonElement body)
         {
-            var exam = await _examService.GetExamByIdAsync(examId);
-            if (exam == null) return NotFound(new { message = "Exam not found" });
+            var (exam, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
 
             string? newQuestionId = null;
             if (body.ValueKind == JsonValueKind.Object &&
@@ -80,7 +86,7 @@ namespace ExamService.Controllers.V1
 
             if (!string.IsNullOrWhiteSpace(newQuestionId) && newQuestionId != questionId)
             {
-                var idx = exam.QuestionIds.IndexOf(questionId);
+                var idx = exam!.QuestionIds.IndexOf(questionId);
                 if (idx >= 0) exam.QuestionIds[idx] = newQuestionId;
                 else exam.QuestionIds.Add(newQuestionId);
                 await _examService.ReorderQuestionsAsync(examId, exam.QuestionIds);
@@ -92,6 +98,9 @@ namespace ExamService.Controllers.V1
         [HttpDelete("{questionId}")]
         public async Task<IActionResult> DeleteQuestion(string examId, string questionId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.RemoveQuestionAsync(examId, questionId);
             return success ? Ok(new { message = "Question deleted" }) : NotFound(new { message = "Exam or question not found" });
         }
@@ -100,6 +109,9 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> ReorderQuestions(string examId, [FromBody] ReorderRequest orderRequest)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ReorderQuestionsAsync(examId, orderRequest.OrderedIds);
             return success ? Ok(new { message = "Questions reordered" }) : NotFound(new { message = "Exam not found" });
         }
@@ -107,6 +119,9 @@ namespace ExamService.Controllers.V1
         [HttpPost("randomize")]
         public async Task<IActionResult> RandomizeQuestions(string examId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var shuffled = await _examService.RandomizeQuestionsAsync(examId);
             return shuffled != null ? Ok(new { message = "Questions randomized", questionIds = shuffled }) : NotFound(new { message = "Exam not found" });
         }

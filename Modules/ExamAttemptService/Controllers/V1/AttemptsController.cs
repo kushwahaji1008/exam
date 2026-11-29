@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using ExamAttemptService.Models;
 using ExamAttemptService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -12,15 +14,46 @@ namespace ExamAttemptService.Controllers
     {
         private readonly AttemptManagementService _attemptService;
         private readonly ILogger<AttemptsController> _logger;
+        private readonly IDateTimeProvider _dateTimeProvider;
+        private readonly ICurrentUser? _currentUser;
 
-        public AttemptsController(AttemptManagementService attemptService, ILogger<AttemptsController> logger)
+        public AttemptsController(
+            AttemptManagementService attemptService,
+            ILogger<AttemptsController> logger,
+            IDateTimeProvider? dateTimeProvider = null,
+            ICurrentUser? currentUser = null)
         {
             _attemptService = attemptService;
             _logger = logger;
+            _dateTimeProvider = dateTimeProvider ?? new SystemDateTimeProvider();
+            _currentUser = currentUser;
         }
 
-        private string? GetUserId() => User.FindFirst("userId")?.Value;
-        private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private string? GetUserId() =>
+            _currentUser?.UserId
+            ?? User.FindFirst("userId")?.Value
+            ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+        private bool IsStaff() =>
+            _currentUser?.IsStaff
+            ?? (User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin"));
+
+        private async Task<(ExamAttempt? Attempt, IActionResult? Error)> LoadAuthorizedAttemptMetaAsync(
+            string attemptId, bool allowStaff = true, bool hydrateAnswers = false)
+        {
+            var attempt = hydrateAnswers
+                ? await _attemptService.GetAttemptByIdAsync(attemptId)
+                : await _attemptService.GetAttemptMetadataOnlyAsync(attemptId);
+            if (attempt == null) return (null, NotFound(new { message = "Attempt not found" }));
+
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return (null, Unauthorized());
+
+            if (allowStaff ? (!IsStaff() && attempt.StudentId != userId) : attempt.StudentId != userId)
+                return (null, Forbid());
+
+            return (attempt, null);
+        }
 
         #region 1. Attempts (CRUD)
 
@@ -29,7 +62,7 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> GetAllAttempts()
         {
             var attempts = await _attemptService.GetAllAttemptsAsync();
-            return Ok(attempts.Select(AttemptManagementService.ToAttemptDto));
+            return Ok(await _attemptService.ToAttemptDtosAsync(attempts));
         }
 
         [HttpPost]
@@ -46,17 +79,21 @@ namespace ExamAttemptService.Controllers
             if (!success || attempt == null)
                 return BadRequest(new { message });
 
-            return Ok(new { message, attempt });
+            return Ok(new
+            {
+                message,
+                attempt,
+                serverUtcNow = _dateTimeProvider.UtcNow,
+                expiresAt = attempt.ExpiresAt
+            });
         }
 
         [HttpGet("{attemptId}")]
         [Authorize]
         public async Task<IActionResult> GetAttempt(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true, hydrateAnswers: true);
+            if (error != null) return error;
             return Ok(attempt);
         }
 
@@ -76,33 +113,30 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> StartExam(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var ok = await _attemptService.MarkAttemptStartedAsync(attemptId);
-            return ok ? Ok(new { message = "Exam session started", startedAt = attempt.StartedAt }) : BadRequest(new { message = "Attempt cannot be started" });
+            return ok ? Ok(new { message = "Exam session started", startedAt = attempt!.StartedAt, serverUtcNow = _dateTimeProvider.UtcNow, expiresAt = attempt.ExpiresAt }) : BadRequest(new { message = "Attempt cannot be started" });
         }
 
         [HttpPost("{attemptId}/pause")]
-        [Authorize]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PauseAttempt(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var success = await _attemptService.PauseAttemptAsync(attemptId);
             return success ? Ok(new { message = "Exam paused" }) : BadRequest(new { message = "Attempt is not currently in progress" });
         }
 
         [HttpPost("{attemptId}/resume")]
-        [Authorize]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ResumeAttempt(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var success = await _attemptService.ResumeAttemptAsync(attemptId);
             return success ? Ok(new { message = "Exam resumed" }) : BadRequest(new { message = "Attempt is not paused" });
@@ -112,24 +146,27 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> SubmitExam(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId() && !IsStaff()) return Forbid();
-            if (attempt.Status is not (AttemptStatus.InProgress or AttemptStatus.Paused))
-                return BadRequest(new { message = "Exam already submitted or not in progress" });
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
-            var success = await _attemptService.SubmitExamAsync(attemptId);
-            if (!success) return BadRequest(new { message = "Failed to submit exam" });
+            var (succeeded, alreadySubmitted) = await _attemptService.SubmitExamDetailedAsync(attemptId);
+            if (!succeeded && !alreadySubmitted)
+                return BadRequest(new { message = "Attempt cannot be submitted in its current state" });
 
             var updated = await _attemptService.GetAttemptByIdAsync(attemptId);
-            return Ok(new { message = "Exam submitted successfully", attempt = updated != null ? AttemptManagementService.ToAttemptDto(updated) : null });
+            return Ok(new
+            {
+                message = alreadySubmitted ? "Exam already submitted" : "Exam submitted successfully",
+                alreadySubmitted,
+                attempt = updated != null ? AttemptManagementService.ToAttemptDto(updated) : null
+            });
         }
 
         [HttpPost("{attemptId}/force-submit")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ForceSubmitExam(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
+            var attempt = await _attemptService.GetAttemptMetadataOnlyAsync(attemptId);
             if (attempt == null) return NotFound(new { message = "Attempt not found" });
 
             var success = await _attemptService.SubmitExamAsync(attemptId, autoSubmit: true);
@@ -146,15 +183,14 @@ namespace ExamAttemptService.Controllers
 
         #endregion
 
-        #region 3. Questions & Answers
+        #region 3. Questions & Idempotent Revision-Guarded Responses
 
         [HttpGet("{attemptId}/questions")]
         [Authorize]
         public async Task<IActionResult> GetQuestions(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var (_, questions) = await _attemptService.GetAttemptQuestionsAsync(attemptId);
             return Ok(questions);
@@ -164,12 +200,27 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> GetQuestion(string attemptId, string questionId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var question = await _attemptService.GetAttemptQuestionAsync(attemptId, questionId);
             return question != null ? Ok(question) : NotFound(new { message = "Question not found in this attempt" });
+        }
+
+        [HttpPut("{attemptId}/responses/{questionId}")]
+        [Authorize]
+        public async Task<IActionResult> SaveResponse(string attemptId, string questionId, [FromBody] SaveResponseRequest request)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var result = await _attemptService.SaveResponseAsync(attemptId, userId, questionId, request ?? new SaveResponseRequest());
+            if (result.Status == "NOT_FOUND") return NotFound(new { message = result.Message });
+            if (result.Status == "FORBIDDEN") return Forbid();
+            if (result.Conflict) return Conflict(result);
+            if (!result.Success) return BadRequest(result);
+
+            return Ok(result);
         }
 
         [HttpPost("{attemptId}/questions/{questionId}/answer")]
@@ -177,26 +228,30 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> SaveAnswer(string attemptId, string questionId, [FromBody] SubmitAnswerRequest request)
         {
             var userId = GetUserId();
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != userId) return Forbid();
-            if (attempt.Status != AttemptStatus.InProgress)
-                return BadRequest(new { message = "Cannot modify answers after submission" });
-
-            var answer = new Answer
+            var result = await _attemptService.SaveResponseAsync(attemptId, userId, questionId, new SaveResponseRequest
             {
-                QuestionId = questionId,
                 SelectedOption = request.SelectedOption,
                 SelectedOptions = request.SelectedOptions ?? new List<string>(),
                 TextAnswer = request.TextAnswer,
-                CodeAnswer = request.CodeAnswer
-            };
+                CodeAnswer = request.CodeAnswer,
+                Revision = request.Revision,
+                ClientRequestId = request.ClientRequestId
+            });
 
-            var success = await _attemptService.SaveAnswerAsync(attemptId, answer);
-            if (!success) return BadRequest(new { message = "Failed to save answer" });
+            if (result.Status == "NOT_FOUND") return NotFound(new { message = result.Message });
+            if (result.Status == "FORBIDDEN") return Forbid();
+            if (result.Conflict) return Conflict(result);
+            if (!result.Success) return BadRequest(new { message = result.Message, status = result.Status });
 
-            return Ok(new { message = "Answer saved successfully" });
+            return Ok(new
+            {
+                message = "Answer saved successfully",
+                revision = result.Revision,
+                savedAtUtc = result.SavedAtUtc,
+                idempotentReplay = result.IdempotentReplay
+            });
         }
 
         [HttpPut("{attemptId}/questions/{questionId}/answer")]
@@ -208,10 +263,9 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> ClearAnswer(string attemptId, string questionId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId()) return Forbid();
-            if (attempt.Status != AttemptStatus.InProgress)
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: false);
+            if (error != null) return error;
+            if (attempt!.Status != AttemptStatus.InProgress)
                 return BadRequest(new { message = "Cannot modify answers after submission" });
 
             var success = await _attemptService.ClearAnswerAsync(attemptId, questionId);
@@ -226,9 +280,8 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> NextQuestion(string attemptId, string questionId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var nextQuestionId = await _attemptService.NavigateQuestionAsync(attemptId, questionId, +1);
             return Ok(new { message = "Moved to next question", nextQuestionId });
@@ -238,9 +291,8 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> PreviousQuestion(string attemptId, string questionId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var previousQuestionId = await _attemptService.NavigateQuestionAsync(attemptId, questionId, -1);
             return Ok(new { message = "Moved to previous question", previousQuestionId });
@@ -250,9 +302,8 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> MarkForReview(string attemptId, string questionId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: false);
+            if (error != null) return error;
 
             var success = await _attemptService.ToggleFlagAsync(attemptId, questionId, true);
             return success ? Ok(new { message = "Question marked for review" }) : BadRequest(new { message = "Failed to mark for review" });
@@ -262,9 +313,8 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> UnmarkForReview(string attemptId, string questionId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: false);
+            if (error != null) return error;
 
             var success = await _attemptService.ToggleFlagAsync(attemptId, questionId, false);
             return success ? Ok(new { message = "Question review mark removed" }) : BadRequest(new { message = "Failed to unmark for review" });
@@ -274,9 +324,8 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> GetNavigationState(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var nav = await _attemptService.GetNavigationStateAsync(attemptId);
             return nav != null ? Ok(nav) : NotFound(new { message = "Attempt not found" });
@@ -290,17 +339,18 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> GetTimer(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
-            var remaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt);
+            var remaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt!);
             return Ok(new
             {
                 attemptId,
                 timeRemainingSeconds = remaining,
-                extraTimeGrantedMinutes = attempt.ExtraTimeGrantedMinutes,
+                extraTimeGrantedMinutes = attempt!.ExtraTimeGrantedMinutes,
                 status = attempt.Status.ToString(),
+                serverUtcNow = _dateTimeProvider.UtcNow,
+                expiresAt = attempt.ExpiresAt,
                 isExpired = remaining <= 0 && attempt.Status == AttemptStatus.InProgress
             });
         }
@@ -309,13 +359,18 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> SyncTimer(string attemptId, [FromBody] TimerSyncRequest request)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: false);
+            if (error != null) return error;
 
             await _attemptService.SyncTimerAsync(attemptId, request.ClientRemainingSeconds, request.CurrentQuestionId);
-            var serverRemaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt);
-            return Ok(new { message = "Timer synchronized", timeRemainingSeconds = serverRemaining });
+            var serverRemaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt!);
+            return Ok(new
+            {
+                message = "Timer synchronized",
+                timeRemainingSeconds = serverRemaining,
+                serverUtcNow = _dateTimeProvider.UtcNow,
+                expiresAt = attempt!.ExpiresAt
+            });
         }
 
         [HttpPost("{attemptId}/extend-time")]
@@ -338,7 +393,7 @@ namespace ExamAttemptService.Controllers
             if (!IsStaff() && GetUserId() != userId) return Forbid();
 
             var attempts = await _attemptService.GetStudentAttemptsAsync(userId);
-            return Ok(attempts.Select(AttemptManagementService.ToAttemptDto).ToList());
+            return Ok(await _attemptService.ToAttemptDtosAsync(attempts));
         }
 
         [HttpGet("~/api/v1/exams/{examId}/attempts")]
@@ -346,7 +401,7 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> GetExamAttempts(string examId)
         {
             var attempts = await _attemptService.GetExamAttemptsAsync(examId);
-            return Ok(attempts.Select(AttemptManagementService.ToAttemptDto).ToList());
+            return Ok(await _attemptService.ToAttemptDtosAsync(attempts));
         }
 
         [HttpGet("{attemptId}/events")]
@@ -363,9 +418,8 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> LogActivity(string attemptId, [FromBody] ActivityLogRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId() && !IsStaff()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var success = await _attemptService.LogActivityAsync(attemptId, request.Activity, request.EventType, request.QuestionId);
             return success ? Ok(new { message = "Activity logged" }) : BadRequest(new { message = "Failed to log activity" });
@@ -379,47 +433,61 @@ namespace ExamAttemptService.Controllers
         [Authorize]
         public async Task<IActionResult> RecoverAttempt(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (!IsStaff() && attempt.StudentId != GetUserId()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true, hydrateAnswers: true);
+            if (error != null) return error;
 
-            if (attempt.Status == AttemptStatus.Paused)
-                await _attemptService.ResumeAttemptAsync(attemptId);
-
-            await _attemptService.LogActivityEventAsync(attemptId, EventType.Reconnected, "Session recovered");
+            await _attemptService.LogActivityEventAsync(attemptId, EventType.Reconnected, "Session recovered", null, attempt!.ExamId, attempt.StudentId);
             var remaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt);
-            return Ok(new { message = "Session recovered", attempt, timeRemainingSeconds = remaining });
+            return Ok(new
+            {
+                message = "Session recovered",
+                attempt,
+                timeRemainingSeconds = remaining,
+                serverUtcNow = _dateTimeProvider.UtcNow,
+                expiresAt = attempt.ExpiresAt
+            });
         }
 
         [HttpPost("{attemptId}/resume-session")]
         [Authorize]
         public async Task<IActionResult> ResumeSession(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId() && !IsStaff()) return Forbid();
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true, hydrateAnswers: true);
+            if (error != null) return error;
 
-            if (attempt.Status == AttemptStatus.Paused)
-                await _attemptService.ResumeAttemptAsync(attemptId);
-
-            var remaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt);
-            return Ok(new { message = "Session resumed", attempt, timeRemainingSeconds = remaining });
+            var remaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt!);
+            return Ok(new
+            {
+                message = "Session resumed",
+                attempt,
+                timeRemainingSeconds = remaining,
+                serverUtcNow = _dateTimeProvider.UtcNow,
+                expiresAt = attempt!.ExpiresAt
+            });
         }
 
         [HttpPost("{attemptId}/sync")]
         [Authorize]
         public async Task<IActionResult> SyncAttempt(string attemptId, [FromBody] SyncAttemptRequest? request = null)
         {
-            var attempt = await _attemptService.GetAttemptByIdAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
-            if (attempt.StudentId != GetUserId()) return Forbid();
-            if (attempt.Status != AttemptStatus.InProgress)
+            var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: false);
+            if (error != null) return error;
+            if (attempt!.Status != AttemptStatus.InProgress)
                 return BadRequest(new { message = "Attempt is not in progress" });
 
             var items = request?.Answers ?? new List<SyncAnswerItem>();
-            await _attemptService.SyncAnswersBulkAsync(attemptId, items, request?.CurrentQuestionId);
+            var synced = await _attemptService.SyncAnswersBulkAsync(attemptId, items, request?.CurrentQuestionId);
+            if (!synced)
+                return BadRequest(new { message = "One or more answers were rejected (invalid question or expired deadline)." });
+
             var remaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt);
-            return Ok(new { message = "Attempt state synchronized", syncedCount = items.Count, timeRemainingSeconds = remaining });
+            return Ok(new
+            {
+                message = "Attempt state synchronized",
+                syncedCount = items.Count,
+                timeRemainingSeconds = remaining,
+                serverUtcNow = _dateTimeProvider.UtcNow
+            });
         }
 
         #endregion

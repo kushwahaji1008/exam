@@ -10,10 +10,12 @@ namespace ExamService.Controllers.V1
     public class ExamSeriesController : ControllerBase
     {
         private readonly ExamSeriesManagementService _seriesService;
+        private readonly ExamManagementService _examService;
 
-        public ExamSeriesController(ExamSeriesManagementService seriesService)
+        public ExamSeriesController(ExamSeriesManagementService seriesService, ExamManagementService examService)
         {
             _seriesService = seriesService;
+            _examService = examService;
         }
 
         [HttpPost]
@@ -21,7 +23,10 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> CreateSeries([FromBody] CreateExamSeriesRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var userId = User.FindFirst("userId")?.Value ?? "SYSTEM";
+            if (request.DiscountPrice > 0 && request.DiscountPrice > request.Price)
+                return BadRequest(new { message = "Discount price cannot exceed regular price." });
+
+            var userId = ExamAuthorizationHelper.GetUserId(User) ?? "SYSTEM";
 
             var series = await _seriesService.CreateSeriesAsync(request, userId);
             return Created($"/api/v1/exam-series/{series.SeriesId}", new { message = "Series created successfully", data = series });
@@ -31,7 +36,13 @@ namespace ExamService.Controllers.V1
         [AllowAnonymous]
         public async Task<IActionResult> GetAllSeries()
         {
-            var series = await _seriesService.GetAllSeriesAsync();
+            var publishedOnly = !ExamAuthorizationHelper.IsStaff(User);
+            var series = await _seriesService.GetAllSeriesAsync(publishedOnly);
+            if (ExamAuthorizationHelper.IsStaff(User) && !ExamAuthorizationHelper.IsAdmin(User))
+            {
+                var userId = ExamAuthorizationHelper.GetUserId(User);
+                series = series.Where(s => s.IsPublished || s.CreatedBy == userId).ToList();
+            }
             return Ok(series);
         }
 
@@ -41,6 +52,10 @@ namespace ExamService.Controllers.V1
         {
             var series = await _seriesService.GetSeriesByIdAsync(seriesId);
             if (series == null) return NotFound(new { message = "Exam series not found." });
+
+            if (!series.IsPublished && !ExamAuthorizationHelper.CanManage(User, series.CreatedBy))
+                return User.Identity?.IsAuthenticated == true ? Forbid() : Unauthorized();
+
             return Ok(series);
         }
 
@@ -49,6 +64,13 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> UpdateSeries(string seriesId, [FromBody] UpdateExamSeriesRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            if (request.DiscountPrice > 0 && request.DiscountPrice > request.Price)
+                return BadRequest(new { message = "Discount price cannot exceed regular price." });
+
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+
             var updated = await _seriesService.UpdateSeriesAsync(seriesId, request);
             return updated ? Ok(new { message = "Exam series updated." }) : NotFound(new { message = "Exam series not found." });
         }
@@ -65,6 +87,14 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> AddExam(string seriesId, [FromBody] AddExamToSeriesRequest request)
         {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+
+            var exam = await _examService.GetExamByIdAsync(request.ExamId);
+            if (exam == null) return BadRequest(new { message = "Exam not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+
             var result = await _seriesService.AddExamToSeriesAsync(seriesId, request.ExamId);
             if (!result.Success) return BadRequest(new { message = result.Message });
             return Ok(new { message = result.Message });
@@ -74,6 +104,10 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> RemoveExam(string seriesId, string examId)
         {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+
             var result = await _seriesService.RemoveExamFromSeriesAsync(seriesId, examId);
             if (!result.Success) return NotFound(new { message = result.Message });
             return Ok(new { message = result.Message });

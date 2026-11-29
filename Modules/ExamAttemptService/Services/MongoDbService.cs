@@ -1,40 +1,81 @@
-using MongoDB.Driver;
 using ExamAttemptService.Models;
+using ExamPlatform.BuildingBlocks.Persistence;
+using MongoDB.Driver;
 
 namespace ExamAttemptService.Services
 {
-    public class MongoDbService
+    public class MongoDbService : IMongoIndexDefinitionProvider
     {
         private readonly IMongoDatabase _database;
+        private readonly ILogger<MongoDbService>? _logger;
 
-        public MongoDbService(IConfiguration configuration, IMongoClient? mongoClient = null)
+        public string ModuleName => "ExamAttempt";
+
+        public MongoDbService(
+            IConfiguration configuration,
+            IMongoClient? mongoClient = null,
+            ILogger<MongoDbService>? logger = null)
         {
             var connectionString = configuration["MongoDb:ConnectionString"] ?? "mongodb://localhost:27017";
             var databaseName = configuration["MongoDb:ExamAttemptDatabase"] ?? "exam_attempts_db";
 
             var client = mongoClient ?? new MongoClient(connectionString);
             _database = client.GetDatabase(databaseName);
-
-            EnsureIndexesAsync().GetAwaiter().GetResult();
+            _logger = logger;
         }
 
-        private static async Task TryCreateIndexAsync<T>(IMongoCollection<T> collection, CreateIndexModel<T> model)
+        public async Task EnsureIndexesAsync(CancellationToken cancellationToken = default)
         {
-            try { await collection.Indexes.CreateOneAsync(model); }
-            catch (MongoCommandException ex) when (ex.Code is 85 or 86 or 11000) { }
-        }
+            // Unique partial index guarantees at most 1 active attempt per (ExamId, StudentId) under race conditions
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+                Builders<ExamAttempt>.IndexKeys.Ascending(a => a.ExamId).Ascending(a => a.StudentId),
+                new CreateIndexOptions<ExamAttempt>
+                {
+                    Unique = true,
+                    PartialFilterExpression = Builders<ExamAttempt>.Filter.In(
+                        a => a.Status,
+                        new[] { AttemptStatus.NotStarted, AttemptStatus.InProgress, AttemptStatus.Paused, AttemptStatus.Submitting }),
+                    Name = "idx_attempts_active_unique"
+                }), _logger, cancellationToken);
 
-        private async Task EnsureIndexesAsync()
-        {
-            await TryCreateIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
-                Builders<ExamAttempt>.IndexKeys.Ascending(a => a.ExamId).Ascending(a => a.StudentId).Ascending(a => a.Status),
-                new CreateIndexOptions { Name = "idx_attempts_exam_student_status" }));
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+                Builders<ExamAttempt>.IndexKeys.Ascending(a => a.Status).Ascending(a => a.ExpiresAt),
+                new CreateIndexOptions { Name = "idx_attempts_status_expires" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
                 Builders<ExamAttempt>.IndexKeys.Ascending(a => a.StudentId).Descending(a => a.StartedAt),
-                new CreateIndexOptions { Name = "idx_attempts_studentId" }));
+                new CreateIndexOptions { Name = "idx_attempts_studentId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+                Builders<ExamAttempt>.IndexKeys.Ascending(a => a.ExamId).Descending(a => a.StartedAt),
+                new CreateIndexOptions { Name = "idx_attempts_examId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(AttemptResponses, new CreateIndexModel<AttemptResponse>(
+                Builders<AttemptResponse>.IndexKeys.Ascending(r => r.AttemptId).Ascending(r => r.QuestionId),
+                new CreateIndexOptions { Unique = true, Name = "idx_attempt_responses_attempt_question_unique" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(AttemptResponses, new CreateIndexModel<AttemptResponse>(
+                Builders<AttemptResponse>.IndexKeys.Ascending(r => r.AttemptId).Ascending(r => r.ClientRequestId),
+                new CreateIndexOptions<AttemptResponse>
+                {
+                    Unique = true,
+                    PartialFilterExpression = Builders<AttemptResponse>.Filter.Gt(r => r.ClientRequestId, string.Empty),
+                    Name = "idx_attempt_responses_clientreq_unique"
+                }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(AttemptActivityLogs, new CreateIndexModel<AttemptActivityLog>(
+                Builders<AttemptActivityLog>.IndexKeys.Ascending(l => l.AttemptId).Descending(l => l.Timestamp),
+                new CreateIndexOptions { Name = "idx_attempt_activity_logs_attempt_ts" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(AttemptOutbox, new CreateIndexModel<OutboxMessage>(
+                Builders<OutboxMessage>.IndexKeys.Ascending(o => o.Status).Ascending(o => o.NextAttemptAtUtc),
+                new CreateIndexOptions { Name = "idx_attempt_outbox_pending" }), _logger, cancellationToken);
         }
 
+        public IMongoDatabase Database => _database;
         public IMongoCollection<ExamAttempt> ExamAttempts => _database.GetCollection<ExamAttempt>("exam_attempts");
+        public IMongoCollection<AttemptResponse> AttemptResponses => _database.GetCollection<AttemptResponse>("attempt_responses");
+        public IMongoCollection<AttemptActivityLog> AttemptActivityLogs => _database.GetCollection<AttemptActivityLog>("attempt_activity_logs");
+        public IMongoCollection<OutboxMessage> AttemptOutbox => _database.GetCollection<OutboxMessage>("outbox_messages");
     }
 }

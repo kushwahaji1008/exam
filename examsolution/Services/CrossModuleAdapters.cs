@@ -72,6 +72,8 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
             AllowedStudents = exam.AllowedStudents ?? new List<string>(),
             BlockedStudents = exam.BlockedStudents ?? new List<string>(),
             RandomizeQuestions = exam.Settings?.RandomizeQuestions ?? false,
+            EnableAutoSubmit = exam.Settings?.EnableAutoSubmit ?? true,
+            GracePeriodMinutes = exam.Settings?.GracePeriodMinutes ?? 0,
             EffectivePrice = exam.GetEffectivePrice()
         };
     }
@@ -129,7 +131,7 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
         if (attempt == null) return null;
 
         var exam = await _examService.GetExamByIdAsync(attempt.ExamId);
-        var questionIds = new HashSet<string>(attempt.Answers.Select(a => a.QuestionId));
+        var questionIds = new HashSet<string>(attempt.AllowedQuestionIds ?? new List<string>(), StringComparer.Ordinal);
         if (exam != null)
         {
             foreach (var qId in exam.QuestionIds) questionIds.Add(qId);
@@ -138,7 +140,26 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
         }
 
         var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
-        var answerMap = attempt.Answers.ToDictionary(a => a.QuestionId);
+
+        var answerMap = attempt.Answers.ToDictionary(a => a.QuestionId, StringComparer.Ordinal);
+        var savedResponses = await _attemptDb.AttemptResponses
+            .Find(r => r.AttemptId == attemptId)
+            .ToListAsync();
+        foreach (var resp in savedResponses)
+        {
+            if (!questionIds.Contains(resp.QuestionId)) continue;
+            answerMap.TryGetValue(resp.QuestionId, out var prev);
+            answerMap[resp.QuestionId] = new Answer
+            {
+                QuestionId = resp.QuestionId,
+                SelectedOption = resp.SelectedOption,
+                SelectedOptions = resp.SelectedOptions ?? new List<string>(),
+                TextAnswer = resp.TextAnswer,
+                CodeAnswer = resp.CodeAnswer,
+                AnsweredAt = prev?.AnsweredAt ?? resp.CreatedAt,
+                LastModifiedAt = resp.UpdatedAt
+            };
+        }
 
         var input = new EvaluationInputData
         {
@@ -185,6 +206,26 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
     {
         var attempt = await _attemptDb.ExamAttempts.Find(a => a.Id == attemptId).FirstOrDefaultAsync();
         if (attempt == null) return;
+
+        var savedResponses = await _attemptDb.AttemptResponses.Find(r => r.AttemptId == attemptId).ToListAsync();
+        if (savedResponses.Count > 0)
+        {
+            var merged = attempt.Answers.ToDictionary(a => a.QuestionId, StringComparer.Ordinal);
+            foreach (var resp in savedResponses)
+            {
+                merged[resp.QuestionId] = new Answer
+                {
+                    QuestionId = resp.QuestionId,
+                    SelectedOption = resp.SelectedOption,
+                    SelectedOptions = resp.SelectedOptions ?? new List<string>(),
+                    TextAnswer = resp.TextAnswer,
+                    CodeAnswer = resp.CodeAnswer,
+                    AnsweredAt = resp.CreatedAt,
+                    LastModifiedAt = resp.UpdatedAt
+                };
+            }
+            attempt.Answers = merged.Values.ToList();
+        }
 
         var gradeMap = breakdown.ToDictionary(b => b.QuestionId);
         foreach (var ans in attempt.Answers)

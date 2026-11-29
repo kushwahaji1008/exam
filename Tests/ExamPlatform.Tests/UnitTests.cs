@@ -1,11 +1,18 @@
 using System.Text;
 using AnalyticsService.Services;
+using AuthService.Domain;
 using AuthService.Services;
 using EnrollmentService.Services;
+using ExamAttemptService.Domain;
+using ExamAttemptService.Models;
+using ExamPlatform.BuildingBlocks.Security;
+using ExamService.Domain;
 using ExamService.Models;
 using Microsoft.Extensions.Configuration;
 using ProctoringService.Models;
 using ProctoringService.Services;
+using QuestionBankService.Domain;
+using QuestionBankService.Models;
 using QuestionBankService.Services;
 using ResultService.Models;
 using ResultService.Services;
@@ -258,5 +265,87 @@ public class UnitTests
 
         var seriesInfo = new PurchaseableSeriesInfo { Price = 200m, DiscountPrice = 140m };
         Assert.Equal(140m, seriesInfo.EffectivePrice);
+    }
+
+    [Fact]
+    public void Phase2_IdentityDomainRules_EnforceRoleReservationsAndMfaTokens()
+    {
+        Assert.True(IdentityDomainRules.IsReservedSystemRoleName("Admin"));
+        Assert.True(IdentityDomainRules.IsReservedSystemRoleName(" superadmin "));
+        Assert.False(IdentityDomainRules.IsReservedSystemRoleName("TeachingAssistant"));
+        Assert.Equal("user@example.com", IdentityDomainRules.NormalizeIdentifier("  USER@Example.COM "));
+
+        const string signingKey = "Phase2SuperSecretJwtSigningKey_123456!";
+        var token = IdentityDomainRules.CreateMfaChallengeToken("123456789", signingKey);
+        Assert.True(IdentityDomainRules.ValidateMfaChallengeToken(token, "123456789", signingKey));
+        Assert.False(IdentityDomainRules.ValidateMfaChallengeToken(token, "999999999", signingKey));
+        Assert.False(IdentityDomainRules.ValidateMfaChallengeToken(token + "x", "123456789", signingKey));
+
+        var expired = IdentityDomainRules.CreateMfaChallengeToken("123456789", signingKey, TimeSpan.FromSeconds(-10));
+        Assert.False(IdentityDomainRules.ValidateMfaChallengeToken(expired, "123456789", signingKey));
+
+        var secret = TotpHelper.GenerateBase32Secret(20);
+        var now = DateTime.UtcNow;
+        var code = TotpHelper.ComputeCode(secret, now);
+        Assert.True(TotpHelper.VerifyCodeWithStep(secret, code, out long step, now));
+        Assert.True(step > 0);
+    }
+
+    [Fact]
+    public void Phase2_ExamAndQuestionDomainRules_ValidateSanitizationVersionsAndBoundedCsv()
+    {
+        var rawHtml = "<p>Read carefully</p><script>alert(1)</script><img src=x onerror=\"alert(2)\" /><a href=\"javascript:void(0)\">bad</a>";
+        var cleaned = ExamDomainRules.SanitizeInstructionsHtml(rawHtml);
+        Assert.NotNull(cleaned);
+        Assert.DoesNotContain("<script", cleaned!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("onerror=", cleaned!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("javascript:", cleaned!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("<p>Read carefully</p>", cleaned!);
+
+        Assert.Equal("1.10", ExamDomainRules.ComputeNextMinorVersion(new[] { "1.0", "1.9" }, "1.9"));
+        Assert.False(ExamDomainRules.ValidateScheduleAndPricing(DateTime.UtcNow.AddHours(2), DateTime.UtcNow, 100, 40, 100m, 50m).Valid);
+        Assert.False(ExamDomainRules.ValidateScheduleAndPricing(null, null, 100, 40, 50m, 75m).Valid);
+
+        Assert.False(QuestionDomainRules.ValidateMarks(10, 15).Valid);
+        Assert.True(QuestionDomainRules.ValidateMarks(10, 2.5).Valid);
+
+        var csvWithMultiline = "QuestionText,Type\r\n\"Line 1\nLine 2\",MCQ\r\n\"Second\",MCQ\r\n\"Third\",MCQ";
+        var count = QuestionDomainRules.CountLogicalCsvDataRowsBounded(csvWithMultiline, 2, out bool exceeded);
+        Assert.True(exceeded);
+        Assert.Equal(3, count);
+
+        Assert.StartsWith("'=", CsvSecuritySanitizer.EscapeCell("=CMD('calc')"));
+    }
+
+    [Fact]
+    public void Phase3_AttemptDomainRules_ComputeDeadlinesTransitionsAndMembership()
+    {
+        Assert.Equal(6, (int)AttemptStatus.Terminated);
+
+        var start = new DateTime(2026, 11, 29, 10, 0, 0, DateTimeKind.Utc);
+        var uncapped = AttemptDomainRules.ComputeEffectiveDeadlineUtc(start, 60, 10, 30);
+        Assert.Equal(start.AddMinutes(70).AddSeconds(30), uncapped);
+
+        var scheduledEnd = start.AddMinutes(45);
+        var capped = AttemptDomainRules.ComputeEffectiveDeadlineUtc(start, 60, 10, 0, scheduledEnd, gracePeriodMinutes: 5);
+        Assert.Equal(scheduledEnd.AddMinutes(5), capped);
+
+        var pausedAt = start.AddMinutes(20);
+        var pausedAttempt = new ExamAttempt
+        {
+            StartedAt = start,
+            BaseDurationMinutes = 60,
+            Status = AttemptStatus.Paused,
+            LastPausedAt = pausedAt
+        };
+        Assert.Equal(40 * 60, AttemptDomainRules.ComputeRemainingSeconds(pausedAttempt, start.AddMinutes(55)));
+
+        Assert.True(AttemptDomainRules.CanTransition(AttemptStatus.InProgress, AttemptStatus.Submitting));
+        Assert.True(AttemptDomainRules.CanTransition(AttemptStatus.InProgress, AttemptStatus.Expired));
+        Assert.False(AttemptDomainRules.CanTransition(AttemptStatus.Terminated, AttemptStatus.InProgress));
+
+        var snapshotAttempt = new ExamAttempt { AllowedQuestionIds = new List<string> { "q-1", "q-2" } };
+        Assert.True(AttemptDomainRules.IsQuestionAllowed(snapshotAttempt, "q-1"));
+        Assert.False(AttemptDomainRules.IsQuestionAllowed(snapshotAttempt, "q-injected"));
     }
 }

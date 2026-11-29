@@ -22,8 +22,12 @@ namespace AuthService.Models
         [EmailAddress]
         public string Email { get; set; } = string.Empty;
 
+        public string? EmailNormalized { get; set; }
+
         [Required]
         public string UserName { get; set; } = string.Empty;
+
+        public string? UserNameNormalized { get; set; }
 
         [Required]
         public string PasswordHash { get; set; } = string.Empty;
@@ -58,6 +62,7 @@ namespace AuthService.Models
         // Multi-Factor Authentication (MFA)
         public bool MfaEnabled { get; set; } = false;
         public string? MfaSecret { get; set; }
+        public long? LastTotpTimeStep { get; set; }
         public List<string> MfaRecoveryCodes { get; set; } = new();
 
         // Profile details
@@ -71,6 +76,7 @@ namespace AuthService.Models
         public UserBadge Badge { get; set; } = UserBadge.Bronze;
 
         // Referral Program
+        [BsonIgnoreIfNull]
         public string? ReferralCode { get; set; }
         public string? ReferredByUserId { get; set; }
         public string? ReferredByCode { get; set; }
@@ -164,7 +170,7 @@ namespace AuthService.Models
     public class LoginRequest
     {
         [Required, EmailAddress] public string Email { get; set; } = string.Empty;
-        [Required] public string Password { get; set; } = string.Empty;
+        [Required, MinLength(6)] public string Password { get; set; } = string.Empty;
     }
 
     public class RefreshTokenRequest
@@ -215,7 +221,7 @@ namespace AuthService.Models
     public class ChangeEmailRequest
     {
         [Required, EmailAddress] public string NewEmail { get; set; } = string.Empty;
-        [Required] public string Password { get; set; } = string.Empty;
+        [Required, MinLength(6)] public string Password { get; set; } = string.Empty;
     }
 
     public class AddPhoneRequest
@@ -241,6 +247,12 @@ namespace AuthService.Models
     {
         [Required] public string UserId { get; set; } = string.Empty;
         [Required] public string Code { get; set; } = string.Empty;
+        public string? MfaChallengeToken { get; set; }
+    }
+
+    public class LogoutRequest
+    {
+        public string? RefreshToken { get; set; }
     }
 
     // ==========================================
@@ -290,7 +302,7 @@ namespace AuthService.Models
     {
         [Required, EmailAddress] public string Email { get; set; } = string.Empty;
 
-        [Required] public string Password { get; set; } = string.Empty;
+        [Required, MinLength(6)] public string Password { get; set; } = string.Empty;
         [Required] public string FullName { get; set; } = string.Empty;
         public UserRole Role { get; set; } = UserRole.Student;
         public bool IsActive { get; set; } = true;

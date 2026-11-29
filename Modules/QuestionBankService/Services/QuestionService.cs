@@ -2,8 +2,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using QuestionBankService.Domain;
 using QuestionBankService.Models;
 using Tag = QuestionBankService.Models.Tag;
 
@@ -60,7 +62,8 @@ namespace QuestionBankService.Services
             string? search = null,
             bool includeArchived = false,
             int? page = null,
-            int? pageSize = null)
+            int? pageSize = null,
+            string? ownerFilterUserId = null)
         {
             var fb = Builders<Question>.Filter;
             var filters = new List<FilterDefinition<Question>>();
@@ -68,6 +71,12 @@ namespace QuestionBankService.Services
             if (!includeArchived)
                 filters.Add(fb.Eq(q => q.IsActive, true));
             filters.Add(fb.Ne(q => q.IsExamExclusive, true));
+            if (!string.IsNullOrWhiteSpace(ownerFilterUserId))
+            {
+                filters.Add(fb.Or(
+                    fb.Eq(q => q.CreatedBy, ownerFilterUserId),
+                    fb.Eq(q => q.Status, QuestionStatus.Published)));
+            }
             if (!string.IsNullOrEmpty(categoryId))
                 filters.Add(fb.Eq(q => q.CategoryId, categoryId));
             if (!string.IsNullOrEmpty(difficultyId))
@@ -227,6 +236,10 @@ namespace QuestionBankService.Services
 
         public async Task<bool> UpdateQuestionStatusAsync(string questionId, QuestionStatus newStatus, string? updatedBy = null)
         {
+            var existing = await GetQuestionByIdAsync(questionId);
+            if (existing == null || !QuestionDomainRules.CanTransitionStatus(existing.Status, newStatus))
+                return false;
+
             bool active = newStatus != QuestionStatus.Archived;
             var update = Builders<Question>.Update
                 .Set(q => q.Status, newStatus)
@@ -269,6 +282,8 @@ namespace QuestionBankService.Services
             existing.ParentQuestionId = questionId;
             existing.Status = QuestionStatus.Draft;
             existing.IsActive = true;
+            existing.IsExamExclusive = false;
+            existing.ExclusiveExamId = null;
             existing.Version = 1;
             existing.CreatedBy = createdBy;
             existing.CreatedAt = DateTime.UtcNow;
@@ -377,10 +392,25 @@ namespace QuestionBankService.Services
 
             opt.Text = optionRequest.Text;
             opt.ImageUrl = optionRequest.ImageUrl;
-            if (optionRequest.IsCorrect && !question.CorrectOptions.Contains(optionId))
-                question.CorrectOptions.Add(optionId);
-            else if (!optionRequest.IsCorrect)
+            if (optionRequest.IsCorrect)
+            {
+                if (question.Type == QuestionType.MCQ || question.Type == QuestionType.TrueFalse)
+                {
+                    question.CorrectOptions.Clear();
+                    question.CorrectOptions.Add(optionId);
+                    question.CorrectAnswer = optionId;
+                }
+                else if (!question.CorrectOptions.Contains(optionId))
+                {
+                    question.CorrectOptions.Add(optionId);
+                }
+            }
+            else
+            {
                 question.CorrectOptions.Remove(optionId);
+                if (question.CorrectAnswer == optionId)
+                    question.CorrectAnswer = question.CorrectOptions.FirstOrDefault();
+            }
             question.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, question);
@@ -515,10 +545,14 @@ namespace QuestionBankService.Services
             return await _mongoDb.Questions.Find(filter).ToListAsync();
         }
 
-        public async Task<long> BulkUpdateStatusAsync(List<string> questionIds, QuestionStatus status)
+        public async Task<long> BulkUpdateStatusAsync(List<string> questionIds, QuestionStatus status, string? ownerUserId = null)
         {
             if (questionIds == null || questionIds.Count == 0) return 0;
-            var filter = Builders<Question>.Filter.In(q => q.Id, questionIds);
+            var fb = Builders<Question>.Filter;
+            var filter = fb.In(q => q.Id, questionIds);
+            if (!string.IsNullOrWhiteSpace(ownerUserId))
+                filter = fb.And(filter, fb.Eq(q => q.CreatedBy, ownerUserId));
+
             var update = Builders<Question>.Update
                 .Set(q => q.Status, status)
                 .Set(q => q.IsActive, status != QuestionStatus.Archived)
@@ -817,9 +851,10 @@ namespace QuestionBankService.Services
             var categories = await _mongoDb.Categories.Find(_ => true).ToListAsync();
             var subjects = await _mongoDb.Subjects.Find(_ => true).ToListAsync();
             var topics = await _mongoDb.Topics.Find(_ => true).ToListAsync();
+            var difficulties = await _mongoDb.Difficulties.Find(_ => true).ToListAsync();
 
-            // Phase 1: Resolve matching Question Bank pools per rule before allocation
-            var prepared = new List<(int Index, RandomBankQuestionRule Rule, string RuleLabel, List<Question> Pool)>(rules.Count);
+            // Phase 1: Resolve matching Question Bank ID pools per rule before allocation
+            var prepared = new List<(int Index, RandomBankQuestionRule Rule, string RuleLabel, List<string> CandidateIds)>(rules.Count);
 
             for (int i = 0; i < rules.Count; i++)
             {
@@ -934,8 +969,17 @@ namespace QuestionBankService.Services
 
                 if (!string.IsNullOrWhiteSpace(rule.Difficulty))
                 {
-                    var escapedDiff = Regex.Escape(rule.Difficulty.Trim());
-                    filters.Add(fb.Regex(q => q.DifficultyId, new BsonRegularExpression($"^{escapedDiff}$", "i")));
+                    var diffQuery = rule.Difficulty.Trim();
+                    var diffMatches = difficulties
+                        .Where(d => d.Id.Equals(diffQuery, StringComparison.OrdinalIgnoreCase) ||
+                                    d.Name.Trim().Equals(diffQuery, StringComparison.OrdinalIgnoreCase))
+                        .SelectMany(d => new[] { d.Id, d.Name })
+                        .Append(diffQuery)
+                        .Where(x => !string.IsNullOrWhiteSpace(x))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Select(m => fb.Regex(q => q.DifficultyId, new BsonRegularExpression($"^{Regex.Escape(m)}$", "i")))
+                        .ToList();
+                    filters.Add(fb.Or(diffMatches));
                 }
 
                 if (rule.QuestionType.HasValue && Enum.IsDefined(typeof(QuestionType), rule.QuestionType.Value))
@@ -943,13 +987,17 @@ namespace QuestionBankService.Services
                     filters.Add(fb.Eq(q => q.Type, (QuestionType)rule.QuestionType.Value));
                 }
 
-                var candidates = await _mongoDb.Questions.Find(fb.And(filters)).ToListAsync();
+                var candidateIds = await _mongoDb.Questions
+                    .Find(fb.And(filters))
+                    .Project(q => q.Id)
+                    .ToListAsync();
+
                 var labelParts = new[] { rule.Topic?.Trim(), rule.Subject?.Trim(), rule.Category?.Trim(), rule.Difficulty?.Trim() }
                     .Where(s => !string.IsNullOrEmpty(s))
                     .ToList();
                 var ruleLabel = labelParts.Count > 0 ? string.Join(" / ", labelParts) : "Question Bank";
 
-                if (candidates.Count == 0)
+                if (candidateIds.Count == 0)
                 {
                     return new RandomSelectionResult
                     {
@@ -958,38 +1006,38 @@ namespace QuestionBankService.Services
                     };
                 }
 
-                prepared.Add((i, rule, ruleLabel, candidates));
+                prepared.Add((i, rule, ruleLabel, candidateIds));
             }
 
             // Phase 2: Allocate most-constrained rules first (fewest spare questions) so broad rules don't starve narrow topic rules
             var allocationOrder = prepared
-                .OrderBy(p => p.Pool.Count - p.Rule.Count)
-                .ThenBy(p => p.Pool.Count)
+                .OrderBy(p => p.CandidateIds.Count - p.Rule.Count)
+                .ThenBy(p => p.CandidateIds.Count)
                 .ThenBy(p => p.Index)
                 .ToList();
 
             var usedIds = new HashSet<string>();
-            var sectionResults = new RandomSelectionSectionResult[rules.Count];
+            var pickedBuckets = new (string SectionTitle, int RequestedCount, List<string> PickedIds)[rules.Count];
 
             foreach (var item in allocationOrder)
             {
-                var remainingCandidates = item.Pool.Where(q => !usedIds.Contains(q.Id)).ToList();
+                var remainingIds = item.CandidateIds.Where(id => !usedIds.Contains(id)).ToList();
 
-                if (remainingCandidates.Count < item.Rule.Count && !allowPartial)
+                if (remainingIds.Count < item.Rule.Count && !allowPartial)
                 {
                     return new RandomSelectionResult
                     {
                         Success = false,
-                        Message = $"Requested {item.Rule.Count} question(s) for '{item.RuleLabel}', but only {remainingCandidates.Count} available in Question Bank."
+                        Message = $"Requested {item.Rule.Count} question(s) for '{item.RuleLabel}', but only {remainingIds.Count} available in Question Bank."
                     };
                 }
 
-                var shuffled = remainingCandidates.ToArray();
+                var shuffled = remainingIds.ToArray();
                 RandomNumberGenerator.Shuffle(shuffled.AsSpan());
-                var picked = shuffled.Take(Math.Min(item.Rule.Count, shuffled.Length)).ToList();
+                var pickedIds = shuffled.Take(Math.Min(item.Rule.Count, shuffled.Length)).ToList();
 
-                foreach (var q in picked)
-                    usedIds.Add(q.Id);
+                foreach (var id in pickedIds)
+                    usedIds.Add(id);
 
                 var secTitle = !string.IsNullOrWhiteSpace(item.Rule.SectionTitle)
                     ? item.Rule.SectionTitle.Trim()
@@ -999,16 +1047,31 @@ namespace QuestionBankService.Services
                             ? item.Rule.Subject.Trim()
                             : $"Section {item.Index + 1}"));
 
-                sectionResults[item.Index] = new RandomSelectionSectionResult
-                {
-                    SectionTitle = secTitle,
-                    RequestedCount = item.Rule.Count,
-                    Questions = picked
-                };
+                pickedBuckets[item.Index] = (secTitle, item.Rule.Count, pickedIds);
             }
 
-            // Phase 3: Restore user-specified rule order
-            response.Sections.AddRange(sectionResults);
+            // Phase 3: Hydrate selected Question documents in one query preserving requested rule order
+            var allSelectedIds = pickedBuckets.SelectMany(b => b.PickedIds).Distinct().ToList();
+            var hydratedById = allSelectedIds.Count > 0
+                ? (await _mongoDb.Questions.Find(Builders<Question>.Filter.In(q => q.Id, allSelectedIds)).ToListAsync())
+                    .ToDictionary(q => q.Id, StringComparer.Ordinal)
+                : new Dictionary<string, Question>();
+
+            foreach (var bucket in pickedBuckets)
+            {
+                var pickedQuestions = bucket.PickedIds
+                    .Select(id => hydratedById.TryGetValue(id, out var q) ? q : null)
+                    .Where(q => q != null)
+                    .Cast<Question>()
+                    .ToList();
+
+                response.Sections.Add(new RandomSelectionSectionResult
+                {
+                    SectionTitle = bucket.SectionTitle,
+                    RequestedCount = bucket.RequestedCount,
+                    Questions = pickedQuestions
+                });
+            }
 
             int totalPicked = response.Sections.Sum(s => s.Questions.Count);
             response.Message = $"Selected {totalPicked} random question(s) across {response.Sections.Count} section(s).";
@@ -1044,6 +1107,17 @@ namespace QuestionBankService.Services
             string defaultSectionTitle = "Section 1")
         {
             var result = new BulkQuestionImportResult { DryRun = dryRun };
+
+            int boundedRows = QuestionDomainRules.CountLogicalCsvDataRowsBounded(csvContent, MaxCsvDataRows, out bool exceededPrecheck);
+            if (exceededPrecheck)
+            {
+                var limitMsg = $"CSV exceeds maximum limit of {MaxCsvDataRows} questions per upload.";
+                result.TotalRows = boundedRows;
+                result.FailedCount = 1;
+                result.Errors.Add(new CsvImportErrorDto { RowNumber = 1, Error = limitMsg });
+                result.Message = limitMsg;
+                return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
+            }
 
             List<List<string>> rows;
             try
@@ -2010,10 +2084,18 @@ namespace QuestionBankService.Services
             return records;
         }
 
-        public async Task<(byte[] Bytes, string ContentType, string FileName)> ExportQuestionsAsync(ExportQuestionsRequest filterRequest)
+        public async Task<(byte[] Bytes, string ContentType, string FileName)> ExportQuestionsAsync(
+            ExportQuestionsRequest filterRequest,
+            string? restrictToOwnerId = null)
         {
             var fb = Builders<Question>.Filter;
             var filters = new List<FilterDefinition<Question>> { fb.Eq(q => q.IsActive, true) };
+
+            if (!string.IsNullOrWhiteSpace(restrictToOwnerId))
+            {
+                filters.Add(fb.Eq(q => q.CreatedBy, restrictToOwnerId));
+                filters.Add(fb.Ne(q => q.IsExamExclusive, true));
+            }
 
             if (filterRequest.CategoryIds != null && filterRequest.CategoryIds.Count > 0)
                 filters.Add(fb.In(q => q.CategoryId, filterRequest.CategoryIds));
@@ -2032,13 +2114,13 @@ namespace QuestionBankService.Services
                 foreach (var q in dtos)
                 {
                     sb.AppendLine(string.Join(",",
-                        CsvEscape(q.Id),
-                        CsvEscape(q.QuestionText),
-                        CsvEscape(q.Type.ToString()),
+                        CsvSecuritySanitizer.EscapeCell(q.Id),
+                        CsvSecuritySanitizer.EscapeCell(q.QuestionText),
+                        CsvSecuritySanitizer.EscapeCell(q.Type.ToString()),
                         q.Marks.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        CsvEscape(q.CorrectAnswer ?? string.Join("|", q.CorrectOptions)),
-                        CsvEscape(q.DifficultyId),
-                        CsvEscape(q.Status.ToString())));
+                        CsvSecuritySanitizer.EscapeCell(q.CorrectAnswer ?? string.Join("|", q.CorrectOptions)),
+                        CsvSecuritySanitizer.EscapeCell(q.DifficultyId),
+                        CsvSecuritySanitizer.EscapeCell(q.Status.ToString())));
                 }
                 return (Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", $"questions_export_{DateTime.UtcNow:yyyyMMddHHmmss}.csv");
             }
@@ -2071,13 +2153,7 @@ namespace QuestionBankService.Services
             IsActive = true
         };
 
-        private static string CsvEscape(string? val)
-        {
-            var s = val ?? string.Empty;
-            if (s.Contains(',') || s.Contains('"') || s.Contains('\n') || s.Contains('\r'))
-                return $"\"{s.Replace("\"", "\"\"")}\"";
-            return s;
-        }
+        private static string CsvEscape(string? val) => CsvSecuritySanitizer.EscapeCell(val);
 
         private static List<string> SplitCsvLine(string line) =>
             ParseCsvRecords(line).FirstOrDefault() ?? new List<string>();
@@ -2096,6 +2172,10 @@ namespace QuestionBankService.Services
 
         public async Task<bool> AddReviewLogAsync(string questionId, string reviewerId, QuestionStatus action, string comment)
         {
+            var existing = await GetQuestionByIdAsync(questionId);
+            if (existing == null || !QuestionDomainRules.CanTransitionStatus(existing.Status, action))
+                return false;
+
             var log = new ReviewLog
             {
                 ReviewerId = reviewerId,

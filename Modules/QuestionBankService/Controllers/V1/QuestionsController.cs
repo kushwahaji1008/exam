@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using QuestionBankService.Domain;
 using QuestionBankService.Models;
 using QuestionBankService.Services;
 
@@ -21,8 +22,17 @@ namespace QuestionBankService.Controllers.V1
             _logger = logger;
         }
 
-        private string? GetUserId() => User.FindFirst("userId")?.Value;
+        private string? GetUserId() => User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
         private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private bool IsOwnerOrAdmin(Question question) => IsAdmin() || string.Equals(question.CreatedBy, GetUserId(), StringComparison.Ordinal);
+
+        private async Task<(Question? Question, IActionResult? Error)> LoadOwnedQuestionAsync(string questionId)
+        {
+            var question = await _questionService.GetQuestionByIdAsync(questionId);
+            if (question == null) return (null, NotFound(new { message = "Question not found" }));
+            if (!IsOwnerOrAdmin(question)) return (null, Forbid());
+            return (question, null);
+        }
 
         #region 1. Questions (CRUD)
 
@@ -41,7 +51,8 @@ namespace QuestionBankService.Controllers.V1
         {
             var questions = await _questionService.GetAllQuestionsAsync(
                 categoryId, difficultyId, subjectId, topicId, status, type, search,
-                includeArchived: status == QuestionStatus.Archived, page: page, pageSize: pageSize);
+                includeArchived: status == QuestionStatus.Archived, page: page, pageSize: pageSize,
+                ownerFilterUserId: IsAdmin() ? null : GetUserId());
             return Ok(questions.Select(QuestionService.ToQuestionDto).ToList());
         }
 
@@ -50,6 +61,9 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> CreateQuestion([FromBody] CreateQuestionRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (validMarks, marksErr) = QuestionDomainRules.ValidateMarks(request.Marks, request.NegativeMarks ?? 0);
+            if (!validMarks) return BadRequest(new { message = marksErr });
+
             var question = await _questionService.CreateQuestionAsync(request, GetUserId() ?? string.Empty);
             return Ok(new { message = "Question created successfully", question = QuestionService.ToQuestionDto(question) });
         }
@@ -60,16 +74,25 @@ namespace QuestionBankService.Controllers.V1
         {
             var question = await _questionService.GetQuestionByIdAsync(questionId);
             if (question == null) return NotFound(new { message = "Question not found" });
-            return Ok(QuestionService.ToQuestionWithAnswer(question));
+
+            if (IsOwnerOrAdmin(question))
+                return Ok(QuestionService.ToQuestionWithAnswer(question));
+
+            if (question.IsExamExclusive || question.Status != QuestionStatus.Published)
+                return Forbid();
+
+            return Ok(QuestionService.ToQuestionDto(question));
         }
 
         [HttpPut("{questionId}")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateQuestion(string questionId, [FromBody] Question updatedQuestion)
         {
-            var question = await _questionService.GetQuestionByIdAsync(questionId);
-            if (question == null) return NotFound(new { message = "Question not found" });
-            if (question.CreatedBy != GetUserId() && !IsAdmin()) return Forbid();
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
+            var (validMarks, marksErr) = QuestionDomainRules.ValidateMarks(updatedQuestion.Marks, updatedQuestion.NegativeMarks ?? 0);
+            if (!validMarks) return BadRequest(new { message = marksErr });
 
             var success = await _questionService.UpdateQuestionAsync(questionId, updatedQuestion, GetUserId());
             if (!success) return BadRequest(new { message = "Failed to update question" });
@@ -80,9 +103,8 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PatchQuestion(string questionId, [FromBody] object patchData)
         {
-            var question = await _questionService.GetQuestionByIdAsync(questionId);
-            if (question == null) return NotFound(new { message = "Question not found" });
-            if (question.CreatedBy != GetUserId() && !IsAdmin()) return Forbid();
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
 
             var success = await _questionService.PatchQuestionAsync(questionId, patchData, GetUserId());
             return success ? Ok(new { message = "Question partially updated" }) : BadRequest(new { message = "Invalid patch payload" });
@@ -92,9 +114,8 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteQuestion(string questionId)
         {
-            var question = await _questionService.GetQuestionByIdAsync(questionId);
-            if (question == null) return NotFound(new { message = "Question not found" });
-            if (question.CreatedBy != GetUserId() && !IsAdmin()) return Forbid();
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
 
             var success = await _questionService.DeleteQuestionAsync(questionId);
             if (!success) return BadRequest(new { message = "Failed to delete question" });
@@ -109,38 +130,55 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PublishQuestion(string questionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.UpdateQuestionStatusAsync(questionId, QuestionStatus.Published, GetUserId());
-            return success ? Ok(new { message = "Question published successfully" }) : NotFound(new { message = "Question not found." });
+            return success ? Ok(new { message = "Question published successfully" }) : BadRequest(new { message = "Cannot publish question from its current state." });
         }
 
         [HttpPost("{questionId}/unpublish")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UnpublishQuestion(string questionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.UpdateQuestionStatusAsync(questionId, QuestionStatus.Draft, GetUserId());
-            return success ? Ok(new { message = "Question unpublished and reverted to Draft" }) : NotFound(new { message = "Question not found." });
+            return success ? Ok(new { message = "Question unpublished and reverted to Draft" }) : BadRequest(new { message = "Cannot unpublish question from its current state." });
         }
 
         [HttpPost("{questionId}/archive")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ArchiveQuestion(string questionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.ArchiveQuestionAsync(questionId, GetUserId());
-            return success ? Ok(new { message = "Question archived" }) : NotFound(new { message = "Question not found." });
+            return success ? Ok(new { message = "Question archived" }) : BadRequest(new { message = "Cannot archive question from its current state." });
         }
 
         [HttpPost("{questionId}/restore")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> RestoreQuestion(string questionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.RestoreQuestionAsync(questionId, GetUserId());
-            return success ? Ok(new { message = "Question restored" }) : NotFound(new { message = "Question not found." });
+            return success ? Ok(new { message = "Question restored" }) : BadRequest(new { message = "Cannot restore question from its current state." });
         }
 
         [HttpPost("{questionId}/duplicate")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DuplicateQuestion(string questionId)
         {
+            var existing = await _questionService.GetQuestionByIdAsync(questionId);
+            if (existing == null) return NotFound(new { message = "Question not found." });
+            if (!IsOwnerOrAdmin(existing) && (existing.IsExamExclusive || existing.Status != QuestionStatus.Published))
+                return Forbid();
+
             var copy = await _questionService.DuplicateQuestionAsync(questionId, GetUserId() ?? "SYSTEM");
             return copy != null ? Ok(new { message = "Question duplicated", newQuestionId = copy.Id, question = QuestionService.ToQuestionDto(copy) }) : NotFound(new { message = "Question not found." });
         }
@@ -153,6 +191,9 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetQuestionVersions(string questionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var versions = await _questionService.GetQuestionVersionsAsync(questionId);
             return Ok(versions);
         }
@@ -161,6 +202,9 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetQuestionVersion(string questionId, string versionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var version = await _questionService.GetQuestionVersionByIdAsync(versionId);
             if (version == null || version.OriginalQuestionId != questionId)
                 return NotFound(new { message = "Version not found" });
@@ -171,6 +215,9 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CreateQuestionVersion(string questionId, [FromBody] object? versionData = null)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var snapshot = await _questionService.CreateQuestionVersionAsync(questionId, GetUserId() ?? "SYSTEM");
             if (snapshot == null) return NotFound(new { message = "Question not found" });
             return Ok(new { message = "New version created", version = snapshot });
@@ -180,6 +227,9 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> RestoreQuestionVersion(string questionId, string versionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.RestoreQuestionVersionAsync(questionId, versionId, GetUserId() ?? "SYSTEM");
             return success ? Ok(new { message = $"Rolled back to version {versionId}" }) : NotFound(new { message = "Question or version not found" });
         }
@@ -192,9 +242,9 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetQuestionOptions(string questionId)
         {
-            var question = await _questionService.GetQuestionByIdAsync(questionId);
-            if (question == null) return NotFound(new { message = "Question not found" });
-            return Ok(new { options = question.Options, correctOptions = question.CorrectOptions });
+            var (question, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+            return Ok(new { options = question!.Options, correctOptions = question.CorrectOptions });
         }
 
         [HttpPost("{questionId}/options")]
@@ -202,6 +252,9 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> AddQuestionOption(string questionId, [FromBody] OptionRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var added = await _questionService.AddQuestionOptionAsync(questionId, request);
             return added != null ? Ok(new { message = "Option added", option = added }) : NotFound(new { message = "Question not found" });
         }
@@ -211,6 +264,9 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> UpdateQuestionOption(string questionId, string optionId, [FromBody] OptionRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.UpdateQuestionOptionAsync(questionId, optionId, request);
             return success ? Ok(new { message = "Option updated" }) : NotFound(new { message = "Question or option not found" });
         }
@@ -219,6 +275,9 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteQuestionOption(string questionId, string optionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.DeleteQuestionOptionAsync(questionId, optionId);
             return success ? Ok(new { message = "Option deleted" }) : NotFound(new { message = "Question or option not found" });
         }
@@ -426,17 +485,25 @@ namespace QuestionBankService.Controllers.V1
         #region 10. Bulk Operations
 
         [HttpPost("~/api/v{version:apiVersion}/questions/bulk")]
-        [Authorize]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetQuestionsByIds([FromBody] List<string> questionIds)
         {
             if (questionIds == null || questionIds.Count > 200)
                 return BadRequest(new { message = "Provide between 0 and 200 question IDs." });
 
             var questions = await _questionService.GetQuestionsByIdsAsync(questionIds);
-            if (User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin"))
+            if (IsAdmin())
                 return Ok(questions.Select(QuestionService.ToQuestionWithAnswer).ToList());
 
-            return Ok(questions.Select(QuestionService.ToQuestionDto).ToList());
+            var userId = GetUserId();
+            var scoped = questions
+                .Where(q => q.CreatedBy == userId || (!q.IsExamExclusive && q.Status == QuestionStatus.Published))
+                .Select(q => q.CreatedBy == userId
+                    ? (object)QuestionService.ToQuestionWithAnswer(q)
+                    : QuestionService.ToQuestionDto(q))
+                .ToList();
+
+            return Ok(scoped);
         }
 
         private const long MaxCsvUploadBytes = 10 * 1024 * 1024; // 10 MB
@@ -492,7 +559,7 @@ namespace QuestionBankService.Controllers.V1
                 defaultTopicId,
                 defaultStatus);
 
-            if (result.TotalRows == 0 && result.Errors.Count == 0)
+            if (result.TotalRows == 0 || (result.ImportedCount == 0 && result.FailedCount > 0 && result.Errors.Any(e => e.RowNumber == 1)))
                 return BadRequest(result);
 
             if (!dryRun && ((!skipInvalidRows && result.Errors.Count > 0) || (result.ImportedCount == 0 && result.FailedCount > 0)))
@@ -517,7 +584,7 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> ExportQuestions([FromBody] ExportQuestionsRequest? exportFilters = null)
         {
             var req = exportFilters ?? new ExportQuestionsRequest();
-            var (bytes, contentType, fileName) = await _questionService.ExportQuestionsAsync(req);
+            var (bytes, contentType, fileName) = await _questionService.ExportQuestionsAsync(req, IsAdmin() ? null : GetUserId());
             return File(bytes, contentType, fileName);
         }
 
@@ -525,7 +592,7 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> BulkPublish([FromBody] List<string> questionIds)
         {
-            var modified = await _questionService.BulkUpdateStatusAsync(questionIds, QuestionStatus.Published);
+            var modified = await _questionService.BulkUpdateStatusAsync(questionIds, QuestionStatus.Published, IsAdmin() ? null : GetUserId());
             return Ok(new { message = $"{modified} questions published", count = modified });
         }
 
@@ -533,7 +600,7 @@ namespace QuestionBankService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> BulkArchive([FromBody] List<string> questionIds)
         {
-            var modified = await _questionService.BulkUpdateStatusAsync(questionIds, QuestionStatus.Archived);
+            var modified = await _questionService.BulkUpdateStatusAsync(questionIds, QuestionStatus.Archived, IsAdmin() ? null : GetUserId());
             return Ok(new { message = $"{modified} questions archived", count = modified });
         }
 
@@ -554,15 +621,24 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> GetReviewQueue()
         {
             var queue = await _questionService.GetReviewQueueAsync();
-            return Ok(queue.Select(QuestionService.ToQuestionWithAnswer).ToList());
+            var userId = GetUserId();
+            var scoped = IsAdmin()
+                ? queue
+                : queue.Where(q => !q.IsExamExclusive || q.CreatedBy == userId).ToList();
+            return Ok(scoped.Select(q => q.CreatedBy == userId || IsAdmin()
+                ? (object)QuestionService.ToQuestionWithAnswer(q)
+                : QuestionService.ToQuestionDto(q)).ToList());
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/{questionId}/submit-review")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> SubmitForReview(string questionId)
         {
+            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
+            if (authError != null) return authError;
+
             var success = await _questionService.AddReviewLogAsync(questionId, GetUserId() ?? "SYSTEM", QuestionStatus.PendingReview, "Submitted for review");
-            return success ? Ok(new { message = "Question submitted for review" }) : NotFound(new { message = "Question not found" });
+            return success ? Ok(new { message = "Question submitted for review" }) : BadRequest(new { message = "Cannot submit question for review from its current state." });
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/{questionId}/approve")]
@@ -570,8 +646,15 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> ApproveQuestion(string questionId, [FromBody] ReviewCommentRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var success = await _questionService.AddReviewLogAsync(questionId, GetUserId() ?? "SYSTEM", QuestionStatus.Approved, request.Comment);
-            return success ? Ok(new { message = "Question approved" }) : NotFound(new { message = "Question not found" });
+            var question = await _questionService.GetQuestionByIdAsync(questionId);
+            if (question == null) return NotFound(new { message = "Question not found" });
+
+            var reviewerId = GetUserId() ?? "SYSTEM";
+            if (!IsAdmin() && (question.IsExamExclusive || string.Equals(question.CreatedBy, reviewerId, StringComparison.Ordinal)))
+                return Forbid();
+
+            var success = await _questionService.AddReviewLogAsync(questionId, reviewerId, QuestionStatus.Approved, request.Comment);
+            return success ? Ok(new { message = "Question approved" }) : BadRequest(new { message = "Cannot approve question from its current state." });
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/{questionId}/reject")]
@@ -579,8 +662,15 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> RejectQuestion(string questionId, [FromBody] ReviewCommentRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var success = await _questionService.AddReviewLogAsync(questionId, GetUserId() ?? "SYSTEM", QuestionStatus.Rejected, request.Comment);
-            return success ? Ok(new { message = "Question rejected" }) : NotFound(new { message = "Question not found" });
+            var question = await _questionService.GetQuestionByIdAsync(questionId);
+            if (question == null) return NotFound(new { message = "Question not found" });
+
+            var reviewerId = GetUserId() ?? "SYSTEM";
+            if (!IsAdmin() && question.IsExamExclusive && !string.Equals(question.CreatedBy, reviewerId, StringComparison.Ordinal))
+                return Forbid();
+
+            var success = await _questionService.AddReviewLogAsync(questionId, reviewerId, QuestionStatus.Rejected, request.Comment);
+            return success ? Ok(new { message = "Question rejected" }) : BadRequest(new { message = "Cannot reject question from its current state." });
         }
 
         #endregion

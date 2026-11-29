@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AuthService.Domain;
 using AuthService.Models;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -71,8 +72,17 @@ namespace AuthService.Services
 
         public async Task<(bool Success, string Message, string? UserId)> CreateUserAsync(CreateUserAdminRequest request)
         {
-            var normalizedEmail = request.Email.Trim().ToLowerInvariant();
-            var exists = await _mongoDb.Users.Find(u => u.Email.ToLower() == normalizedEmail && !u.IsDeleted).AnyAsync();
+            var trimmedEmail = (request.Email ?? string.Empty).Trim();
+            var normalizedEmail = IdentityDomainRules.NormalizeIdentifier(trimmedEmail);
+            var normalizedUserName = IdentityDomainRules.NormalizeIdentifier(normalizedEmail.Split('@')[0]);
+            var exists = await _mongoDb.Users.Find(u => (u.EmailNormalized == normalizedEmail || u.Email == normalizedEmail || u.Email == trimmedEmail) && !u.IsDeleted).AnyAsync();
+            if (!exists)
+            {
+                var regex = new BsonRegularExpression($"^{Regex.Escape(trimmedEmail)}$", "i");
+                exists = await _mongoDb.Users.Find(Builders<User>.Filter.And(
+                    Builders<User>.Filter.Eq(u => u.IsDeleted, false),
+                    Builders<User>.Filter.Regex(u => u.Email, regex))).AnyAsync();
+            }
             if (exists) return (false, "User with this email already exists.", null);
 
             string uniqueNineDigitId = string.Empty;
@@ -88,7 +98,9 @@ namespace AuthService.Services
             {
                 UserId = uniqueNineDigitId,
                 Email = normalizedEmail,
-                UserName = normalizedEmail.Split('@')[0],
+                EmailNormalized = normalizedEmail,
+                UserName = normalizedUserName,
+                UserNameNormalized = normalizedUserName,
                 PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password),
                 FullName = request.FullName,
                 Role = request.Role,
@@ -107,16 +119,29 @@ namespace AuthService.Services
             return (true, "User created successfully.", user.UserId);
         }
 
+        public async Task<UserRole?> GetUserRoleAsync(string userId)
+        {
+            return await _mongoDb.Users
+                .Find(u => u.UserId == userId && !u.IsDeleted)
+                .Project(u => (UserRole?)u.Role)
+                .FirstOrDefaultAsync();
+        }
+
         public async Task<User?> GetUserByIdAsync(string userId)
         {
             var user = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
             if (user != null)
             {
-                user.PasswordHash = "HIDDEN";
+                user.PasswordHash = string.Empty;
                 user.MfaSecret = null;
                 user.MfaRecoveryCodes = new List<string>();
                 user.Otp = null;
+                user.OtpExpiry = null;
+                user.OtpAttemptCount = 0;
+                user.PendingEmail = null;
                 user.PhoneOtp = null;
+                user.PhoneOtpExpiry = null;
+                user.PhoneOtpAttemptCount = 0;
                 user.Sessions = new List<ActiveSession>();
             }
             return user;
@@ -124,13 +149,16 @@ namespace AuthService.Services
 
         public async Task<bool> UpdateUserAsync(string userId, UpdateUserAdminRequest request)
         {
+            var existing = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
+            if (existing == null) return false;
+
             var update = Builders<User>.Update
                 .Set(u => u.FullName, request.FullName)
                 .Set(u => u.Role, request.Role)
                 .Set(u => u.IsActive, request.IsActive)
                 .Set(u => u.IsEmailVerified, request.IsEmailVerified);
 
-            if (!request.IsActive)
+            if (!request.IsActive || existing.Role != request.Role)
             {
                 update = update.Set(u => u.Sessions, new List<ActiveSession>());
             }
@@ -166,7 +194,15 @@ namespace AuthService.Services
                             updates.Add(Builders<User>.Update.Set(u => u.FullName, val.GetString() ?? user.FullName));
                             break;
                         case "phone":
-                            updates.Add(Builders<User>.Update.Set(u => u.Phone, val.ValueKind == JsonValueKind.Null ? null : val.GetString()));
+                            var updatedPhone = val.ValueKind == JsonValueKind.Null ? null : val.GetString();
+                            updates.Add(Builders<User>.Update.Set(u => u.Phone, updatedPhone));
+                            if (!string.Equals(user.Phone?.Trim(), updatedPhone?.Trim(), StringComparison.Ordinal))
+                            {
+                                updates.Add(Builders<User>.Update.Set(u => u.IsPhoneVerified, false));
+                                updates.Add(Builders<User>.Update.Set(u => u.PhoneOtp, null));
+                                updates.Add(Builders<User>.Update.Set(u => u.PhoneOtpExpiry, null));
+                                updates.Add(Builders<User>.Update.Set(u => u.PhoneOtpAttemptCount, 0));
+                            }
                             break;
                         case "gender" when val.ValueKind == JsonValueKind.String:
                             updates.Add(Builders<User>.Update.Set(u => u.Gender, val.GetString() ?? string.Empty));

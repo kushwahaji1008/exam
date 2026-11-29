@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <RootNamespace>ExamPlatform.BuildingBlocks.Observability</RootNamespace>
+    <AssemblyName>BuildingBlocks.Observability</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Common\BuildingBlocks.Common.csproj" />
+    <ProjectReference Include="..\Abstractions\BuildingBlocks.Abstractions.csproj" />
+    <ProjectReference Include="..\Security\BuildingBlocks.Security.csproj" />
+    <ProjectReference Include="..\Persistence\BuildingBlocks.Persistence.csproj" />
+    <ProjectReference Include="..\Messaging\BuildingBlocks.Messaging.csproj" />
+  </ItemGroup>
+</Project>

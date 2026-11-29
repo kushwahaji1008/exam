@@ -21,11 +21,17 @@ namespace ExamService.Controllers.V1
             _logger = logger;
         }
 
-        private string? GetCurrentUserId() => User.FindFirst("userId")?.Value;
-        private string? GetCurrentUserRole() =>
-            User.FindAll(ClaimTypes.Role).Select(c => c.Value).FirstOrDefault(v => !int.TryParse(v, out _))
-            ?? User.FindFirst(ClaimTypes.Role)?.Value;
-        private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private string? GetCurrentUserId() => ExamAuthorizationHelper.GetUserId(User);
+        private string? GetCurrentUserRole() => ExamAuthorizationHelper.GetUserRole(User);
+        private bool IsStaff() => ExamAuthorizationHelper.IsStaff(User);
+
+        private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamOrErrorAsync(string examId)
+        {
+            var exam = await _examService.GetExamByIdAsync(examId);
+            if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
+            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            return (exam, null);
+        }
 
         // ==========================================
         // CORE CRUD
@@ -71,41 +77,15 @@ namespace ExamService.Controllers.V1
 
             if (!IsStaff())
             {
-                var userId = GetCurrentUserId() ?? string.Empty;
-                bool isVisibleStatus = exam.Status is ExamStatus.Published or ExamStatus.Scheduled or ExamStatus.Active or ExamStatus.Completed;
-                bool isBlocked = exam.BlockedStudents.Contains(userId);
-                bool isAllowed = exam.AllowedStudents.Count == 0 || exam.AllowedStudents.Contains(userId);
-
-                if (!isVisibleStatus || isBlocked || !isAllowed)
+                if (!ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId()))
                     return Forbid();
 
-                // Strip AllowedStudents / BlockedStudents candidate PII for students
-                return Ok(new
-                {
-                    exam.Id,
-                    exam.ExamId,
-                    exam.CourseId,
-                    exam.Title,
-                    exam.Description,
-                    exam.DurationMinutes,
-                    exam.ScheduledStartTime,
-                    exam.ScheduledEndTime,
-                    exam.Type,
-                    exam.Status,
-                    exam.CreatedBy,
-                    exam.CreatedAt,
-                    exam.QuestionIds,
-                    exam.Sections,
-                    exam.Settings,
-                    exam.Grading,
-                    exam.InstructionsHtml,
-                    exam.TotalMarks,
-                    exam.PassingMarks,
-                    exam.Price,
-                    exam.DiscountPrice,
-                    exam.Version
-                });
+                // Strip candidate PII and questionIds arrays for non-staff callers
+                return Ok(ExamAuthorizationHelper.ToStudentSafeExam(exam));
             }
+
+            if (exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy))
+                return Forbid();
 
             return Ok(exam);
         }
@@ -115,6 +95,9 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> UpdateExam(string examId, [FromBody] Exam updatedExam)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             if (updatedExam.ScheduledStartTime.HasValue && updatedExam.ScheduledEndTime.HasValue &&
                 updatedExam.ScheduledEndTime.Value < updatedExam.ScheduledStartTime.Value)
             {
@@ -137,6 +120,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PatchExam(string examId, [FromBody] object patchData)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.PatchExamAsync(examId, patchData);
             return success ? Ok(new { message = "Exam patched" }) : NotFound(new { message = "Exam not found or invalid patch payload" });
         }
@@ -145,6 +131,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.DeleteExamAsync(examId);
             return success ? Ok(new { message = "Exam deleted" }) : NotFound();
         }
@@ -157,6 +146,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PublishExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ChangeExamStatusAsync(examId, ExamStatus.Published);
             return success ? Ok(new { message = "Exam published" }) : NotFound(new { message = "Exam not found" });
         }
@@ -165,6 +157,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UnpublishExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ChangeExamStatusAsync(examId, ExamStatus.Draft);
             return success ? Ok(new { message = "Exam unpublished" }) : NotFound(new { message = "Exam not found" });
         }
@@ -173,6 +168,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ActivateExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ActivateExamAsync(examId);
             return success ? Ok(new { message = "Exam activated" }) : NotFound(new { message = "Exam not found" });
         }
@@ -181,6 +179,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeactivateExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ChangeExamStatusAsync(examId, ExamStatus.Published);
             return success ? Ok(new { message = "Exam deactivated" }) : NotFound(new { message = "Exam not found" });
         }
@@ -189,6 +190,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ArchiveExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ChangeExamStatusAsync(examId, ExamStatus.Archived);
             return success ? Ok(new { message = "Exam archived" }) : NotFound(new { message = "Exam not found" });
         }
@@ -197,6 +201,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> RestoreExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ChangeExamStatusAsync(examId, ExamStatus.Draft);
             return success ? Ok(new { message = "Exam restored" }) : NotFound(new { message = "Exam not found" });
         }
@@ -205,6 +212,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DuplicateExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var newExamId = await _examService.CloneExamAsync(examId, GetCurrentUserId()!);
             return newExamId != null ? Ok(new { message = "Exam duplicated", newExamId }) : NotFound(new { message = "Exam not found" });
         }
@@ -213,6 +223,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CloneExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var newExamId = await _examService.CloneExamAsync(examId, GetCurrentUserId()!);
             return newExamId != null ? Ok(new { message = "Exam cloned", newExamId }) : NotFound(new { message = "Exam not found" });
         }
@@ -226,13 +239,19 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> GetExamSettings(string examId)
         {
             var exam = await _examService.GetExamByIdAsync(examId);
-            return exam == null ? NotFound() : Ok(new { settings = exam.Settings });
+            if (exam == null) return NotFound();
+            if (!IsStaff() && !ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId())) return Forbid();
+            if (IsStaff() && exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+            return Ok(new { settings = exam.Settings });
         }
 
         [HttpPut("{examId}/settings")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateExamSettings(string examId, [FromBody] ExamSettings settings)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.UpdateExamSettingsAsync(examId, settings);
             return success ? Ok(new { message = "Settings updated" }) : NotFound(new { message = "Exam not found" });
         }
@@ -243,6 +262,8 @@ namespace ExamService.Controllers.V1
         {
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return NotFound();
+            if (!IsStaff() && !ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId())) return Forbid();
+            if (IsStaff() && exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
 
             return Ok(new
             {
@@ -259,6 +280,12 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateExamSchedule(string examId, [FromBody] ScheduleRequest request)
         {
+            if (request.EndTime.HasValue && request.EndTime.Value < request.StartTime)
+                return BadRequest(new { message = "Scheduled end time must be after scheduled start time." });
+
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.UpdateExamScheduleAsync(examId, request);
             return success ? Ok(new { message = "Schedule updated" }) : NotFound(new { message = "Exam not found" });
         }
@@ -268,13 +295,19 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> GetExamInstructions(string examId)
         {
             var exam = await _examService.GetExamByIdAsync(examId);
-            return exam == null ? NotFound() : Ok(new { instructions = exam.InstructionsHtml ?? string.Empty });
+            if (exam == null) return NotFound();
+            if (!IsStaff() && !ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId())) return Forbid();
+            if (IsStaff() && exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+            return Ok(new { instructions = exam.InstructionsHtml ?? string.Empty });
         }
 
         [HttpPut("{examId}/instructions")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateExamInstructions(string examId, [FromBody] JsonElement request)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             string instructionsHtml = string.Empty;
             if (request.ValueKind == JsonValueKind.Object)
             {
@@ -291,14 +324,18 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetExamGrading(string examId)
         {
-            var exam = await _examService.GetExamByIdAsync(examId);
-            return exam == null ? NotFound() : Ok(new { grading = exam.Grading });
+            var (exam, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+            return Ok(new { grading = exam!.Grading });
         }
 
         [HttpPut("{examId}/grading")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateExamGrading(string examId, [FromBody] ExamGrading request)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.UpdateExamGradingAsync(examId, request);
             return success ? Ok(new { message = "Grading rules updated" }) : NotFound(new { message = "Exam not found" });
         }
@@ -314,6 +351,9 @@ namespace ExamService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CompleteExam(string examId)
         {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.CompleteExamAsync(examId);
             return success ? Ok(new { message = "Exam completed successfully" }) : BadRequest(new { message = "Failed to complete exam" });
         }
@@ -322,7 +362,7 @@ namespace ExamService.Controllers.V1
         [Authorize]
         public async Task<IActionResult> GetUpcomingExams()
         {
-            var exams = await _examService.GetUpcomingExamsAsync();
+            var exams = await _examService.GetUpcomingExamsAsync(GetCurrentUserId(), GetCurrentUserRole());
             return Ok(exams.Select(ExamManagementService.ToExamDto));
         }
 
@@ -330,7 +370,7 @@ namespace ExamService.Controllers.V1
         [Authorize]
         public async Task<IActionResult> GetActiveExams()
         {
-            var exams = await _examService.GetActiveExamsAsync();
+            var exams = await _examService.GetActiveExamsAsync(GetCurrentUserId(), GetCurrentUserRole());
             return Ok(exams.Select(ExamManagementService.ToExamDto));
         }
 
@@ -360,6 +400,12 @@ namespace ExamService.Controllers.V1
             [FromQuery] bool skipInvalidRows = true,
             [FromQuery] bool attachToExam = false)
         {
+            if (attachToExam && !string.IsNullOrWhiteSpace(examId))
+            {
+                var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+                if (authError != null) return authError;
+            }
+
             if (file == null || file.Length == 0)
                 return BadRequest(new { message = "Please upload a non-empty CSV file." });
 
@@ -388,7 +434,7 @@ namespace ExamService.Controllers.V1
                 skipInvalidRows,
                 attachToExam);
 
-            if (result.TotalRows == 0 && result.Errors.Count == 0)
+            if (result.TotalRows == 0 || (result.ImportedCount == 0 && result.FailedCount > 0 && result.Errors.Any(e => e.RowNumber == 1)))
                 return BadRequest(result);
 
             if (!dryRun && ((!skipInvalidRows && result.Errors.Count > 0) || (result.ImportedCount == 0 && result.FailedCount > 0)))

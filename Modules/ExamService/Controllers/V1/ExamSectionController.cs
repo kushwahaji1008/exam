@@ -18,12 +18,37 @@ namespace ExamService.Controllers.V1
             _examService = examService;
         }
 
+        private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamAsync(string examId)
+        {
+            var exam = await _examService.GetExamByIdAsync(examId);
+            if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
+            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            return (exam, null);
+        }
+
         [HttpGet]
         [Authorize]
         public async Task<IActionResult> GetSections(string examId)
         {
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return NotFound(new { message = "Exam not found" });
+
+            if (!ExamAuthorizationHelper.IsStaff(User))
+            {
+                if (!ExamAuthorizationHelper.CanStudentView(exam, ExamAuthorizationHelper.GetUserId(User)))
+                    return Forbid();
+
+                return Ok(new
+                {
+                    sections = exam.Sections
+                        .OrderBy(s => s.OrderIndex)
+                        .Select(ExamAuthorizationHelper.ToStudentSafeSection)
+                        .ToList()
+                });
+            }
+
+            if (exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy))
+                return Forbid();
 
             return Ok(new { sections = exam.Sections.OrderBy(s => s.OrderIndex).ToList() });
         }
@@ -32,6 +57,9 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> AddSection(string examId, [FromBody] CreateSectionRequest section)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var sectionId = await _examService.AddSectionAsync(examId, section);
             if (sectionId == null) return NotFound(new { message = "Exam not found" });
 
@@ -46,13 +74,29 @@ namespace ExamService.Controllers.V1
             if (exam == null) return NotFound(new { message = "Exam not found" });
 
             var section = exam.Sections.FirstOrDefault(s => s.Id == sectionId);
-            return section != null ? Ok(section) : NotFound(new { message = "Section not found" });
+            if (section == null) return NotFound(new { message = "Section not found" });
+
+            if (!ExamAuthorizationHelper.IsStaff(User))
+            {
+                if (!ExamAuthorizationHelper.CanStudentView(exam, ExamAuthorizationHelper.GetUserId(User)))
+                    return Forbid();
+
+                return Ok(ExamAuthorizationHelper.ToStudentSafeSection(section));
+            }
+
+            if (exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy))
+                return Forbid();
+
+            return Ok(section);
         }
 
         [HttpPut("{sectionId}")]
         public async Task<IActionResult> UpdateSection(string examId, string sectionId, [FromBody] UpdateSectionRequest section)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.UpdateSectionAsync(examId, sectionId, section);
             return success ? Ok(new { message = "Section updated" }) : NotFound(new { message = "Exam or section not found" });
         }
@@ -60,6 +104,9 @@ namespace ExamService.Controllers.V1
         [HttpDelete("{sectionId}")]
         public async Task<IActionResult> DeleteSection(string examId, string sectionId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.DeleteSectionAsync(examId, sectionId);
             return success ? Ok(new { message = "Section deleted" }) : NotFound(new { message = "Exam or section not found" });
         }
@@ -68,6 +115,9 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> ReorderSections(string examId, [FromBody] ReorderRequest orderRequest)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.ReorderSectionsAsync(examId, orderRequest.OrderedIds);
             return success ? Ok(new { message = "Sections reordered" }) : BadRequest(new { message = "Invalid section IDs or exam not found" });
         }

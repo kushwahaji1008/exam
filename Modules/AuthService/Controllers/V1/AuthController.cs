@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.RateLimiting;
 using AuthService.Models;
 using AuthService.Services;
+using ExamPlatform.BuildingBlocks.Security;
 using System.Security.Claims;
 
 namespace AuthService.Controllers.V1
@@ -15,17 +16,23 @@ namespace AuthService.Controllers.V1
         private readonly AuthenticationService _authService;
         private readonly IPhoneService _phoneService;
         private readonly ILogger<AuthController> _logger;
+        private readonly ICurrentUser? _currentUser;
 
-        public AuthController(AuthenticationService authService, IPhoneService phoneService, ILogger<AuthController> logger)
+        public AuthController(
+            AuthenticationService authService,
+            IPhoneService phoneService,
+            ILogger<AuthController> logger,
+            ICurrentUser? currentUser = null)
         {
             _authService = authService;
             _phoneService = phoneService;
             _logger = logger;
+            _currentUser = currentUser;
         }
 
         // Helper to extract User ID from claims
         private string? GetCurrentUserId() =>
-            User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            _currentUser?.UserId ?? User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
         // ==========================================
         // 1. AUTHENTICATION (Core)
@@ -50,7 +57,8 @@ namespace AuthService.Controllers.V1
             {
                 if (message == "MFA_REQUIRED")
                 {
-                    return Unauthorized(new { message = "MFA_REQUIRED", requiresMfa = true, userId = userDto?.UserId });
+                    var mfaChallengeToken = userDto != null ? _authService.IssueMfaChallengeToken(userDto.UserId) : null;
+                    return Unauthorized(new { message = "MFA_REQUIRED", requiresMfa = true, userId = userDto?.UserId, mfaChallengeToken });
                 }
                 return Unauthorized(new { message });
             }
@@ -59,16 +67,17 @@ namespace AuthService.Controllers.V1
 
         [HttpPost("logout")]
         [Authorize]
-        public async Task<IActionResult> Logout([FromQuery] string? refreshToken = null)
+        public async Task<IActionResult> Logout([FromBody] LogoutRequest? body = null, [FromQuery] string? refreshToken = null)
         {
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            await _authService.LogoutAsync(userId, refreshToken);
+            await _authService.LogoutAsync(userId, body?.RefreshToken ?? refreshToken);
             return Ok(new { message = "Logged out successfully" });
         }
 
         [HttpPost("refresh-token")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenRequest request)
         {
             var (success, message, token, refreshToken, user) = await _authService.RefreshTokenAsync(request);
@@ -122,6 +131,7 @@ namespace AuthService.Controllers.V1
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
         [HttpPost("check-email")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> CheckEmail([FromBody] CheckAvailabilityRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Value)) return BadRequest(new { message = "Email is required" });
@@ -131,6 +141,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPost("check-username")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> CheckUsername([FromBody] CheckAvailabilityRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Value)) return BadRequest(new { message = "Username is required" });
@@ -140,6 +151,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPost("validate-token")]
+        [EnableRateLimiting("auth")]
         public IActionResult ValidateToken([FromBody] ValidateTokenRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.Token)) return BadRequest(new { message = "Token is required" });
@@ -191,7 +203,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> UpdateMe([FromBody] UpdateProfileRequest request)
         {
             var userId = GetCurrentUserId();
-            var success = await _authService.UpdateUserProfileAsync(userId!, request);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var success = await _authService.UpdateUserProfileAsync(userId, request);
             return success ? Ok(new { message = "Updated successfully" }) : BadRequest();
         }
 
@@ -213,7 +226,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> DeleteMe()
         {
             var userId = GetCurrentUserId();
-            var success = await _authService.DeleteUserAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var success = await _authService.DeleteUserAsync(userId);
             return success ? Ok(new { message = "Account deleted" }) : BadRequest();
         }
 
@@ -222,8 +236,9 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetMyProfile()
         {
             var userId = GetCurrentUserId();
-            var userDto = await _authService.GetUserByIdAsync(userId!);
-            return Ok(userDto);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var userDto = await _authService.GetUserByIdAsync(userId);
+            return userDto != null ? Ok(userDto) : NotFound();
         }
 
         [HttpPut("me/profile")]
@@ -231,7 +246,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> UpdateMyProfile([FromBody] UpdateProfileRequest request)
         {
             var userId = GetCurrentUserId();
-            var success = await _authService.UpdateUserProfileAsync(userId!, request);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var success = await _authService.UpdateUserProfileAsync(userId, request);
             return success ? Ok(new { message = "Profile updated" }) : BadRequest();
         }
 
@@ -277,6 +293,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPost("email/verify")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> VerifyEmailSpecific([FromBody] VerifyOtpRequest request)
         {
             // Reusing your core VerifyEmail method
@@ -284,6 +301,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPost("email/resend-verification")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> ResendEmailVerification([FromBody] ResendOtpRequest request)
         {
             // Reusing your core ResendOtp method
@@ -301,18 +319,21 @@ namespace AuthService.Controllers.V1
             if (!ModelState.IsValid) return BadRequest(ModelState);
 
             var userId = GetCurrentUserId();
-            var (success, message) = await _phoneService.AddPhoneAsync(userId!, request);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _phoneService.AddPhoneAsync(userId, request);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
         [HttpPost("phone/verify")]
         [Authorize]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> VerifyPhone([FromBody] VerifyOtpRequest request)
         {
             var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
             // Note: Reusing VerifyOtpRequest. We only need the OTP field from it for phone verification
-            var (success, message) = await _phoneService.VerifyPhoneAsync(userId!, request.Otp);
+            var (success, message) = await _phoneService.VerifyPhoneAsync(userId, request.Otp);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
@@ -324,7 +345,8 @@ namespace AuthService.Controllers.V1
             if (!ModelState.IsValid) return BadRequest(ModelState);
 
             var userId = GetCurrentUserId();
-            var (success, message) = await _phoneService.ChangePhoneAsync(userId!, request);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _phoneService.ChangePhoneAsync(userId, request);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
@@ -334,17 +356,20 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> RemovePhone()
         {
             var userId = GetCurrentUserId();
-            var (success, message) = await _phoneService.RemovePhoneAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _phoneService.RemovePhoneAsync(userId);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
         [HttpPost("phone/resend-otp")]
         [Authorize]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> ResendPhoneOtp()
         {
             var userId = GetCurrentUserId();
-            var (success, message) = await _phoneService.ResendPhoneOtpAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _phoneService.ResendPhoneOtpAsync(userId);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
@@ -358,7 +383,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetMfaInfo()
         {
             var userId = GetCurrentUserId();
-            var info = await _authService.GetMfaInfoAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var info = await _authService.GetMfaInfoAsync(userId);
 
             if (info == null) return NotFound(new { message = "User not found" });
             return Ok(info);
@@ -369,7 +395,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetMfaStatus()
         {
             var userId = GetCurrentUserId();
-            var status = await _authService.GetMfaStatusAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var status = await _authService.GetMfaStatusAsync(userId);
 
             return Ok(new { isEnabled = status });
         }
@@ -379,7 +406,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> SetupMfa([FromBody] MfaSetupRequest request)
         {
             var userId = GetCurrentUserId();
-            var (success, message, secret, qrCodeUrl) = await _authService.SetupMfaAsync(userId!, request.Method);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message, secret, qrCodeUrl) = await _authService.SetupMfaAsync(userId, request.Method);
 
             if (!success) return BadRequest(new { message });
             return Ok(new { secret, qrCodeUrl, method = request.Method });
@@ -387,39 +415,46 @@ namespace AuthService.Controllers.V1
 
         [HttpPost("mfa/verify")]
         [Authorize]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> VerifyMfaSetup([FromBody] MfaVerifyRequest request)
         {
             var userId = GetCurrentUserId();
-            var (success, message) = await _authService.VerifyMfaSetupAsync(userId!, request.Code);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _authService.VerifyMfaSetupAsync(userId, request.Code);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
         [HttpPost("mfa/enable")]
         [Authorize]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> EnableMfa([FromBody] MfaVerifyRequest request)
         {
             var userId = GetCurrentUserId();
-            var (success, message) = await _authService.EnableMfaAsync(userId!, request.Code);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _authService.EnableMfaAsync(userId, request.Code);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
         [HttpPost("mfa/disable")]
         [Authorize]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> DisableMfa([FromBody] MfaVerifyRequest request)
         {
             var userId = GetCurrentUserId();
-            var (success, message) = await _authService.DisableMfaAsync(userId!, request.Code);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message) = await _authService.DisableMfaAsync(userId, request.Code);
 
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
         [HttpPost("mfa/challenge")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> MfaChallenge([FromBody] MfaChallengeRequest request)
         {
             // Note: Not [Authorize] because the user is currently trying to log in
-            var (success, message, token, refreshToken, userDto) = await _authService.MfaChallengeAsync(request.UserId, request.Code);
+            var (success, message, token, refreshToken, userDto) = await _authService.MfaChallengeAsync(request.UserId, request.Code, request.MfaChallengeToken);
 
             if (!success) return Unauthorized(new { message });
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
@@ -430,7 +465,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetRecoveryCodes()
         {
             var userId = GetCurrentUserId();
-            var codes = await _authService.GetRecoveryCodesAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var codes = await _authService.GetRecoveryCodesAsync(userId);
 
             if (codes == null || !codes.Any()) return BadRequest(new { message = "MFA is not enabled or codes not found." });
             return Ok(new { codes });
@@ -441,17 +477,19 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> RegenerateRecoveryCodes()
         {
             var userId = GetCurrentUserId();
-            var (success, message, codes) = await _authService.RegenerateRecoveryCodesAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, message, codes) = await _authService.RegenerateRecoveryCodesAsync(userId);
 
             if (!success) return BadRequest(new { message });
             return Ok(new { codes });
         }
 
         [HttpPost("mfa/recovery-codes/verify")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> VerifyRecoveryCode([FromBody] MfaChallengeRequest request)
         {
             // Note: Also used during login, so no [Authorize] tag
-            var (success, message, token, refreshToken, userDto) = await _authService.VerifyRecoveryCodeAsync(request.UserId, request.Code);
+            var (success, message, token, refreshToken, userDto) = await _authService.VerifyRecoveryCodeAsync(request.UserId, request.Code, request.MfaChallengeToken);
 
             if (!success) return Unauthorized(new { message });
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
@@ -466,7 +504,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetSessions()
         {
             var userId = GetCurrentUserId();
-            var sessions = await _authService.GetUserSessionsAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var sessions = await _authService.GetUserSessionsAsync(userId);
 
             // Map to anonymous object to avoid exposing the raw RefreshToken
             var sessionDtos = sessions.Select(s => new
@@ -486,7 +525,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetSessionById(string sessionId)
         {
             var userId = GetCurrentUserId();
-            var session = await _authService.GetSessionByIdAsync(userId!, sessionId);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var session = await _authService.GetSessionByIdAsync(userId, sessionId);
 
             if (session == null) return NotFound(new { message = "Session not found" });
 
@@ -505,7 +545,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> DeleteSession(string sessionId)
         {
             var userId = GetCurrentUserId();
-            var success = await _authService.RevokeSessionAsync(userId!, sessionId);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var success = await _authService.RevokeSessionAsync(userId, sessionId);
 
             return success ? Ok(new { message = "Session deleted" }) : NotFound(new { message = "Session not found" });
         }
@@ -515,7 +556,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> RevokeSession(string sessionId)
         {
             var userId = GetCurrentUserId();
-            var success = await _authService.RevokeSessionAsync(userId!, sessionId);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var success = await _authService.RevokeSessionAsync(userId, sessionId);
 
             return success ? Ok(new { message = "Session revoked" }) : NotFound(new { message = "Session not found" });
         }
@@ -525,9 +567,10 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> RevokeAllSessions()
         {
             var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
             // Note: This clears ALL sessions. The current user will be required to log in again.
-            await _authService.RevokeAllTokensAsync(userId!);
+            await _authService.RevokeAllTokensAsync(userId);
             return Ok(new { message = "All sessions revoked successfully. Please log in again." });
         }
 
@@ -536,7 +579,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetDevices()
         {
             var userId = GetCurrentUserId();
-            var sessions = await _authService.GetUserSessionsAsync(userId!);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var sessions = await _authService.GetUserSessionsAsync(userId);
 
             var devices = sessions.Select(s => new
             {
@@ -554,7 +598,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> GetDeviceById(string deviceId)
         {
             var userId = GetCurrentUserId();
-            var session = await _authService.GetSessionByIdAsync(userId!, deviceId);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var session = await _authService.GetSessionByIdAsync(userId, deviceId);
 
             if (session == null) return NotFound(new { message = "Device not found" });
 
@@ -572,7 +617,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> RemoveDevice(string deviceId)
         {
             var userId = GetCurrentUserId();
-            var success = await _authService.RevokeSessionAsync(userId!, deviceId);
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var success = await _authService.RevokeSessionAsync(userId, deviceId);
 
             return success ? Ok(new { message = "Device removed" }) : NotFound(new { message = "Device not found" });
         }

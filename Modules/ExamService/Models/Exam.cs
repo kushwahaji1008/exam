@@ -1,6 +1,7 @@
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 using System.ComponentModel.DataAnnotations;
+using ExamPlatform.BuildingBlocks.Security;
 
 namespace ExamService.Models
 {
@@ -8,8 +9,10 @@ namespace ExamService.Models
     // 1. CORE DATABASE ENTITIES
     // ==========================================
 
-    public class Exam
+    public class Exam : IOwnedResource
     {
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => CreatedBy;
         [BsonId]
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = Guid.NewGuid().ToString();

@@ -1,49 +1,60 @@
-using MongoDB.Driver;
+using ExamPlatform.BuildingBlocks.Persistence;
 using ExamService.Models;
+using MongoDB.Driver;
 
-namespace ExamService.Services
+namespace ExamService.Services;
+
+public class MongoDbService : IMongoIndexDefinitionProvider
 {
-    public class MongoDbService
+    private readonly IMongoDatabase _database;
+    private readonly ILogger<MongoDbService>? _logger;
+
+    public string ModuleName => "Examination";
+
+    public MongoDbService(
+        IConfiguration configuration,
+        IMongoClient? mongoClient = null,
+        ILogger<MongoDbService>? logger = null)
     {
-        private readonly IMongoDatabase _database;
+        var connectionString = configuration["MongoDb:ConnectionString"] ?? "mongodb://localhost:27017";
+        var databaseName = configuration["MongoDb:ExamDatabase"] ?? "exam_exams_db";
 
-        public MongoDbService(IConfiguration configuration, IMongoClient? mongoClient = null)
-        {
-            var connectionString = configuration["MongoDb:ConnectionString"] ?? "mongodb://localhost:27017";
-            var databaseName = configuration["MongoDb:ExamDatabase"] ?? "exam_exams_db";
-
-            var client = mongoClient ?? new MongoClient(connectionString);
-            _database = client.GetDatabase(databaseName);
-
-            EnsureIndexesAsync().GetAwaiter().GetResult();
-        }
-
-        private static async Task TryCreateIndexAsync<T>(IMongoCollection<T> collection, CreateIndexModel<T> model)
-        {
-            try { await collection.Indexes.CreateOneAsync(model); }
-            catch (MongoCommandException ex) when (ex.Code is 85 or 86 or 11000) { }
-        }
-
-        private async Task EnsureIndexesAsync()
-        {
-            await TryCreateIndexAsync(Exams, new CreateIndexModel<Exam>(
-                Builders<Exam>.IndexKeys.Ascending(e => e.ExamId),
-                new CreateIndexOptions { Name = "idx_exams_examId" }));
-
-            await TryCreateIndexAsync(Exams, new CreateIndexModel<Exam>(
-                Builders<Exam>.IndexKeys.Ascending(e => e.CreatedBy).Descending(e => e.CreatedAt),
-                new CreateIndexOptions { Name = "idx_exams_createdBy" }));
-
-            await TryCreateIndexAsync(Exams, new CreateIndexModel<Exam>(
-                Builders<Exam>.IndexKeys.Ascending(e => e.Status),
-                new CreateIndexOptions { Name = "idx_exams_status" }));
-
-            await TryCreateIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
-                Builders<ExamSeries>.IndexKeys.Ascending(s => s.SeriesId),
-                new CreateIndexOptions { Name = "idx_exam_series_id" }));
-        }
-
-        public IMongoCollection<Exam> Exams => _database.GetCollection<Exam>("exams");
-        public IMongoCollection<ExamSeries> ExamSeries => _database.GetCollection<ExamSeries>("exam_series");
+        var client = mongoClient ?? new MongoClient(connectionString);
+        _database = client.GetDatabase(databaseName);
+        _logger = logger;
     }
+
+    public async Task EnsureIndexesAsync(CancellationToken cancellationToken = default)
+    {
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.ExamId),
+            new CreateIndexOptions { Unique = true, Name = "idx_exams_examId_unique" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.CreatedBy).Descending(e => e.CreatedAt),
+            new CreateIndexOptions { Name = "idx_exams_createdBy" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.Status).Descending(e => e.CreatedAt),
+            new CreateIndexOptions { Name = "idx_exams_status_created" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.Status).Ascending(e => e.ScheduledStartTime),
+            new CreateIndexOptions { Name = "idx_exams_status_start" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.ParentExamId).Ascending(e => e.Version),
+            new CreateIndexOptions { Sparse = true, Name = "idx_exams_parent_version" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
+            Builders<ExamSeries>.IndexKeys.Ascending(s => s.SeriesId),
+            new CreateIndexOptions { Unique = true, Name = "idx_exam_series_id_unique" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
+            Builders<ExamSeries>.IndexKeys.Ascending(s => s.IsPublished).Descending(s => s.CreatedAt),
+            new CreateIndexOptions { Name = "idx_exam_series_published" }), _logger, cancellationToken);
+    }
+
+    public IMongoCollection<Exam> Exams => _database.GetCollection<Exam>("exams");
+    public IMongoCollection<ExamSeries> ExamSeries => _database.GetCollection<ExamSeries>("exam_series");
 }

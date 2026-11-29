@@ -1,17 +1,21 @@
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 using System.ComponentModel.DataAnnotations;
+using ExamPlatform.BuildingBlocks.Security;
 
 namespace ExamAttemptService.Models
 {
     #region Entities (Database Models)
 
     [BsonIgnoreExtraElements]
-    public class ExamAttempt
+    public class ExamAttempt : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = Guid.NewGuid().ToString();
+
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => StudentId;
 
         [Required]
         public string ExamId { get; set; } = string.Empty;
@@ -23,6 +27,11 @@ namespace ExamAttemptService.Models
 
         // Lifecycle & Timing
         public DateTime StartedAt { get; set; } = DateTime.UtcNow;
+        public DateTime? ExpiresAt { get; set; }
+        public DateTime? ScheduledEndTime { get; set; }
+        public int BaseDurationMinutes { get; set; } = 60;
+        public int GracePeriodMinutes { get; set; } = 0;
+        public bool AutoSubmitOnExpiry { get; set; } = true;
         public DateTime? SubmittedAt { get; set; }
         public DateTime? ActualEndTime { get; set; }
         public DateTime? LastSyncedAt { get; set; }
@@ -37,6 +46,9 @@ namespace ExamAttemptService.Models
         public string? InvalidationReason { get; set; }
 
         public AttemptStatus Status { get; set; } = AttemptStatus.InProgress;
+
+        // Frozen Question Snapshot (closes cross-exam question injection)
+        public List<string> AllowedQuestionIds { get; set; } = new();
 
         // Examination Data
         public List<Answer> Answers { get; set; } = new();
@@ -54,6 +66,57 @@ namespace ExamAttemptService.Models
 
         // Advanced Activity Logging
         public List<AttemptEvent> ActivityLog { get; set; } = new();
+    }
+
+    [BsonIgnoreExtraElements]
+    public class AttemptResponse
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+
+        [Required]
+        public string AttemptId { get; set; } = string.Empty;
+
+        [Required]
+        public string StudentId { get; set; } = string.Empty;
+
+        [Required]
+        public string ExamId { get; set; } = string.Empty;
+
+        [Required]
+        public string QuestionId { get; set; } = string.Empty;
+
+        public string? SelectedOption { get; set; }
+        public List<string> SelectedOptions { get; set; } = new();
+        public string? TextAnswer { get; set; }
+        public string? CodeAnswer { get; set; }
+
+        public long Revision { get; set; } = 1;
+
+        [BsonIgnoreIfNull]
+        public string? ClientRequestId { get; set; }
+
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    [BsonIgnoreExtraElements]
+    public class AttemptActivityLog
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+
+        [Required]
+        public string AttemptId { get; set; } = string.Empty;
+
+        public string StudentId { get; set; } = string.Empty;
+        public string ExamId { get; set; } = string.Empty;
+        public EventType Type { get; set; }
+        public string Description { get; set; } = string.Empty;
+        public string? QuestionId { get; set; }
+        public DateTime Timestamp { get; set; } = DateTime.UtcNow;
     }
 
     public class Answer
@@ -91,7 +154,8 @@ namespace ExamAttemptService.Models
         Evaluated,
         Expired,
         Terminated,
-        Invalidated
+        Invalidated,
+        Submitting
     }
 
     public enum EventType
@@ -131,6 +195,31 @@ namespace ExamAttemptService.Models
         public List<string> SelectedOptions { get; set; } = new();
         public string? TextAnswer { get; set; }
         public string? CodeAnswer { get; set; }
+        public long? Revision { get; set; }
+        public string? ClientRequestId { get; set; }
+    }
+
+    public class SaveResponseRequest
+    {
+        public string? SelectedOption { get; set; }
+        public List<string> SelectedOptions { get; set; } = new();
+        public string? TextAnswer { get; set; }
+        public string? CodeAnswer { get; set; }
+        public long? Revision { get; set; }
+        public string? ClientRequestId { get; set; }
+    }
+
+    public class SaveResponseResult
+    {
+        public bool Success { get; set; }
+        public bool Conflict { get; set; }
+        public bool IdempotentReplay { get; set; }
+        public string Status { get; set; } = string.Empty;
+        public string Message { get; set; } = string.Empty;
+        public string QuestionId { get; set; } = string.Empty;
+        public long Revision { get; set; }
+        public DateTime SavedAtUtc { get; set; }
+        public int TimeRemainingSeconds { get; set; }
     }
 
     public class SubmitExamRequest
@@ -230,6 +319,8 @@ namespace ExamAttemptService.Models
         public List<string> AllowedStudents { get; set; } = new();
         public List<string> BlockedStudents { get; set; } = new();
         public bool RandomizeQuestions { get; set; }
+        public bool EnableAutoSubmit { get; set; } = true;
+        public int GracePeriodMinutes { get; set; } = 0;
         public decimal EffectivePrice { get; set; } = 0m;
     }
 

@@ -91,8 +91,17 @@ public static class TotpHelper
         return ComputeHotp(key, counter);
     }
 
-    public static bool VerifyCode(string? base32Secret, string? code, DateTime? utcNow = null, int allowedDriftWindows = 1)
+    public static bool VerifyCode(string? base32Secret, string? code, DateTime? utcNow = null, int allowedDriftWindows = 1) =>
+        VerifyCodeWithStep(base32Secret, code, out _, utcNow, allowedDriftWindows);
+
+    public static bool VerifyCodeWithStep(
+        string? base32Secret,
+        string? code,
+        out long matchedStep,
+        DateTime? utcNow = null,
+        int allowedDriftWindows = 1)
     {
+        matchedStep = 0;
         if (string.IsNullOrWhiteSpace(base32Secret) || string.IsNullOrWhiteSpace(code))
             return false;
 
@@ -117,11 +126,13 @@ public static class TotpHelper
         bool matched = false;
         for (int offset = -allowedDriftWindows; offset <= allowedDriftWindows; offset++)
         {
-            var expected = ComputeHotp(key, currentCounter + offset);
+            var step = currentCounter + offset;
+            var expected = ComputeHotp(key, step);
             var expectedBytes = Encoding.ASCII.GetBytes(expected);
             if (CryptographicOperations.FixedTimeEquals(candidateBytes, expectedBytes))
             {
                 matched = true;
+                matchedStep = step;
             }
         }
 

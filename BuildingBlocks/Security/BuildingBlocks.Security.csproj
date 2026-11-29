@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <RootNamespace>ExamPlatform.BuildingBlocks.Security</RootNamespace>
+    <AssemblyName>BuildingBlocks.Security</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Common\BuildingBlocks.Common.csproj" />
+    <ProjectReference Include="..\Abstractions\BuildingBlocks.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

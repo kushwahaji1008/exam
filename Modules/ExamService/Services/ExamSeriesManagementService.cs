@@ -43,10 +43,14 @@ namespace ExamService.Services
             return series;
         }
 
-        public async Task<List<ExamSeries>> GetAllSeriesAsync()
+        public async Task<List<ExamSeries>> GetAllSeriesAsync(bool publishedOnly = false)
         {
+            var filter = publishedOnly
+                ? Builders<ExamSeries>.Filter.Eq(s => s.IsPublished, true)
+                : Builders<ExamSeries>.Filter.Ne(s => s.SeriesId, null);
+
             return await _mongoDb.ExamSeries
-                .Find(s => s.SeriesId != null)
+                .Find(filter)
                 .SortByDescending(s => s.CreatedAt)
                 .ToListAsync();
         }
@@ -83,14 +87,15 @@ namespace ExamService.Services
             var series = await GetSeriesByIdAsync(seriesId);
             if (series == null) return (false, "Exam Series not found.");
 
-            var examExists = await _mongoDb.Exams.Find(e => e.ExamId == examId).AnyAsync();
-            if (!examExists) return (false, "Exam not found.");
+            var exam = await _mongoDb.Exams.Find(e => e.ExamId == examId || e.Id == examId).FirstOrDefaultAsync();
+            if (exam == null) return (false, "Exam not found.");
 
-            if (series.ExamIds.Contains(examId))
+            var canonicalExamId = string.IsNullOrWhiteSpace(exam.ExamId) ? exam.Id : exam.ExamId;
+            if (series.ExamIds.Contains(canonicalExamId) || series.ExamIds.Contains(examId))
                 return (false, "Exam is already added to this series.");
 
             var update = Builders<ExamSeries>.Update
-                .AddToSet(s => s.ExamIds, examId)
+                .AddToSet(s => s.ExamIds, canonicalExamId)
                 .Set(s => s.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);

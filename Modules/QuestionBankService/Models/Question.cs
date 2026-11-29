@@ -1,13 +1,16 @@
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 using System.ComponentModel.DataAnnotations;
+using ExamPlatform.BuildingBlocks.Security;
 
 namespace QuestionBankService.Models
 {
     #region 1. Entities (Database Models)
 
-    public class Question
+    public class Question : IOwnedResource
     {
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => CreatedBy;
         [BsonId]
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = Guid.NewGuid().ToString();

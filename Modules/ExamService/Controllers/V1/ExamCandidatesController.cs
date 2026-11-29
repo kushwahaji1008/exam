@@ -19,15 +19,23 @@ namespace ExamService.Controllers.V1
             _examService = examService;
         }
 
+        private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamAsync(string examId)
+        {
+            var exam = await _examService.GetExamByIdAsync(examId);
+            if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
+            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            return (exam, null);
+        }
+
         [HttpGet]
         public async Task<IActionResult> GetCandidates(string examId)
         {
-            var exam = await _examService.GetExamByIdAsync(examId);
-            if (exam == null) return NotFound(new { message = "Exam not found" });
+            var (exam, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
 
             return Ok(new
             {
-                candidates = exam.AllowedStudents,
+                candidates = exam!.AllowedStudents,
                 blocked = exam.BlockedStudents
             });
         }
@@ -35,6 +43,9 @@ namespace ExamService.Controllers.V1
         [HttpPost]
         public async Task<IActionResult> AddCandidate(string examId, [FromBody] JsonElement candidate)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             string? userId = null;
             if (candidate.ValueKind == JsonValueKind.Object)
             {
@@ -52,6 +63,9 @@ namespace ExamService.Controllers.V1
         [HttpDelete("{userId}")]
         public async Task<IActionResult> RemoveCandidate(string examId, string userId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.RemoveCandidateAsync(examId, userId);
             return success ? Ok(new { message = "Candidate removed" }) : NotFound(new { message = "Exam not found" });
         }
@@ -60,6 +74,9 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> AddCandidatesBulk(string examId, [FromBody] BulkCandidatesRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.AddCandidatesBulkAsync(examId, request.UserIds);
             return success ? Ok(new { message = "Candidates added in bulk", count = request.UserIds.Count }) : NotFound(new { message = "Exam not found" });
         }
@@ -67,6 +84,9 @@ namespace ExamService.Controllers.V1
         [HttpPost("{userId}/allow")]
         public async Task<IActionResult> AllowCandidate(string examId, string userId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.AllowCandidateAsync(examId, userId);
             return success ? Ok(new { message = "Candidate allowed" }) : NotFound(new { message = "Exam not found" });
         }
@@ -74,6 +94,9 @@ namespace ExamService.Controllers.V1
         [HttpPost("{userId}/block")]
         public async Task<IActionResult> BlockCandidate(string examId, string userId)
         {
+            var (_, authError) = await LoadOwnedExamAsync(examId);
+            if (authError != null) return authError;
+
             var success = await _examService.BlockCandidateAsync(examId, userId);
             return success ? Ok(new { message = "Candidate blocked" }) : NotFound(new { message = "Exam not found" });
         }

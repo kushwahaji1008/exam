@@ -1,3 +1,4 @@
+using ExamService.Models;
 using ExamService.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -17,9 +18,19 @@ namespace ExamService.Controllers.V1
             _examService = examService;
         }
 
+        private async Task<IActionResult?> AuthorizeExamOwnerAsync(string examId)
+        {
+            var exam = await _examService.GetExamByIdAsync(examId);
+            if (exam == null) return NotFound(new { message = "Exam not found" });
+            return ExamAuthorizationHelper.CanManage(User, exam.CreatedBy) ? null : Forbid();
+        }
+
         [HttpGet("statistics")]
         public async Task<IActionResult> GetStatistics(string examId)
         {
+            var authError = await AuthorizeExamOwnerAsync(examId);
+            if (authError != null) return authError;
+
             var stats = await _examService.GetExamStatisticsAsync(examId);
             return stats != null ? Ok(stats) : NotFound(new { message = "Exam not found" });
         }
@@ -27,6 +38,9 @@ namespace ExamService.Controllers.V1
         [HttpGet("performance")]
         public async Task<IActionResult> GetPerformance(string examId)
         {
+            var authError = await AuthorizeExamOwnerAsync(examId);
+            if (authError != null) return authError;
+
             var metrics = await _examService.GetPerformanceMetricsAsync(examId);
             return metrics != null ? Ok(metrics) : NotFound(new { message = "Exam not found" });
         }
@@ -34,6 +48,9 @@ namespace ExamService.Controllers.V1
         [HttpGet("completion")]
         public async Task<IActionResult> GetCompletionStats(string examId)
         {
+            var authError = await AuthorizeExamOwnerAsync(examId);
+            if (authError != null) return authError;
+
             var stats = await _examService.GetCompletionStatsAsync(examId);
             return stats != null ? Ok(stats) : NotFound(new { message = "Exam not found" });
         }
@@ -41,6 +58,9 @@ namespace ExamService.Controllers.V1
         [HttpGet("question-analysis")]
         public async Task<IActionResult> GetQuestionAnalysis(string examId)
         {
+            var authError = await AuthorizeExamOwnerAsync(examId);
+            if (authError != null) return authError;
+
             var analysis = await _examService.GetQuestionAnalysisAsync(examId);
             return analysis != null ? Ok(analysis) : NotFound(new { message = "Exam not found" });
         }
