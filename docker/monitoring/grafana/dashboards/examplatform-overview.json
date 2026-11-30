@@ -1,0 +1,155 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Exam Attempts",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "max(exam_platform_active_attempts)", "legendFormat": "Active Attempts", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "SignalR Active Connections",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "targets": [
+        { "expr": "sum(exam_platform_signalr_connections)", "legendFormat": "Connections", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Redis Hit Ratio (%)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } },
+      "targets": [
+        {
+          "expr": "100 * sum(exam_platform_redis_hits) / clamp_min(sum(exam_platform_redis_hits) + sum(exam_platform_redis_misses), 1)",
+          "legendFormat": "Hit %",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Redis Available",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "min(exam_platform_redis_available)", "legendFormat": "Up (1=Yes, 0=Fallback)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Outbox Pending Messages",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "targets": [
+        { "expr": "sum(exam_platform_outbox_pending)", "legendFormat": "Pending", "refId": "A" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Outbox Dead-Letter Count",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "targets": [
+        { "expr": "sum(exam_platform_outbox_dead_letters)", "legendFormat": "Dead Letters", "refId": "A" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "API Requests / sec (RPS & 5xx Errors)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "sum(rate(http_server_request_duration_seconds_count[1m]))", "legendFormat": "Total RPS", "refId": "A" },
+        { "expr": "sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~\"4..\"}[1m]))", "legendFormat": "4xx RPS", "refId": "B" },
+        { "expr": "sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~\"5..\"}[1m]))", "legendFormat": "5xx RPS", "refId": "C" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "API Request Latency (p95 & p99 seconds)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket[1m])))", "legendFormat": "API p95 (s)", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_request_duration_seconds_bucket[1m])))", "legendFormat": "API p99 (s)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Autosave ACK Rate & Latency p95 (ms)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "sum by (status) (rate(exam_platform_autosave_total[1m]))", "legendFormat": "Autosave {{status}} /s", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(exam_platform_autosave_duration_ms_bucket[1m])))", "legendFormat": "Autosave p95 (ms)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Exam Submit Outcomes & Failures (/s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "sum by (status) (rate(exam_platform_submit_total[1m]))", "legendFormat": "Submit {{status}} /s", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(exam_platform_submit_duration_ms_bucket[1m])))", "legendFormat": "Submit p95 (ms)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "MongoDB Write Latency p95 (ms), Ping & RS Lag (s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, command) (rate(exam_platform_mongo_write_duration_ms_bucket[1m])))", "legendFormat": "Write p95 {{command}} (ms)", "refId": "A" },
+        { "expr": "max(exam_platform_mongodb_ping_ms)", "legendFormat": "Mongo Ping (ms)", "refId": "B" },
+        { "expr": "max(exam_platform_mongodb_rs_lag_seconds)", "legendFormat": "RS Lag (s)", "refId": "C" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Redis Operation Latency p95 (ms) & Outbox Queue Depth",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, op) (rate(exam_platform_redis_latency_ms_bucket[1m])))", "legendFormat": "Redis {{op}} p95 (ms)", "refId": "A" },
+        { "expr": "sum by (source) (exam_platform_outbox_pending)", "legendFormat": "Outbox {{source}}", "refId": "B" },
+        { "expr": "sum by (hub) (exam_platform_signalr_connections)", "legendFormat": "SignalR {{hub}}", "refId": "C" }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["examplatform", "production", "phase8"],
+  "templating": { "list": [] },
+  "time": { "from": "now-30m", "to": "now" },
+  "title": "ExamPlatform Production Overview",
+  "uid": "examplatform-overview",
+  "version": 1
+}

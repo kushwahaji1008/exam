@@ -23,7 +23,8 @@ public sealed class StructuredRequestLoggingMiddleware
 
     public async Task InvokeAsync(HttpContext context)
     {
-        if (context.Request.Path.StartsWithSegments("/health"))
+        if (context.Request.Path.StartsWithSegments("/health") ||
+            context.Request.Path.StartsWithSegments("/metrics"))
         {
             await _next(context);
             return;
@@ -37,6 +38,7 @@ public sealed class StructuredRequestLoggingMiddleware
         finally
         {
             sw.Stop();
+            var maskedPath = SensitiveDataMasker.RedactText(context.Request.Path.Value);
             var maskedQuery = SensitiveDataMasker.MaskQueryString(context.Request.QueryString.Value);
             var statusCode = context.Response.StatusCode;
 
@@ -45,7 +47,7 @@ public sealed class StructuredRequestLoggingMiddleware
                 _logger.LogError(
                     "HTTP {Method} {Path}{Query} responded {StatusCode} in {ElapsedMs}ms (CorrelationId={CorrelationId})",
                     context.Request.Method,
-                    context.Request.Path.Value,
+                    maskedPath,
                     maskedQuery,
                     statusCode,
                     sw.ElapsedMilliseconds,
@@ -56,7 +58,7 @@ public sealed class StructuredRequestLoggingMiddleware
                 _logger.LogWarning(
                     "Slow HTTP {Method} {Path}{Query} responded {StatusCode} in {ElapsedMs}ms (CorrelationId={CorrelationId})",
                     context.Request.Method,
-                    context.Request.Path.Value,
+                    maskedPath,
                     maskedQuery,
                     statusCode,
                     sw.ElapsedMilliseconds,
@@ -67,7 +69,7 @@ public sealed class StructuredRequestLoggingMiddleware
                 _logger.LogInformation(
                     "HTTP {Method} {Path}{Query} responded {StatusCode} in {ElapsedMs}ms (CorrelationId={CorrelationId})",
                     context.Request.Method,
-                    context.Request.Path.Value,
+                    maskedPath,
                     maskedQuery,
                     statusCode,
                     sw.ElapsedMilliseconds,

@@ -15,6 +15,7 @@ namespace StorageService.Controllers.V1
         private readonly LocalStorageService? _localStorage;
         private readonly MediaTicketService _ticketService;
         private readonly MongoDbService? _mongoDb;
+        private readonly IConfiguration? _configuration;
 
         private static readonly string[] AllowedImageExtensions = { ".jpg", ".jpeg", ".png", ".webp" };
         private static readonly string[] AllowedDocumentExtensions = { ".pdf" };
@@ -26,12 +27,14 @@ namespace StorageService.Controllers.V1
             IStorageService storageService,
             MediaTicketService ticketService,
             LocalStorageService? localStorage = null,
-            MongoDbService? mongoDb = null)
+            MongoDbService? mongoDb = null,
+            IConfiguration? configuration = null)
         {
             _storageService = storageService;
             _ticketService = ticketService;
             _localStorage = localStorage;
             _mongoDb = mongoDb;
+            _configuration = configuration;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
@@ -136,6 +139,14 @@ namespace StorageService.Controllers.V1
                 Response.Headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate, max-age=0";
                 Response.Headers["Pragma"] = "no-cache";
                 Response.Headers["X-Content-Type-Options"] = "nosniff";
+            }
+
+            if (_configuration?.GetValue<bool>("Storage:UseNginxAccelRedirect") == true)
+            {
+                var relativePath = Path.GetRelativePath(_localStorage.RootPath, fullPath).Replace('\\', '/');
+                Response.Headers["X-Accel-Redirect"] = $"/_internal_storage/{relativePath}";
+                Response.ContentType = contentType;
+                return Ok();
             }
 
             return PhysicalFile(fullPath, contentType, enableRangeProcessing: true);

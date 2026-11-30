@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Common;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using StackExchange.Redis;
@@ -93,9 +95,11 @@ public sealed class ResilientRedisCache : IPlatformCache
         var fullKey = FullKey(key);
         if (TryGetHealthyDatabase(out var db))
         {
+            var startTs = Stopwatch.GetTimestamp();
             try
             {
                 var raw = await db.StringGetAsync(fullKey).ConfigureAwait(false);
+                ExamPlatformTelemetry.RecordRedisOperation("get", Stopwatch.GetElapsedTime(startTs).TotalMilliseconds);
                 if (raw.HasValue)
                 {
                     Interlocked.Increment(ref _hits);
@@ -132,9 +136,11 @@ public sealed class ResilientRedisCache : IPlatformCache
 
         if (TryGetHealthyDatabase(out var db))
         {
+            var startTs = Stopwatch.GetTimestamp();
             try
             {
                 await db.StringSetAsync(fullKey, json, ttl).ConfigureAwait(false);
+                ExamPlatformTelemetry.RecordRedisOperation("set", Stopwatch.GetElapsedTime(startTs).TotalMilliseconds);
                 return;
             }
             catch (Exception ex) when (IsTransientRedisException(ex))
@@ -255,12 +261,14 @@ public sealed class ResilientRedisCache : IPlatformCache
 
         if (TryGetHealthyDatabase(out var db))
         {
+            var startTs = Stopwatch.GetTimestamp();
             try
             {
                 var res = await db.ScriptEvaluateAsync(
                     AtomicIncrementLua,
                     new RedisKey[] { fullKey },
                     new RedisValue[] { ttlMs }).ConfigureAwait(false);
+                ExamPlatformTelemetry.RecordRedisOperation("incr", Stopwatch.GetElapsedTime(startTs).TotalMilliseconds);
                 return (long)res;
             }
             catch (Exception ex) when (IsTransientRedisException(ex))

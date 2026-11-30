@@ -1,0 +1,37 @@
+# Staging & Registry-Backed Override
+# Usage: docker compose -f docker/docker-compose.yml -f docker/docker-compose.staging.yml up -d
+
+services:
+  api-1:
+    image: ${REGISTRY:-ghcr.io/example-org}/examplatform-api:${IMAGE_TAG:-latest}
+    environment:
+      ASPNETCORE_ENVIRONMENT: Staging
+      Observability__JsonLogs: "true"
+      Observability__CollectorIntervalSeconds: "10"
+      RateLimiting__AuthPermitLimit: "40"
+    mem_limit: 1g
+    cpus: 1.0
+
+  api-2:
+    image: ${REGISTRY:-ghcr.io/example-org}/examplatform-api:${IMAGE_TAG:-latest}
+    environment:
+      ASPNETCORE_ENVIRONMENT: Staging
+      Observability__JsonLogs: "true"
+      Observability__CollectorIntervalSeconds: "10"
+      RateLimiting__AuthPermitLimit: "40"
+    mem_limit: 1g
+    cpus: 1.0
+
+  worker:
+    image: ${REGISTRY:-ghcr.io/example-org}/examplatform-worker:${IMAGE_TAG:-latest}
+    environment:
+      DOTNET_ENVIRONMENT: Staging
+      Observability__JsonLogs: "true"
+      Observability__CollectorIntervalSeconds: "10"
+    mem_limit: 1g
+    cpus: 1.0
+
+  frontend:
+    image: ${REGISTRY:-ghcr.io/example-org}/examplatform-frontend:${IMAGE_TAG:-latest}
+    mem_limit: 256m
+    cpus: 0.5

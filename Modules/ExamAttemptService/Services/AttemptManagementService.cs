@@ -3,6 +3,7 @@ using System.Text.Json;
 using ExamAttemptService.Domain;
 using ExamAttemptService.Models;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Common;
 using ExamPlatform.BuildingBlocks.Persistence;
 using MongoDB.Driver;
 
@@ -289,6 +290,20 @@ namespace ExamAttemptService.Services
 
         public async Task<(bool Succeeded, bool AlreadySubmitted)> SubmitExamDetailedAsync(string attemptId, bool autoSubmit = false)
         {
+            var startTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = await SubmitExamDetailedCoreAsync(attemptId, autoSubmit);
+            var elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
+            var status = result.AlreadySubmitted
+                ? "already_submitted"
+                : result.Succeeded
+                    ? (autoSubmit ? "auto_submitted" : "succeeded")
+                    : "failed";
+            ExamPlatformTelemetry.RecordSubmit(status, elapsedMs);
+            return result;
+        }
+
+        private async Task<(bool Succeeded, bool AlreadySubmitted)> SubmitExamDetailedCoreAsync(string attemptId, bool autoSubmit = false)
+        {
             var existing = await GetAttemptMetadataOnlyAsync(attemptId);
             if (existing == null) return (false, false);
 
@@ -497,6 +512,26 @@ namespace ExamAttemptService.Services
         }
 
         public async Task<SaveResponseResult> SaveResponseAsync(
+            string attemptId,
+            string callerStudentId,
+            string questionId,
+            SaveResponseRequest request)
+        {
+            var startTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = await SaveResponseCoreAsync(attemptId, callerStudentId, questionId, request);
+            var elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
+            var metricStatus = result.IdempotentReplay
+                ? "idempotent_replay"
+                : result.Conflict
+                    ? "stale_conflict"
+                    : result.Success
+                        ? "ack"
+                        : "rejected";
+            ExamPlatformTelemetry.RecordAutosave(metricStatus, elapsedMs);
+            return result;
+        }
+
+        private async Task<SaveResponseResult> SaveResponseCoreAsync(
             string attemptId,
             string callerStudentId,
             string questionId,

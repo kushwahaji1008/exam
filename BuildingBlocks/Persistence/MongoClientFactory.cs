@@ -1,5 +1,7 @@
+using ExamPlatform.BuildingBlocks.Common;
 using Microsoft.Extensions.Configuration;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Events;
 
 namespace ExamPlatform.BuildingBlocks.Persistence;
 
@@ -40,6 +42,15 @@ public static class MongoClientFactory
         return options;
     }
 
+    private static readonly HashSet<string> TrackedWriteCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "insert",
+        "update",
+        "findAndModify",
+        "delete",
+        "bulkWrite"
+    };
+
     public static IMongoClient CreateClient(MongoDbPoolOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -57,6 +68,25 @@ public static class MongoClientFactory
         {
             settings.WriteConcern = WriteConcern.WMajority;
         }
+
+        settings.ClusterConfigurator = builder =>
+        {
+            builder.Subscribe<CommandSucceededEvent>(e =>
+            {
+                if (TrackedWriteCommands.Contains(e.CommandName))
+                {
+                    ExamPlatformTelemetry.RecordMongoWrite(e.CommandName, e.Duration.TotalMilliseconds, succeeded: true);
+                }
+            });
+
+            builder.Subscribe<CommandFailedEvent>(e =>
+            {
+                if (TrackedWriteCommands.Contains(e.CommandName))
+                {
+                    ExamPlatformTelemetry.RecordMongoWrite(e.CommandName, e.Duration.TotalMilliseconds, succeeded: false);
+                }
+            });
+        };
 
         return new MongoClient(settings);
     }

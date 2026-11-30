@@ -14,6 +14,9 @@ namespace ExamSolution.Worker
             var builder = Host.CreateApplicationBuilder(args ?? Array.Empty<string>());
 
             builder.Services.AddExamPlatformBuildingBlocks(builder.Configuration, builder.Environment);
+            builder.Services.AddExamPlatformSerilog(builder.Configuration, builder.Environment, "ExamSolution.Worker");
+            builder.Services.AddExamPlatformOpenTelemetry(builder.Configuration, "ExamSolution.Worker", exposeAspNetCorePrometheusEndpoint: false);
+            builder.Services.AddHostedService<WorkerObservabilityServer>();
             builder.Services.AddSignalR();
             builder.Services.AddHttpClient();
             builder.Services.AddExamPlatformModules();

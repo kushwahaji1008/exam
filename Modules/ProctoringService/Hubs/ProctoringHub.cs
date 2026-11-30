@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Common;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using ProctoringService.Models;
@@ -9,6 +10,7 @@ namespace ProctoringService.Hubs
     [Authorize]
     public class ProctoringHub : Hub
     {
+        private const string ConnectedKey = "TelemetryConnected";
         private const int MaxLiveFrameBase64Length = 786_432; // ~512 KB raw image
         private readonly ILogger<ProctoringHub> _logger;
         private readonly ProctoringManagementService _proctoringService;
@@ -33,6 +35,9 @@ namespace ProctoringService.Hubs
                 return;
             }
 
+            Context.Items[ConnectedKey] = true;
+            ExamPlatformTelemetry.RecordSignalRConnectionDelta("proctoring", 1);
+
             _logger.LogInformation("User {UserId} connected to proctoring hub", userId);
 
             if (IsStaff())
@@ -49,6 +54,11 @@ namespace ProctoringService.Hubs
 
         public override async Task OnDisconnectedAsync(Exception? exception)
         {
+            if (Context.Items.Remove(ConnectedKey))
+            {
+                ExamPlatformTelemetry.RecordSignalRConnectionDelta("proctoring", -1);
+            }
+
             var userId = GetUserId();
             _logger.LogInformation("User {UserId} disconnected from proctoring hub", userId);
             await base.OnDisconnectedAsync(exception);

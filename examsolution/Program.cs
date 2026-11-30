@@ -111,6 +111,8 @@ builder.Services.AddAuthentication(options =>
 
 // Shared BuildingBlocks: pooled MongoClient, resilient Redis cache, native CQRS dispatcher, observability, health checks
 builder.Services.AddExamPlatformBuildingBlocks(builder.Configuration, builder.Environment);
+builder.Services.AddExamPlatformSerilog(builder.Configuration, builder.Environment, "ExamSolution.Api");
+builder.Services.AddExamPlatformOpenTelemetry(builder.Configuration, "ExamSolution.Api", exposeAspNetCorePrometheusEndpoint: true);
 
 
 // ==========================================
@@ -221,14 +223,6 @@ if (builder.Configuration.GetValue<bool?>("Worker:RunBackgroundWorkersInApiHost"
 
 var app = builder.Build();
 
-
-app.Use(async (context, next) =>
-{
-    Console.WriteLine($"[API HIT] {DateTime.Now:HH:mm:ss} {context.Request.Method} {context.Request.Path}");
-    await next();
-    Console.WriteLine($"[API DONE] Status: {context.Response.StatusCode}");
-});
-
 app.UseForwardedHeaders();
 app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseMiddleware<UnifiedExceptionMiddleware>();
@@ -286,6 +280,7 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
 {
     Predicate = check => check.Tags.Contains("ready")
 });
+app.MapExamPlatformPrometheusMetrics("/metrics");
 
 app.Run();
 

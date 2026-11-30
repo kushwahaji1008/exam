@@ -1,0 +1,336 @@
+name: examplatform
+
+networks:
+  exam_internal:
+    driver: bridge
+    internal: true
+  exam_app:
+    driver: bridge
+
+volumes:
+  mongo1_data:
+  mongo2_data:
+  mongo3_data:
+  redis_data:
+  storage_uploads:
+  prometheus_data:
+  grafana_data:
+  nginx_certs:
+
+x-backend-env: &backend_env
+  MongoDb__ConnectionString: "mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo-1:27017,mongo-2:27017,mongo-3:27017/admin?replicaSet=rs0&authSource=admin"
+  MongoDb__AuthDatabase: "exam_auth_db"
+  MongoDb__ExamDatabase: "exam_exams_db"
+  MongoDb__ResultDatabase: "exam_results_db"
+  MongoDb__ExamAttemptDatabase: "exam_attempts_db"
+  MongoDb__NotificationDatabase: "exam_notifications_db"
+  MongoDb__QuestionBankDatabase: "exam_questions_db"
+  MongoDb__ProctoringDatabase: "exam_proctoring_db"
+  MongoDb__VideoClassesDatabase: "exam_videos_db"
+  MongoDb__CourseDatabase: "course_db"
+  MongoDb__EnrollmentDatabase: "enrollment_db"
+  MongoDb__WalletDatabase: "wallet_db"
+  MongoDb__AnalyticsDatabase: "analytics_db"
+  MongoDb__StorageDatabase: "exam_storage_db"
+  MongoDb__WorkerDatabase: "exam_worker_db"
+  MongoDb__UseMajorityWriteConcern: "true"
+  Redis__ConnectionString: "redis:6379,password=${REDIS_PASSWORD},abortConnect=false"
+  Jwt__Key: "${JWT_SIGNING_KEY}"
+  Jwt__Issuer: "ExamSystem"
+  Jwt__Audience: "ExamSystemUsers"
+  InternalAuth__ServiceKey: "${INTERNAL_SERVICE_KEY}"
+  MediaTicket__SecretKey: "${MEDIA_TICKET_KEY}"
+  Email__Provider: "${EMAIL_PROVIDER:-Log}"
+  SmtpSettings__Server: "${SMTP_SERVER:-smtp.gmail.com}"
+  SmtpSettings__Port: "${SMTP_PORT:-587}"
+  SmtpSettings__SenderEmail: "${SMTP_EMAIL:-noreply@example.com}"
+  SmtpSettings__AppPassword: "${SMTP_APP_PASSWORD:-disabled}"
+  Storage__Provider: "Local"
+  Storage__LocalRoot: "/app/storage/uploads"
+  Storage__UseNginxAccelRedirect: "true"
+  Observability__EnableSerilog: "true"
+  Observability__JsonLogs: "true"
+  Observability__CollectorIntervalSeconds: "15"
+  Cors__AllowedOrigins__0: "${CORS_ORIGIN_1:-https://localhost}"
+  Cors__AllowedOrigins__1: "${CORS_ORIGIN_2:-http://localhost}"
+
+services:
+  # ============================================================
+  # MongoDB 8.0 Three-Node Replica Set (Internal Network Only)
+  # ============================================================
+  mongo-1:
+    image: mongo:8.0
+    restart: unless-stopped
+    networks:
+      - exam_internal
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${MONGO_ROOT_USER}"
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGO_ROOT_PASSWORD}"
+      MONGO_REPLICA_KEY: "${MONGO_REPLICA_KEY}"
+    volumes:
+      - mongo1_data:/data/db
+      - ./mongo-init/mongo-entrypoint.sh:/custom-entrypoint.sh:ro
+    entrypoint: ["sh", "/custom-entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "-u", "${MONGO_ROOT_USER}", "-p", "${MONGO_ROOT_PASSWORD}", "--authenticationDatabase", "admin", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  mongo-2:
+    image: mongo:8.0
+    restart: unless-stopped
+    networks:
+      - exam_internal
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${MONGO_ROOT_USER}"
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGO_ROOT_PASSWORD}"
+      MONGO_REPLICA_KEY: "${MONGO_REPLICA_KEY}"
+    volumes:
+      - mongo2_data:/data/db
+      - ./mongo-init/mongo-entrypoint.sh:/custom-entrypoint.sh:ro
+    entrypoint: ["sh", "/custom-entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "-u", "${MONGO_ROOT_USER}", "-p", "${MONGO_ROOT_PASSWORD}", "--authenticationDatabase", "admin", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  mongo-3:
+    image: mongo:8.0
+    restart: unless-stopped
+    networks:
+      - exam_internal
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${MONGO_ROOT_USER}"
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGO_ROOT_PASSWORD}"
+      MONGO_REPLICA_KEY: "${MONGO_REPLICA_KEY}"
+    volumes:
+      - mongo3_data:/data/db
+      - ./mongo-init/mongo-entrypoint.sh:/custom-entrypoint.sh:ro
+    entrypoint: ["sh", "/custom-entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "-u", "${MONGO_ROOT_USER}", "-p", "${MONGO_ROOT_PASSWORD}", "--authenticationDatabase", "admin", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  mongo-rs-init:
+    image: mongo:8.0
+    restart: "no"
+    depends_on:
+      mongo-1:
+        condition: service_healthy
+      mongo-2:
+        condition: service_healthy
+      mongo-3:
+        condition: service_healthy
+    networks:
+      - exam_internal
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${MONGO_ROOT_USER}"
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGO_ROOT_PASSWORD}"
+    volumes:
+      - ./mongo-init/init-rs.sh:/init-rs.sh:ro
+    entrypoint: ["sh", "/init-rs.sh"]
+
+  # ============================================================
+  # Redis 7 Cache, Rate-Limiter & SignalR Backplane (Internal Only)
+  # ============================================================
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - exam_internal
+    command:
+      - redis-server
+      - --requirepass
+      - "${REDIS_PASSWORD}"
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - "512mb"
+      - --maxmemory-policy
+      - "volatile-lru"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD}"
+
+  # ============================================================
+  # ASP.NET Core API Replicas (Non-Root, Background Workers Offloaded)
+  # ============================================================
+  api-1:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mongo-rs-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks:
+      - exam_internal
+      - exam_app
+    environment:
+      <<: *backend_env
+      ASPNETCORE_ENVIRONMENT: "${APP_ENVIRONMENT:-Production}"
+      Worker__RunBackgroundWorkersInApiHost: "false"
+    volumes:
+      - storage_uploads:/app/storage/uploads
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  api-2:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mongo-rs-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks:
+      - exam_internal
+      - exam_app
+    environment:
+      <<: *backend_env
+      ASPNETCORE_ENVIRONMENT: "${APP_ENVIRONMENT:-Production}"
+      Worker__RunBackgroundWorkersInApiHost: "false"
+    volumes:
+      - storage_uploads:/app/storage/uploads
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ============================================================
+  # Dedicated ExamSolution.Worker Host (Outbox, Expiration & Jobs)
+  # ============================================================
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/worker.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mongo-rs-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks:
+      - exam_internal
+      - exam_app
+    environment:
+      <<: *backend_env
+      DOTNET_ENVIRONMENT: "${APP_ENVIRONMENT:-Production}"
+      Observability__WorkerHttpPort: "9091"
+    volumes:
+      - storage_uploads:/app/storage/uploads
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9091/health/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ============================================================
+  # ExamSln Static React 19 SPA Container (Non-Root Nginx)
+  # ============================================================
+  frontend:
+    build:
+      context: ../../ExamSln
+      dockerfile: ../backend/docker/frontend.Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+        VITE_APP_NAME: "ExamSolution"
+    restart: unless-stopped
+    networks:
+      - exam_app
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  # ============================================================
+  # Edge Reverse Proxy & TLS Termination (Only Public Ports 80/443)
+  # ============================================================
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      - exam_app
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/10-ensure-certs.sh:/docker-entrypoint.d/10-ensure-certs.sh:ro
+      - nginx_certs:/etc/nginx/certs
+      - storage_uploads:/app/storage/uploads:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  # ============================================================
+  # Monitoring Stack (Prometheus + Grafana Bound to Loopback Only)
+  # ============================================================
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    networks:
+      - exam_app
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    networks:
+      - exam_app
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-ExamPlatformGrafana#2026}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana

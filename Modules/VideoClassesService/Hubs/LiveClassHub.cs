@@ -1,3 +1,4 @@
+using ExamPlatform.BuildingBlocks.Common;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using VideoClassesService.Models;
@@ -8,6 +9,7 @@ namespace VideoClassesService.Hubs
     [Authorize]
     public class LiveClassHub : Hub
     {
+        private const string ConnectedKey = "TelemetryConnected";
         private const int MaxChatMessageLength = 2000;
         private readonly LiveClassService _liveClassService;
         private readonly ILogger<LiveClassHub> _logger;
@@ -33,8 +35,21 @@ namespace VideoClassesService.Hubs
                 return;
             }
 
+            Context.Items[ConnectedKey] = true;
+            ExamPlatformTelemetry.RecordSignalRConnectionDelta("liveclass", 1);
+
             _logger.LogInformation("User {UserId} connected to live class hub", userId);
             await base.OnConnectedAsync();
+        }
+
+        public override async Task OnDisconnectedAsync(Exception? exception)
+        {
+            if (Context.Items.Remove(ConnectedKey))
+            {
+                ExamPlatformTelemetry.RecordSignalRConnectionDelta("liveclass", -1);
+            }
+
+            await base.OnDisconnectedAsync(exception);
         }
 
         private async Task<LiveClass> AuthorizeRoomAccessAsync(string liveClassId, bool requireActiveSession = false)

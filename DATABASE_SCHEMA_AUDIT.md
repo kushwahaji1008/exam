@@ -45,6 +45,11 @@ A single `IMongoClient` singleton is registered in `examsolution\Program.cs:122`
   - `cert:pdf:{cert.Id}` — Pre-generated certificate PDF payload cache.
   - `"auth:{ip}"` counter via `IPlatformCache.IncrementCounterAsync` (`1m` fixed window) in [`DistributedRateLimitingMiddleware.cs`](file:///f:/New_folder/examsln_v2/backend/BuildingBlocks/Observability/DistributedRateLimitingMiddleware.cs).
 
+### Phase 8 Observability, Template Parity & Backup Notes (2026-11-30)
+- **API & Worker Template Database Parity:** Unified [`Workers/ExamSolution.Worker/appsettings.Template.json`](file:///f:/New_folder/examsln_v2/backend/Workers/ExamSolution.Worker/appsettings.Template.json) to match [`examsolution/appsettings.Template.json`](file:///f:/New_folder/examsln_v2/backend/examsolution/appsettings.Template.json) and module code defaults (`exam_auth_db`, `exam_exams_db`, `exam_results_db`, `exam_attempts_db`, `exam_notifications_db`, `exam_questions_db`, `exam_proctoring_db`, `exam_videos_db`, `course_db`, `enrollment_db`, `wallet_db`, `analytics_db`, `exam_storage_db`, `exam_worker_db`).
+- **Replica Set Keyfile & Cache Guard:** Added [`mongo-entrypoint.sh`](file:///f:/New_folder/examsln_v2/backend/docker/mongo-init/mongo-entrypoint.sh) writing container-local `0400` keyfile and configurable `--wiredTigerCacheSizeGB` (`MONGO_WIREDTIGER_CACHE_GB`, default `0.5`) so 3 local `mongo:8.0` nodes do not overcommit host RAM.
+- **Full-Cluster Oplog PITR Backup/Restore URI:** [`backup-mongo.sh`](file:///f:/New_folder/examsln_v2/backend/scripts/backup-mongo.sh) and [`restore-mongo.sh`](file:///f:/New_folder/examsln_v2/backend/scripts/restore-mongo.sh) use `/?replicaSet=rs0&authSource=admin` (without `/admin` DB path, which `mongodump --oplog` requires for full-cluster oplog snapshots).
+
 ---
 
 ## 2. Database, Schema & Query Findings

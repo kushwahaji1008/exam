@@ -1,0 +1,178 @@
+name: Backend CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-test:
+    name: Restore, Build, Audit & Test
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd="mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore Solution
+        run: dotnet restore ExamPlatform.sln
+
+      - name: Build Solution (Release)
+        run: dotnet build ExamPlatform.sln -c Release --no-restore -warnaserror:false
+
+      - name: NuGet Vulnerability Audit
+        run: dotnet list ExamPlatform.sln package --vulnerable --include-transitive
+
+      - name: Run Architecture Tests
+        run: dotnet test Tests/ArchitectureTests/ArchitectureTests.csproj -c Release --no-build --verbosity normal
+
+      - name: Run Integration & Unit Tests
+        env:
+          ASPNETCORE_ENVIRONMENT: Development
+          MongoDb__ConnectionString: mongodb://127.0.0.1:27017
+          Redis__ConnectionString: 127.0.0.1:6379,abortConnect=false
+          Jwt__Key: CI_Pipeline_Ephemeral_Strong_JWT_Signing_Key_2026_Validated
+          InternalAuth__ServiceKey: CI_Pipeline_Ephemeral_Internal_Key_2026_Validated
+          MediaTicket__SecretKey: CI_Pipeline_Ephemeral_Media_Key_2026_Validated
+          Email__Provider: Log
+        run: dotnet test Tests/ExamPlatform.Tests/ExamPlatform.Tests.csproj -c Release --no-build --verbosity normal
+
+  docker-build-and-trivy:
+    name: Docker Build, Compose Validate & Trivy Scan
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Docker Compose Topologies
+        run: |
+          docker compose --env-file docker/.env.example -f docker/docker-compose.yml config >/dev/null
+          docker compose --env-file docker/.env.example -f docker/docker-compose.yml -f docker/docker-compose.staging.yml config >/dev/null
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR (non-PR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Scan API Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          push: false
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ github.repository_owner }}/examplatform-api:${{ github.sha }}
+
+      - name: Trivy Vulnerability Scan (API)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ github.repository_owner }}/examplatform-api:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Build & Scan Worker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/worker.Dockerfile
+          push: false
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ github.repository_owner }}/examplatform-worker:${{ github.sha }}
+
+      - name: Trivy Vulnerability Scan (Worker)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ github.repository_owner }}/examplatform-worker:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push Versioned Images to Registry
+        if: github.event_name != 'pull_request'
+        run: |
+          docker push ${{ env.REGISTRY }}/${{ github.repository_owner }}/examplatform-api:${{ github.sha }}
+          docker push ${{ env.REGISTRY }}/${{ github.repository_owner }}/examplatform-worker:${{ github.sha }}
+
+  deploy-staging:
+    name: Staging Rolling Deploy & Smoke Tests
+    needs: docker-build-and-trivy
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Staging Host via SSH
+        if: ${{ vars.STAGING_HOST != '' }}
+        env:
+          IMAGE_TAG: ${{ needs.docker-build-and-trivy.outputs.image_tag }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh -o StrictHostKeyChecking=accept-new -i ~/.ssh/id_deploy "${{ secrets.DEPLOY_USER }}@${{ vars.STAGING_HOST }}" \
+            "cd /opt/examplatform/backend && IMAGE_TAG=${IMAGE_TAG} REGISTRY=${{ env.REGISTRY }}/${{ github.repository_owner }} ./scripts/rolling-deploy.sh docker/docker-compose.yml docker/docker-compose.staging.yml"
+
+  deploy-production:
+    name: Production Manual-Approval Rolling Deploy
+    needs: [docker-build-and-trivy, deploy-staging]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rolling Deploy to Production VPS
+        if: ${{ vars.PROD_HOST != '' }}
+        env:
+          IMAGE_TAG: ${{ needs.docker-build-and-trivy.outputs.image_tag }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh -o StrictHostKeyChecking=accept-new -i ~/.ssh/id_deploy "${{ secrets.DEPLOY_USER }}@${{ vars.PROD_HOST }}" \
+            "cd /opt/examplatform/backend && IMAGE_TAG=${IMAGE_TAG} REGISTRY=${{ env.REGISTRY }}/${{ github.repository_owner }} ./scripts/rolling-deploy.sh docker/docker-compose.yml"

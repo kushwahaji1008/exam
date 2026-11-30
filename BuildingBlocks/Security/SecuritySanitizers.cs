@@ -28,8 +28,46 @@ public static partial class CsvSecuritySanitizer
 
 public static partial class SensitiveDataMasker
 {
+    private static readonly string[] SensitivePropertyMarkers =
+    {
+        "password",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "connectionstring",
+        "apikey",
+        "servicekey"
+    };
+
     [GeneratedRegex(@"([?&](?:access_token|ticket|token|refreshToken|code)=)[^&\s]+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex QuerySecretRegex();
+
+    [GeneratedRegex(@"(Bearer\s+)[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_.+/=]*", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex BearerJwtRegex();
+
+    [GeneratedRegex(@"\beyJ[A-Za-z0-9\-_=]{8,}\.[A-Za-z0-9\-_=]{8,}\.[A-Za-z0-9\-_.+/=]*", RegexOptions.Compiled)]
+    private static partial Regex RawJwtRegex();
+
+    [GeneratedRegex(@"(mongodb(?:\+srv)?:\/\/[^:\s/]+:)[^@\s]+(@)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex MongoCredentialsRegex();
+
+    [GeneratedRegex(@"((?:password|pwd|secret)=)[^;,\s""']+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex ConnectionSecretRegex();
+
+    public static bool IsSensitivePropertyName(string? propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+            return false;
+
+        foreach (var marker in SensitivePropertyMarkers)
+        {
+            if (propertyName.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
 
     public static string MaskQueryString(string? queryString)
     {
@@ -37,6 +75,19 @@ public static partial class SensitiveDataMasker
             return string.Empty;
 
         return QuerySecretRegex().Replace(queryString, "$1[REDACTED]");
+    }
+
+    public static string RedactText(string? input)
+    {
+        if (string.IsNullOrEmpty(input))
+            return string.Empty;
+
+        var sanitized = QuerySecretRegex().Replace(input, "$1[REDACTED]");
+        sanitized = BearerJwtRegex().Replace(sanitized, "$1[REDACTED]");
+        sanitized = RawJwtRegex().Replace(sanitized, "[REDACTED_JWT]");
+        sanitized = MongoCredentialsRegex().Replace(sanitized, "$1[REDACTED]$2");
+        sanitized = ConnectionSecretRegex().Replace(sanitized, "$1[REDACTED]");
+        return sanitized;
     }
 
     public static string MaskEmail(string? email)

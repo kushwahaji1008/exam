@@ -1,0 +1,77 @@
+groups:
+  - name: examplatform.slo.alerts
+    rules:
+      - alert: ExamPlatformHighApi5xxRate
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[2m]))
+          / clamp_min(sum(rate(http_server_request_duration_seconds_count[2m])), 0.001) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ExamPlatform API 5xx error ratio above 1%"
+          description: "API 5xx ratio exceeded 1% over the last 2 minutes."
+
+      - alert: ExamPlatformAutosaveLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(exam_platform_autosave_duration_ms_bucket[2m]))) > 150
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Exam autosave p95 latency > 150ms"
+          description: "Student answer autosave p95 latency exceeded 150ms."
+
+      - alert: ExamPlatformSubmitFailuresDetected
+        expr: sum(increase(exam_platform_submit_total{status="failed"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Exam submission failures detected"
+          description: "One or more exam submissions returned failure in the last 5 minutes."
+
+      - alert: ExamPlatformOutboxBacklogGrowing
+        expr: sum by (source) (exam_platform_outbox_pending) > 500
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox backlog growing on {{ $labels.source }}"
+          description: "Pending/processing outbox messages exceeded 500."
+
+      - alert: ExamPlatformDeadLetterMessagesPresent
+        expr: sum by (source) (exam_platform_outbox_dead_letters) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dead-letter outbox messages present on {{ $labels.source }}"
+          description: "Messages exhausted retries and moved to dead_letter_outbox."
+
+      - alert: ExamPlatformRedisDegraded
+        expr: min(exam_platform_redis_available) == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis cache unavailable (fallback mode active)"
+          description: "ResilientRedisCache circuit breaker tripped; API serving local cache + MongoDB."
+
+      - alert: ExamPlatformMongoReplicaLagHigh
+        expr: max(exam_platform_mongodb_rs_lag_seconds) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MongoDB Replica Set secondary lag > 5s"
+          description: "Replica Set secondary oplog lag exceeded 5 seconds."
+
+      - alert: ExamPlatformTargetDown
+        expr: up == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "ExamPlatform scrape target {{ $labels.instance }} is down"
+          description: "Prometheus lost scrape connectivity to {{ $labels.job }} ({{ $labels.instance }})."
