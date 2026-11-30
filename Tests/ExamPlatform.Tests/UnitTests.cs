@@ -9,14 +9,18 @@ using ExamPlatform.BuildingBlocks.Security;
 using ExamService.Domain;
 using ExamService.Models;
 using Microsoft.Extensions.Configuration;
+using ProctoringService.Domain;
 using ProctoringService.Models;
 using ProctoringService.Services;
 using QuestionBankService.Domain;
 using QuestionBankService.Models;
 using QuestionBankService.Services;
+using ResultService.Domain;
 using ResultService.Models;
 using ResultService.Services;
 using StorageService.Services;
+using WalletService.Domain;
+using WalletService.Models;
 using WalletService.Services;
 
 namespace ExamPlatform.Tests;
@@ -160,6 +164,47 @@ public class UnitTests
         var analyticsText = Encoding.ASCII.GetString(analyticsPdf);
         Assert.StartsWith("%PDF-1.4", analyticsText);
         Assert.Contains("%%EOF", analyticsText);
+
+        var longLines = Enumerable.Range(1, 95).Select(i => $"Row {i:D3}: Metric summary value = {i * 10}");
+        var multiPagePdf = AnalyticsPdfHelper.BuildReportPdf("Multi-Page Analytics Export", longLines);
+        var multiPageText = Encoding.ASCII.GetString(multiPagePdf);
+        Assert.StartsWith("%PDF-1.4", multiPageText);
+        Assert.Contains("/Count 3", multiPageText);
+        Assert.Contains("(Page 1/3)", multiPageText);
+        Assert.Contains("(Page 3/3)", multiPageText);
+        Assert.Contains("%%EOF", multiPageText);
+    }
+
+    [Fact]
+    public void YouTubeUrlHelper_ValidatesAndNormalizesOnlyYouTubeUrls()
+    {
+        Assert.True(ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.TryBuildEmbedUrl(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&feature=youtu.be",
+            out var watchEmbed));
+        Assert.Equal("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0&modestbranding=1", watchEmbed);
+
+        Assert.True(ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.TryNormalizeWatchUrl(
+            "https://youtu.be/dQw4w9WgXcQ?si=abc123",
+            out var canonicalWatch));
+        Assert.Equal("https://www.youtube.com/watch?v=dQw4w9WgXcQ", canonicalWatch);
+
+        Assert.True(ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.TryExtractVideoId(
+            "https://youtube.com/shorts/abcdefghijk",
+            out var shortsId));
+        Assert.Equal("abcdefghijk", shortsId);
+
+        Assert.False(ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.TryExtractVideoId(
+            "/api/v1/files/download/course-videos/sample.mp4",
+            out _));
+        Assert.False(ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.TryExtractVideoId(
+            "https://vimeo.com/123456789",
+            out _));
+        Assert.False(ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.TryExtractVideoId(
+            "javascript:alert(1)",
+            out _));
+
+        Assert.Throws<ArgumentException>(() =>
+            ExamPlatform.BuildingBlocks.Security.YouTubeUrlHelper.RequireValidWatchUrl("https://evil.com/video.mp4"));
     }
 
     [Fact]
@@ -347,5 +392,105 @@ public class UnitTests
         var snapshotAttempt = new ExamAttempt { AllowedQuestionIds = new List<string> { "q-1", "q-2" } };
         Assert.True(AttemptDomainRules.IsQuestionAllowed(snapshotAttempt, "q-1"));
         Assert.False(AttemptDomainRules.IsQuestionAllowed(snapshotAttempt, "q-injected"));
+    }
+
+    [Fact]
+    public void Phase4_ResultAndProctoringDomainRules_FixScoringAndFrameValidation()
+    {
+        // 1. Whitespace-only SelectedOptions must not count as attempted/negative-marked
+        var whitespaceMulti = new EvaluationQuestionInput
+        {
+            QuestionId = "q-ws",
+            QuestionType = "MultipleCorrect",
+            Marks = 4,
+            NegativeMarks = 1,
+            CorrectOptions = new List<string> { "a", "b" },
+            SelectedOptions = new List<string> { " ", "" }
+        };
+        var wsGrade = ResultDomainRules.EvaluateQuestion(whitespaceMulti, examNegativeMarking: true, examNegativePct: 0.25);
+        Assert.Equal(0, wsGrade.Score);
+        Assert.False(wsGrade.IsCorrect);
+
+        // 2. NegativeMarks on question must NOT trigger penalty when examNegativeMarking is false
+        var wrongWithDisabledNeg = new EvaluationQuestionInput
+        {
+            QuestionId = "q-no-neg",
+            QuestionType = "MCQ",
+            Marks = 5,
+            NegativeMarks = 2,
+            CorrectAnswer = "opt1",
+            SelectedOption = "opt2"
+        };
+        var noNegGrade = ResultDomainRules.EvaluateQuestion(wrongWithDisabledNeg, examNegativeMarking: false, examNegativePct: 0.25);
+        Assert.Equal(0, noNegGrade.Score);
+
+        // 3. Numerical tolerance & explicit zero passing score
+        var numInput = new EvaluationQuestionInput
+        {
+            QuestionId = "q-num",
+            QuestionType = "Numerical",
+            Marks = 3,
+            CorrectAnswer = "3.14",
+            TextAnswer = "3.1400"
+        };
+        Assert.True(ResultDomainRules.EvaluateQuestion(numInput, false, 0).IsCorrect);
+        Assert.Equal(0, ResultDomainRules.ResolvePassingScore(100, 0, hasExplicitZero: true));
+        Assert.Equal(40, ResultDomainRules.ResolvePassingScore(100, 0, hasExplicitZero: false));
+
+        // 4. Lifecycle transition guard blocks publication while manual grading is pending
+        Assert.False(ResultDomainRules.CanTransition(ResultStatus.AwaitingManualGrading, ResultStatus.Published, hasPendingManualGrading: true));
+        Assert.False(ResultDomainRules.CanTransition(ResultStatus.AwaitingManualGrading, ResultStatus.Finalized, hasPendingManualGrading: true));
+        Assert.True(ResultDomainRules.CanTransition(ResultStatus.Calculated, ResultStatus.Finalized, hasPendingManualGrading: false));
+        Assert.True(ResultDomainRules.CanTransition(ResultStatus.Finalized, ResultStatus.Published, hasPendingManualGrading: false));
+
+        // 5. Deterministic AI frame validation rejects invalid bytes without hallucinating violations
+        var aiService = new AIAnalysisService(Microsoft.Extensions.Logging.Abstractions.NullLogger<AIAnalysisService>.Instance);
+        var invalidAnalysis = aiService.ValidateAndAnalyzeFrame("not-a-valid-jpeg-payload");
+        Assert.False(invalidAnalysis.FaceDetected);
+        Assert.False(invalidAnalysis.MultipleFaces);
+        Assert.False(invalidAnalysis.PhoneDetected);
+        Assert.False(invalidAnalysis.BookDetected);
+
+        var jpegBytes = new byte[128];
+        jpegBytes[0] = 0xFF; jpegBytes[1] = 0xD8; jpegBytes[2] = 0xFF; jpegBytes[3] = 0xE0;
+        jpegBytes[^2] = 0xFF; jpegBytes[^1] = 0xD9;
+        var validBase64 = $"data:image/jpeg;base64,{Convert.ToBase64String(jpegBytes)}";
+        var validAnalysis = aiService.ValidateAndAnalyzeFrame(validBase64);
+        Assert.True(validAnalysis.FaceDetected);
+        Assert.Equal(1.0, validAnalysis.ConfidenceScore);
+        Assert.False(validAnalysis.PhoneDetected);
+
+        // 6. Proctoring risk calculation excludes transient network drops and avoids counter double-counting
+        var violations = new List<Violation>
+        {
+            new() { Type = ViolationType.NetworkDisconnect, Severity = ViolationSeverity.Critical },
+            new() { Type = ViolationType.TabSwitch, Severity = ViolationSeverity.Critical }
+        };
+        Assert.Equal(22.0, ProctoringDomainRules.CalculateRiskScore(violations));
+    }
+
+    [Fact]
+    public void Phase5_WalletDomainRules_And_CoursePricing_EnforceInvariants()
+    {
+        Assert.Equal(12.35m, WalletDomainRules.RoundCoins(12.345m));
+        Assert.True(WalletDomainRules.CanDebit(100m, 60m));
+        Assert.False(WalletDomainRules.CanDebit(59.99m, 60m));
+        Assert.False(WalletDomainRules.CanDebit(100m, 0m));
+
+        var txns = new[]
+        {
+            new WalletTransaction { Type = "CREDIT", Amount = 100m },
+            new WalletTransaction { Type = "DEBIT", Amount = 60m },
+            new WalletTransaction { Type = "CREDIT", Amount = 100m },
+            new WalletTransaction { Type = "DEBIT", Amount = 80m }
+        };
+        Assert.Equal(60m, WalletDomainRules.ComputeLedgerBalance(0m, txns));
+
+        var invalidCourse = new PurchaseableCourseInfo { CoursePrice = 80m, DiscountCoursePrice = 120m };
+        Assert.False(invalidCourse.HasValidPricing);
+
+        var discountedCourse = new PurchaseableCourseInfo { CoursePrice = 100m, DiscountCoursePrice = 75m };
+        Assert.True(discountedCourse.HasValidPricing);
+        Assert.Equal(75m, discountedCourse.EffectivePrice);
     }
 }

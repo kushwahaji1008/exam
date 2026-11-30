@@ -19,33 +19,43 @@ public static class MongoIndexHelper
         CancellationToken cancellationToken = default)
     {
         var indexName = model.Options?.Name ?? "unnamed";
-        try
+        for (int attempt = 1; attempt <= 2; attempt++)
         {
-            await collection.Indexes.CreateOneAsync(model, cancellationToken: cancellationToken);
-        }
-        catch (MongoCommandException ex) when (ex.Code is 85 or 86)
-        {
-            // Options/spec mismatch against pre-existing index: surface explicitly in logs rather than silently ignoring.
-            logger?.LogWarning(
-                ex,
-                "Index specification conflict for {Collection}.{IndexName} (Code={Code}). Clean or migrate conflicting index.",
-                collection.CollectionNamespace.CollectionName,
-                indexName,
-                ex.Code);
-        }
-        catch (MongoCommandException ex) when (ex.Code == 11000)
-        {
-            logger?.LogError(
-                ex,
-                "Duplicate key prevented unique index creation on {Collection}.{IndexName}. Data deduplication required.",
-                collection.CollectionNamespace.CollectionName,
-                indexName);
+            try
+            {
+                await collection.Indexes.CreateOneAsync(model, cancellationToken: cancellationToken);
+                return;
+            }
+            catch (MongoCommandException ex) when (ex.Code is 85 or 86)
+            {
+                // Options/spec mismatch against pre-existing index: surface explicitly in logs rather than silently ignoring.
+                logger?.LogWarning(
+                    ex,
+                    "Index specification conflict for {Collection}.{IndexName} (Code={Code}). Clean or migrate conflicting index.",
+                    collection.CollectionNamespace.CollectionName,
+                    indexName,
+                    ex.Code);
+                return;
+            }
+            catch (MongoCommandException ex) when (ex.Code == 11000)
+            {
+                logger?.LogError(
+                    ex,
+                    "Duplicate key prevented unique index creation on {Collection}.{IndexName}. Data deduplication required.",
+                    collection.CollectionNamespace.CollectionName,
+                    indexName);
+                return;
+            }
+            catch (Exception ex) when (ex is MongoConnectionException or TimeoutException && attempt == 1 && !cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(500, cancellationToken);
+            }
         }
     }
 }
 
 /// <summary>
-/// Executes all module IMongoIndexDefinitionProvider registrations asynchronously at host startup.
+/// Executes all module IMongoIndexDefinitionProvider registrations concurrently in bounded batches at host startup.
 /// </summary>
 public sealed class MongoIndexRegistryHostedService : IHostedService
 {
@@ -65,20 +75,27 @@ public sealed class MongoIndexRegistryHostedService : IHostedService
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        foreach (var provider in _providers)
-        {
-            try
+        await Parallel.ForEachAsync(
+            _providers,
+            new ParallelOptions
             {
-                await provider.EnsureIndexesAsync(cancellationToken);
-                _logger.LogInformation("Verified MongoDB indexes for module {ModuleName}.", provider.ModuleName);
-            }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                MaxDegreeOfParallelism = 4,
+                CancellationToken = cancellationToken
+            },
+            async (provider, ct) =>
             {
-                _readiness.MarkFailed(provider.ModuleName, ex.Message);
-                _logger.LogError(ex, "Failed to verify MongoDB indexes for module {ModuleName}.", provider.ModuleName);
-                throw;
-            }
-        }
+                try
+                {
+                    await provider.EnsureIndexesAsync(ct);
+                    _logger.LogInformation("Verified MongoDB indexes for module {ModuleName}.", provider.ModuleName);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _readiness.MarkFailed(provider.ModuleName, ex.Message);
+                    _logger.LogError(ex, "Failed to verify MongoDB indexes for module {ModuleName}.", provider.ModuleName);
+                    throw;
+                }
+            });
 
         _readiness.MarkReady();
     }
@@ -100,9 +117,9 @@ public sealed class MongoIndexReadinessState
         _isReady = true;
     }
 
-    public void MarkFailed(string module, string error)
+    public void MarkFailed(string moduleName, string error)
     {
         _isReady = false;
-        _lastError = $"{module}: {error}";
+        _lastError = $"{moduleName}: {error}";
     }
 }

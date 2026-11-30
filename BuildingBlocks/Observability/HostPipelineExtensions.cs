@@ -42,12 +42,42 @@ public static class BuildingBlocksServiceCollectionExtensions
         services.AddSingleton<IMongoClient>(_ => MongoClientFactory.CreateClient(poolOptions));
         services.AddScoped<IUnitOfWork, MongoUnitOfWork>();
 
+        services.AddMemoryCache();
+        services.AddSingleton<IOutboxWakeupSignal, ExamPlatform.BuildingBlocks.Messaging.ChannelOutboxWakeupSignal>();
+
+        var redisConnection = configuration["Redis:ConnectionString"]
+            ?? configuration.GetConnectionString("Redis");
+        if (!string.IsNullOrWhiteSpace(redisConnection) &&
+            !redisConnection.StartsWith("SET_VIA_ENV", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<StackExchange.Redis.IConnectionMultiplexer>(_ =>
+            {
+                var config = StackExchange.Redis.ConfigurationOptions.Parse(redisConnection);
+                config.AbortOnConnectFail = false;
+                config.ConnectTimeout = 2000;
+                config.SyncTimeout = 2000;
+                config.ConnectRetry = 2;
+                config.ReconnectRetryPolicy = new StackExchange.Redis.ExponentialRetry(1000);
+                return StackExchange.Redis.ConnectionMultiplexer.Connect(config);
+            });
+        }
+
+        services.AddSingleton<IPlatformCache>(sp => new ResilientRedisCache(
+            sp.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ResilientRedisCache>>(),
+            sp.GetService<StackExchange.Redis.IConnectionMultiplexer>()));
+
+        services.AddSingleton<MongoBackgroundJobQueue>();
+        services.AddSingleton<IBackgroundJobQueue>(sp => sp.GetRequiredService<MongoBackgroundJobQueue>());
+        services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<MongoBackgroundJobQueue>());
+
         services.AddSingleton<MongoIndexReadinessState>();
         services.AddHostedService<MongoIndexRegistryHostedService>();
 
         services.AddHealthChecks()
             .AddCheck("live", () => HealthCheckResult.Healthy("API host alive"), tags: new[] { "live" })
-            .AddCheck<MongoReadinessHealthCheck>("mongodb_ready", tags: new[] { "ready" });
+            .AddCheck<MongoReadinessHealthCheck>("mongodb_ready", tags: new[] { "ready" })
+            .AddCheck<RedisReadinessHealthCheck>("redis_cache", failureStatus: HealthStatus.Degraded, tags: new[] { "ready", "cache" });
 
         services.Configure<ForwardedHeadersOptions>(options =>
         {
@@ -129,5 +159,30 @@ public sealed class MongoReadinessHealthCheck : IHealthCheck
         {
             return HealthCheckResult.Unhealthy("MongoDB ping failed.", ex);
         }
+    }
+}
+
+public sealed class RedisReadinessHealthCheck : IHealthCheck
+{
+    private readonly IPlatformCache _cache;
+
+    public RedisReadinessHealthCheck(IPlatformCache cache)
+    {
+        _cache = cache;
+    }
+
+    public Task<HealthCheckResult> CheckHealthAsync(
+        HealthCheckContext context,
+        CancellationToken cancellationToken = default)
+    {
+        var stats = _cache.GetStats();
+        if (!stats.RedisConfigured)
+            return Task.FromResult(HealthCheckResult.Healthy("Redis not configured; in-memory/MongoDB fallback active."));
+
+        if (stats.RedisAvailable)
+            return Task.FromResult(HealthCheckResult.Healthy($"Redis connected (hits={stats.Hits}, misses={stats.Misses})."));
+
+        return Task.FromResult(HealthCheckResult.Degraded(
+            $"Redis unavailable; degraded gracefully to local cache/MongoDB (errors={stats.RedisErrors}, fallbacks={stats.FallbackServed})."));
     }
 }

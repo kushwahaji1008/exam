@@ -47,8 +47,14 @@ namespace VideoClassesService.Services
             }
 
             var course = await _mongoDb.Courses.Find(c => c.Id == courseId).FirstOrDefaultAsync();
-            if (course != null && !course.IsFree && course.Price.HasValue && course.Price.Value > 0 && _paymentHandler != null)
+            if (course == null || course.Status != CourseStatus.Published)
+                throw new InvalidOperationException("Video course not found or is not published.");
+
+            if (!course.IsFree)
             {
+                if (!course.Price.HasValue || course.Price.Value <= 0 || _paymentHandler == null)
+                    throw new InvalidOperationException("Paid video course enrollment requires a configured payment handler and valid price.");
+
                 var (paid, payMessage) = await _paymentHandler.DebitForVideoCourseAsync(
                     studentId, courseId, course.Title, course.Price.Value);
                 if (!paid)
@@ -96,8 +102,15 @@ namespace VideoClassesService.Services
             int watchedSeconds,
             int totalSeconds)
         {
-            var progress = await GetStudentProgressAsync(studentId, courseId)
-                           ?? await EnrollStudentAsync(studentId, courseId);
+            var progress = await GetStudentProgressAsync(studentId, courseId);
+            if (progress == null)
+            {
+                var course = await _mongoDb.Courses.Find(c => c.Id == courseId).FirstOrDefaultAsync();
+                if (course == null || course.Status != CourseStatus.Published || !course.IsFree)
+                    return false;
+
+                progress = await EnrollStudentAsync(studentId, courseId);
+            }
 
             int totalLessons = await CountCourseLessonsAsync(courseId);
             if (totalLessons > 0)

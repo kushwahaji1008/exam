@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using ResultService.Models;
@@ -11,11 +12,18 @@ namespace ResultService.Controllers
     [Route("api/v{version:apiVersion}/certificates")]
     public class CertificatesController : ControllerBase
     {
-        private readonly EvaluationService _evalService;
+        private sealed class CachedPdfPayload
+        {
+            public string Base64 { get; set; } = string.Empty;
+        }
 
-        public CertificatesController(EvaluationService evalService)
+        private readonly EvaluationService _evalService;
+        private readonly IPlatformCache? _cache;
+
+        public CertificatesController(EvaluationService evalService, IPlatformCache? cache = null)
         {
             _evalService = evalService;
+            _cache = cache;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
@@ -46,8 +54,8 @@ namespace ResultService.Controllers
             if (!IsStaff())
             {
                 if (result.UserId != GetUserId()) return Forbid();
-                if (result.Status is not (ResultStatus.Published or ResultStatus.Finalized or ResultStatus.Calculated))
-                    return BadRequest(new { message = "Result is not ready for certificate generation." });
+                if (result.Status != ResultStatus.Published)
+                    return BadRequest(new { message = "Certificates are only available after results are published." });
             }
 
             try
@@ -69,8 +77,24 @@ namespace ResultService.Controllers
             if (cert == null) return NotFound(new { message = "Certificate not found." });
             if (!IsStaff() && cert.UserId != GetUserId()) return Forbid();
 
+            if (_cache != null)
+            {
+                var cached = await _cache.GetAsync<CachedPdfPayload>($"cert:pdf:{cert.Id}");
+                if (cached != null && !string.IsNullOrEmpty(cached.Base64))
+                {
+                    return File(Convert.FromBase64String(cached.Base64), "application/pdf", $"Certificate_{cert.Id}.pdf");
+                }
+            }
+
             var result = await _evalService.GetResultByIdAsync(cert.ResultId);
             var pdfBytes = _evalService.GenerateCertificatePdf(cert, result);
+            if (_cache != null)
+            {
+                await _cache.SetAsync(
+                    $"cert:pdf:{cert.Id}",
+                    new CachedPdfPayload { Base64 = Convert.ToBase64String(pdfBytes) },
+                    TimeSpan.FromMinutes(10));
+            }
             return File(pdfBytes, "application/pdf", $"Certificate_{cert.Id}.pdf");
         }
 
@@ -80,7 +104,19 @@ namespace ResultService.Controllers
         {
             var cert = await _evalService.VerifyCertificateAsync(certificateCode);
             if (cert == null) return NotFound(new { valid = false, message = "Invalid or fake certificate code." });
-            return Ok(new { valid = true, certificate = cert });
+            return Ok(new
+            {
+                valid = true,
+                certificate = new
+                {
+                    cert.Id,
+                    cert.ResultId,
+                    cert.ExamId,
+                    cert.IssuedAt,
+                    cert.CertificateUrl,
+                    cert.VerificationCode
+                }
+            });
         }
     }
 }

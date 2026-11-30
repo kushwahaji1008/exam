@@ -527,7 +527,8 @@ namespace QuestionBankService.Controllers.V1
             [FromQuery] string? defaultCategoryId = null,
             [FromQuery] string? defaultSubjectId = null,
             [FromQuery] string? defaultTopicId = null,
-            [FromQuery] QuestionStatus? defaultStatus = null)
+            [FromQuery] QuestionStatus? defaultStatus = null,
+            [FromQuery] bool asyncMode = false)
         {
             if (file == null || file.Length == 0)
                 return BadRequest(new { message = "Please upload a non-empty CSV file." });
@@ -549,6 +550,24 @@ namespace QuestionBankService.Controllers.V1
             if (csvContent.Contains('\0'))
                 return BadRequest(new { message = "Invalid CSV file: binary content detected." });
 
+            if (asyncMode)
+            {
+                var queuedJobId = await _questionService.EnqueueCsvImportJobAsync(
+                    csvContent,
+                    GetUserId() ?? "SYSTEM",
+                    dryRun,
+                    skipInvalidRows,
+                    defaultCategoryId,
+                    defaultSubjectId,
+                    defaultTopicId,
+                    defaultStatus);
+
+                if (string.IsNullOrEmpty(queuedJobId))
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Background job queue is not configured." });
+
+                return Accepted(new { message = "CSV import queued for background processing.", jobId = queuedJobId, status = "Pending" });
+            }
+
             var result = await _questionService.ImportQuestionsFromCsvAsync(
                 csvContent,
                 GetUserId() ?? "SYSTEM",
@@ -566,6 +585,14 @@ namespace QuestionBankService.Controllers.V1
                 return BadRequest(result);
 
             return Ok(result);
+        }
+
+        [HttpGet("~/api/v{version:apiVersion}/questions/import/jobs/{jobId}")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetCsvImportJobStatus(string jobId)
+        {
+            var status = await _questionService.GetCsvImportJobStatusAsync(jobId);
+            return status == null ? NotFound(new { message = "Import job not found." }) : Ok(status);
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/import")]

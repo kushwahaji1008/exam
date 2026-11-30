@@ -22,19 +22,22 @@ namespace AuthService.Services
         private readonly IEmailService _emailService;
         private readonly AuditService? _auditService;
         private readonly IReferralRewardHandler? _referralRewardHandler;
+        private readonly AuthSecurityStampService? _securityStampService;
 
         public AuthenticationService(
             MongoDbService mongoDb,
             IConfiguration configuration,
             IEmailService emailService,
             AuditService? auditService = null,
-            IReferralRewardHandler? referralRewardHandler = null)
+            IReferralRewardHandler? referralRewardHandler = null,
+            AuthSecurityStampService? securityStampService = null)
         {
             _mongoDb = mongoDb;
             _configuration = configuration;
             _emailService = emailService;
             _auditService = auditService;
             _referralRewardHandler = referralRewardHandler;
+            _securityStampService = securityStampService;
         }
 
         private async Task<User?> FindActiveUserByEmailAsync(string rawEmail, bool includePending = false)
@@ -397,9 +400,12 @@ namespace AuthService.Services
                 .Set(u => u.FailedLoginAttempts, 0)
                 .Set(u => u.IsLocked, false)
                 .Set(u => u.LockoutEnd, null)
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
                 .Set(u => u.Sessions, new List<ActiveSession>());
 
             await _mongoDb.Users.UpdateOneAsync(u => u.UserId == user.UserId, update);
+            if (_securityStampService != null)
+                await _securityStampService.InvalidateUserAsync(user.UserId);
             if (_auditService != null)
                 await _auditService.LogSecurityEventAsync(user.UserId, "PasswordReset", "Info", "Password reset via OTP.");
 
@@ -416,8 +422,11 @@ namespace AuthService.Services
             var update = Builders<User>.Update
                 .Set(u => u.PasswordHash, hashedPassword)
                 .Set(u => u.RequiresPasswordReset, false)
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
                 .Set(u => u.Sessions, new List<ActiveSession>());
             await _mongoDb.Users.UpdateOneAsync(u => u.UserId == user.UserId, update);
+            if (_securityStampService != null)
+                await _securityStampService.InvalidateUserAsync(user.UserId);
 
             if (_auditService != null)
                 await _auditService.LogSecurityEventAsync(user.UserId, "PasswordChanged", "Info", "User changed account password.");
@@ -524,11 +533,17 @@ namespace AuthService.Services
             var update = Builders<User>.Update
                 .Set(u => u.IsDeleted, true)
                 .Set(u => u.IsActive, false)
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
                 .Set(u => u.Sessions, new List<ActiveSession>());
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
 
-            if (result.ModifiedCount > 0 && _auditService != null)
-                await _auditService.LogAuditAsync(userId, "AccountDeleted", "User deleted own account.");
+            if (result.ModifiedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(userId, "AccountDeleted", "User deleted own account.");
+            }
 
             return result.ModifiedCount > 0;
         }
@@ -932,6 +947,10 @@ namespace AuthService.Services
             var securityKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
             var credentials = new SigningCredentials(securityKey, SecurityAlgorithms.HmacSha256);
 
+            var securityStamp = _securityStampService != null
+                ? await _securityStampService.EnsureUserStampAsync(user)
+                : user.SecurityStamp;
+
             var claims = new List<Claim>
             {
                 new Claim(JwtRegisteredClaimNames.Sub, user.UserId),
@@ -942,6 +961,9 @@ namespace AuthService.Services
                 new Claim("userId", user.UserId),
                 new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
             };
+
+            if (!string.IsNullOrWhiteSpace(securityStamp))
+                claims.Add(new Claim("sst", securityStamp));
 
             // Add dynamic permission claims from AssignedRoleIds + direct Permissions
             var permissionNames = new HashSet<string>(user.Permissions ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
@@ -1078,14 +1100,21 @@ namespace AuthService.Services
             if (string.IsNullOrWhiteSpace(userId))
                 return false;
 
-            var update = Builders<User>.Update.Set(u => u.Sessions, new List<ActiveSession>());
+            var update = Builders<User>.Update
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                .Set(u => u.Sessions, new List<ActiveSession>());
             var result = await _mongoDb.Users.UpdateOneAsync(
                 u => u.UserId == userId && !u.IsDeleted,
                 update
             );
 
-            if (result.MatchedCount > 0 && _auditService != null)
-                await _auditService.LogSecurityEventAsync(userId, "AllTokensRevoked", "Info", "User revoked all active sessions.");
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogSecurityEventAsync(userId, "AllTokensRevoked", "Info", "User revoked all active sessions.");
+            }
 
             return result.MatchedCount > 0;
         }

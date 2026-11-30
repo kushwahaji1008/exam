@@ -1,3 +1,4 @@
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Driver;
 using VideoClassesService.Models;
 
@@ -77,10 +78,18 @@ namespace VideoClassesService.Services
 
         public async Task<bool> EndLiveClassAsync(string liveClassId, string? recordingUrl)
         {
+            string? normalizedRecordingUrl = null;
+            if (!string.IsNullOrWhiteSpace(recordingUrl))
+            {
+                normalizedRecordingUrl = YouTubeUrlHelper.RequireValidWatchUrl(
+                    recordingUrl,
+                    nameof(LiveClass.RecordingUrl));
+            }
+
             var update = Builders<LiveClass>.Update
                 .Set(l => l.Status, LiveClassStatus.Completed)
                 .Set(l => l.EndTime, DateTime.UtcNow)
-                .Set(l => l.RecordingUrl, recordingUrl);
+                .Set(l => l.RecordingUrl, normalizedRecordingUrl);
 
             var result = await _mongoDb.LiveClasses.UpdateOneAsync(l => l.Id == liveClassId, update);
 
@@ -91,7 +100,7 @@ namespace VideoClassesService.Services
                 {
                     var lessonUpdate = Builders<Lesson>.Update
                         .Set(l => l.IsLive, false)
-                        .Set(l => l.RecordingUrl, recordingUrl);
+                        .Set(l => l.RecordingUrl, normalizedRecordingUrl);
                     await _mongoDb.Lessons.UpdateOneAsync(l => l.Id == liveClass.LessonId, lessonUpdate);
                 }
             }
@@ -99,30 +108,88 @@ namespace VideoClassesService.Services
             return result.ModifiedCount > 0;
         }
 
+        public async Task<(bool Allowed, string? Reason, LiveClass? LiveClass)> CanUserAccessLiveClassAsync(
+            string liveClassId,
+            string userId,
+            bool isStaff)
+        {
+            if (string.IsNullOrWhiteSpace(liveClassId) || string.IsNullOrWhiteSpace(userId))
+                return (false, "Invalid live class or user identifier.", null);
+
+            var liveClass = await GetLiveClassAsync(liveClassId);
+            if (liveClass == null)
+                return (false, "Live class not found.", null);
+
+            if (liveClass.Status == LiveClassStatus.Cancelled)
+                return (false, "This live class has been cancelled.", liveClass);
+
+            if (isStaff || string.Equals(liveClass.InstructorId, userId, StringComparison.Ordinal))
+                return (true, null, liveClass);
+
+            if (!string.IsNullOrWhiteSpace(liveClass.LessonId))
+            {
+                var lesson = await _mongoDb.Lessons.Find(l => l.Id == liveClass.LessonId).FirstOrDefaultAsync();
+                if (lesson != null && !string.IsNullOrWhiteSpace(lesson.ChapterId))
+                {
+                    var chapter = await _mongoDb.Chapters.Find(c => c.Id == lesson.ChapterId).FirstOrDefaultAsync();
+                    if (chapter != null && !string.IsNullOrWhiteSpace(chapter.CourseId))
+                    {
+                        var course = await _mongoDb.Courses.Find(c => c.Id == chapter.CourseId).FirstOrDefaultAsync();
+                        if (course != null && !course.IsFree)
+                        {
+                            var isEnrolled = await _mongoDb.StudentProgress
+                                .Find(p => p.StudentId == userId && p.CourseId == course.Id)
+                                .AnyAsync();
+
+                            if (!isEnrolled)
+                                return (false, "Paid course enrollment is required to join this live class.", liveClass);
+                        }
+                    }
+                }
+            }
+
+            return (true, null, liveClass);
+        }
+
         public async Task<bool> JoinLiveClassAsync(string liveClassId, string studentId)
         {
             var liveClass = await GetLiveClassAsync(liveClassId);
-            if (liveClass == null) return false;
-
-            if (liveClass.AttendeeIds.Count >= liveClass.MaxAttendees)
-            {
-                return false; // Full
-            }
+            if (liveClass == null || liveClass.Status == LiveClassStatus.Cancelled) return false;
 
             if (liveClass.AttendeeIds.Contains(studentId))
             {
                 return true; // Already joined
             }
 
-            var update = Builders<LiveClass>.Update.Push(l => l.AttendeeIds, studentId);
+            if (liveClass.AttendeeIds.Count >= liveClass.MaxAttendees)
+            {
+                return false; // Full
+            }
+
+            var update = Builders<LiveClass>.Update.AddToSet(l => l.AttendeeIds, studentId);
             var result = await _mongoDb.LiveClasses.UpdateOneAsync(l => l.Id == liveClassId, update);
 
-            return result.ModifiedCount > 0;
+            return result.MatchedCount > 0;
         }
 
         public async Task<bool> AddChatMessageAsync(string liveClassId, ChatMessage message)
         {
-            var update = Builders<LiveClass>.Update.Push(l => l.ChatMessages, message);
+            var record = new LiveClassChatRecord
+            {
+                Id = message.Id,
+                LiveClassId = liveClassId,
+                SenderId = message.SenderId,
+                SenderName = message.SenderName,
+                Message = message.Message,
+                Timestamp = message.Timestamp,
+                Type = message.Type
+            };
+            await _mongoDb.LiveClassMessages.InsertOneAsync(record);
+
+            var update = Builders<LiveClass>.Update.PushEach(
+                l => l.ChatMessages,
+                new[] { message },
+                slice: -200);
             var result = await _mongoDb.LiveClasses.UpdateOneAsync(l => l.Id == liveClassId, update);
             return result.ModifiedCount > 0;
         }

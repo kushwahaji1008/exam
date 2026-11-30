@@ -35,7 +35,7 @@ namespace ResultService.Controllers
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
             var ownResults = await _evalService.GetResultsByUserAsync(userId);
-            return Ok(ownResults.Where(r => r.Status is ResultStatus.Published or ResultStatus.Finalized or ResultStatus.Calculated).ToList());
+            return Ok(ownResults.Where(r => r.Status == ResultStatus.Published).ToList());
         }
 
         [HttpGet("{resultId}")]
@@ -44,6 +44,8 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
             if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
             return Ok(result);
         }
@@ -56,36 +58,55 @@ namespace ResultService.Controllers
             return evaluated != null ? Ok(evaluated) : NotFound(new { message = "Attempt could not be evaluated or was not found." });
         }
 
+        private async Task<IActionResult> TransitionResultStatusAsync(string resultId, ResultStatus targetStatus)
+        {
+            var existing = await _evalService.GetResultByIdAsync(resultId);
+            if (existing == null) return NotFound(new { success = false, message = "Result not found." });
+
+            var success = await _evalService.ChangeStatusAsync(resultId, targetStatus);
+            return success
+                ? Ok(new { success = true })
+                : BadRequest(new { success = false, message = $"Cannot transition result from {existing.Status} to {targetStatus}." });
+        }
+
         [HttpPost("{resultId}/calculate")]
         [HttpPost("{resultId}/recalculate")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher,System")]
-        public async Task<IActionResult> CalculateResult(string resultId) =>
-            Ok(new { success = await _evalService.ChangeStatusAsync(resultId, ResultStatus.Calculated) });
+        public Task<IActionResult> CalculateResult(string resultId) =>
+            TransitionResultStatusAsync(resultId, ResultStatus.Calculated);
 
         [HttpPost("{resultId}/finalize")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> FinalizeResult(string resultId) =>
-            Ok(new { success = await _evalService.ChangeStatusAsync(resultId, ResultStatus.Finalized) });
+        public Task<IActionResult> FinalizeResult(string resultId) =>
+            TransitionResultStatusAsync(resultId, ResultStatus.Finalized);
 
         [HttpPost("{resultId}/unfinalize")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> UnfinalizeResult(string resultId) =>
-            Ok(new { success = await _evalService.ChangeStatusAsync(resultId, ResultStatus.Calculated) });
+        public Task<IActionResult> UnfinalizeResult(string resultId) =>
+            TransitionResultStatusAsync(resultId, ResultStatus.Calculated);
 
         [HttpPost("{resultId}/publish")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> PublishResult(string resultId) =>
-            Ok(new { success = await _evalService.ChangeStatusAsync(resultId, ResultStatus.Published) });
+        public Task<IActionResult> PublishResult(string resultId) =>
+            TransitionResultStatusAsync(resultId, ResultStatus.Published);
 
         [HttpPost("{resultId}/unpublish")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> UnpublishResult(string resultId) =>
-            Ok(new { success = await _evalService.ChangeStatusAsync(resultId, ResultStatus.Finalized) });
+        public Task<IActionResult> UnpublishResult(string resultId) =>
+            TransitionResultStatusAsync(resultId, ResultStatus.Finalized);
 
         [HttpPost("bulk-publish")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> BulkPublish([FromBody] BulkPublishRequest request) =>
-            Ok(new { success = await _evalService.BulkPublishAsync(request.ResultIds) });
+        public async Task<IActionResult> BulkPublish([FromBody] BulkPublishRequest request)
+        {
+            if (request?.ResultIds == null || request.ResultIds.Count == 0)
+                return BadRequest(new { success = false, message = "At least one resultId is required." });
+
+            var success = await _evalService.BulkPublishAsync(request.ResultIds);
+            return success
+                ? Ok(new { success = true })
+                : BadRequest(new { success = false, message = "No eligible results were ready for publication." });
+        }
 
         // ==========================================
         // 2. MANUAL GRADING
@@ -103,19 +124,40 @@ namespace ResultService.Controllers
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
         public async Task<IActionResult> GradeEntireExam(string resultId)
         {
+            var existing = await _evalService.GetResultByIdAsync(resultId);
+            if (existing == null) return NotFound(new { message = "Result not found" });
+
             var success = await _evalService.FinalizeManualReviewAsync(resultId);
-            return success ? Ok(new { message = "Full manual review submitted" }) : NotFound(new { message = "Result not found" });
+            return success
+                ? Ok(new { message = "Full manual review submitted" })
+                : BadRequest(new { message = "Result still has questions awaiting manual grading." });
         }
 
         [HttpPut("{resultId}/questions/{questionId}/grade")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> GradeQuestion(string resultId, string questionId, [FromBody] GradeQuestionRequest req) =>
-            Ok(new { success = await _evalService.GradeQuestionAsync(resultId, questionId, req.Score, GetUserId()!) });
+        public async Task<IActionResult> GradeQuestion(string resultId, string questionId, [FromBody] GradeQuestionRequest req)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Forbid();
+
+            var success = await _evalService.GradeQuestionAsync(resultId, questionId, req.Score, userId);
+            return success
+                ? Ok(new { success = true })
+                : NotFound(new { success = false, message = "Result or question not found." });
+        }
 
         [HttpPost("{resultId}/questions/{questionId}/override")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> OverrideQuestionGrade(string resultId, string questionId, [FromBody] OverrideGradeRequest req) =>
-            Ok(new { success = await _evalService.GradeQuestionAsync(resultId, questionId, req.NewScore, GetUserId()!, req.Reason) });
+        public async Task<IActionResult> OverrideQuestionGrade(string resultId, string questionId, [FromBody] OverrideGradeRequest req)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Forbid();
+
+            var success = await _evalService.GradeQuestionAsync(resultId, questionId, req.NewScore, userId, req.Reason);
+            return success
+                ? Ok(new { success = true })
+                : NotFound(new { success = false, message = "Result or question not found." });
+        }
 
         // ==========================================
         // 3. REPORTS & EXPORTS
@@ -126,6 +168,8 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
             if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
             var pdfBytes = _evalService.GenerateResultReportPdf(result);
             return File(pdfBytes, "application/pdf", $"ResultReport_{resultId}.pdf");
@@ -137,6 +181,8 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
             if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
             return Ok(new
             {
@@ -159,6 +205,8 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
             if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
             var stats = await _evalService.GetStudentRankAsync(resultId);
             if (stats == null) return NotFound();

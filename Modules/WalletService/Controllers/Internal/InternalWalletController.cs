@@ -6,6 +6,7 @@ using WalletService.Services;
 
 namespace WalletService.Controllers.Internal
 {
+    [ApiExplorerSettings(IgnoreApi = true)]
     [ApiController]
     [Route("api/internal/wallet")]
     public class InternalWalletController : ControllerBase
@@ -23,9 +24,11 @@ namespace WalletService.Controllers.Internal
         {
             var expectedKey = _configuration["InternalAuth:ServiceKey"]
                               ?? Environment.GetEnvironmentVariable("INTERNAL_SERVICE_KEY");
-            if (string.IsNullOrWhiteSpace(expectedKey))
+            if (string.IsNullOrWhiteSpace(expectedKey) ||
+                expectedKey.StartsWith("SET_VIA_ENV", StringComparison.OrdinalIgnoreCase) ||
+                expectedKey.Length < 16)
             {
-                failureResult = StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Internal service key is not configured." });
+                failureResult = StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Internal service key is not securely configured." });
                 return false;
             }
 

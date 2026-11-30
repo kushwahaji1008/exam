@@ -19,13 +19,31 @@ A single `IMongoClient` singleton is registered in `examsolution\Program.cs:122`
 | **ExamAttemptService** | `ExamAttemptDatabase` | `exam_attempts_db` | `exam_attempts` (`ExamAttempt`) |
 | **ResultService** | `ResultDatabase` | `exam_results_db` | `results` (`ExamResult`), `certificates` (`Certificate`) |
 | **ProctoringService** | `ProctoringDatabase` | `exam_proctoring_db` | `proctoring_sessions` (`ProctoringSession`) |
-| **NotificationService** | `NotificationDatabase` | `exam_notifications_db` | `notifications` (`Notification`), `templates` (`NotificationTemplate` — unused), `preferences` (`UserNotificationPreferences`) |
-| **CourseService** | `CourseDatabase` | `course_db` | `courses` (`Course`, embeds `Sections` -> `Items`) |
-| **EnrollmentService** | `EnrollmentDatabase` | `enrollment_db` | `enrollments` (`Enrollment`), `exam_enrollments` (`ExamEnrollment`), `exam_series_enrollments` (`ExamSeriesEnrollment`) |
-| **WalletService** | `WalletDatabase` | `wallet_db` | `wallets` (`Wallet`), `wallet_transactions` (`WalletTransaction`), `referrals` (`ReferralRecord`) |
-| **VideoClassesService** | `VideoClassesDatabase` | `exam_videos_db` | `courses` (`Course`), `chapters` (`Chapter`), `lessons` (`Lesson`), `student_progress` (`StudentProgress`), `comments` (`VideoComment`), `live_classes` (`LiveClass`) |
-| **AnalyticsService** | `AnalyticsDatabase` | `analytics_db` | `reports` (`AnalyticsReport`) + **cross-DB `BsonDocument` handles to 9 DBs above** |
-| **StorageService** | *None* | *None* | No database tracking (files stored directly on local disk / Google Drive / GCS) |
+| **NotificationService** | `NotificationDatabase` | `exam_notifications_db` | `notifications` (`Notification`), `templates` (`NotificationTemplate`), `preferences` (`UserNotificationPreferences`), `notification_recipients` (`NotificationRecipient`) |
+| **CourseService** | `CourseDatabase` | `course_db` | `courses` (`Course`, embeds `Sections` -> `Items`; YouTube-only video `ContentUrl`, optimistic `Version`) |
+| **EnrollmentService** | `EnrollmentDatabase` | `enrollment_db` | `enrollments` (`Enrollment`), `exam_enrollments` (`ExamEnrollment`), `exam_series_enrollments` (`ExamSeriesEnrollment`), `enrollment_outbox` (`OutboxMessage`) |
+| **WalletService** | `WalletDatabase` | `wallet_db` | `wallets` (`Wallet`), `wallet_transactions` (`WalletTransaction`), `referrals` (`ReferralRecord`), `wallet_outbox` (`OutboxMessage`) |
+| **VideoClassesService** | `VideoClassesDatabase` | `exam_videos_db` | `courses` (`Course`), `chapters` (`Chapter`), `lessons` (`Lesson`, YouTube-only video URLs), `student_progress` (`StudentProgress`, unique `{StudentId, CourseId}`), `comments` (`VideoComment`), `live_classes` (`LiveClass`, sliced `-200`), `live_class_messages` (`LiveClassChatRecord`) |
+| **AnalyticsService** | `AnalyticsDatabase` | `analytics_db` | `reports` (`AnalyticsReport`), `exam_analytics_projections` (`ExamAnalyticsProjection`), `student_analytics_projections` (`StudentAnalyticsProjection`), `platform_analytics_projections` (`PlatformAnalyticsProjection`) |
+| **StorageService** | `StorageDatabase` | `exam_storage_db` | `media_assets` (`MediaAsset` tracking uploaded PDFs & images ownership) |
+| **BuildingBlocks / Worker Queue** | `WorkerDatabase` (or `<prefix>_worker` in isolated tests) | `exam_worker_db` | `background_jobs` (`OutboxMessage`), `background_job_results` (`BackgroundJobResult`), `processed_messages` (`ProcessedMessage`), `dead_letter_outbox` (`DeadLetterOutboxMessage`) |
+
+### Phase 7 Outbox, Inbox, Worker Queue, Schema & Redis Additions (2026-11-30)
+- **Outbox / Inbox / Dead-Letter Collections:** Standardized across `ExamAttemptService`, `NotificationService` (`notification_outbox`), `WalletService`, `EnrollmentService`, and `MongoBackgroundJobQueue` via [`MongoOutboxProcessor.cs`](file:///f:/New_folder/examsln_v2/backend/BuildingBlocks/Persistence/MongoOutboxProcessor.cs) and [`InboxAndDeadLetter.cs`](file:///f:/New_folder/examsln_v2/backend/BuildingBlocks/Persistence/InboxAndDeadLetter.cs):
+  - `processed_messages`: unique compound index on `(MessageId, ConsumerName)` preventing duplicate side effects across retries/workers.
+  - `dead_letter_outbox`: stores exhausted outbox/job messages beyond `MaxRetries`.
+  - `background_jobs` + `background_job_results` (unique index `idx_job_results_jobId_unique` on `JobId`) tracking async jobs (`BackgroundJobTypes`: CSV question import, bulk notification dispatch, analytics exam/platform projections, certificate PDF pre-generation, proctoring risk rollup).
+- **Entity Schema Additions:**
+  - `User` (`AuthService`): added `SecurityStamp` field (`sst` JWT claim) rotated on password changes, token revocation, deactivation, locking, deletion, and role changes.
+  - `ProctoringSession` (`ProctoringService`): added `LastHeartbeatAt` persisted with 30s throttle alongside Redis heartbeat keys.
+- **Redis Keyspace (`ResilientRedisCache` / `IPlatformCache`, falling back cleanly to `IMemoryCache` on Redis unavailability):**
+  - `exam:def:{examId}` — Published exam definition cache-aside (`2m` TTL, invalidated on Exam/Section/Question/Candidate/Version/CSV writes).
+  - `qb:v{gen}:bundle:{hash}` — Generation-versioned QuestionBank question bundles invalidated atomically via `IncrementGenerationAsync("qb")`.
+  - `auth:sec:{userId}` — User `SecurityStamp` + active lock snapshot (`60s` TTL) checked by `JwtBearerEvents.OnTokenValidated` (`ITokenSecurityValidator`).
+  - `auth:perms:v{gen}:{userId}` — Generation-tokenized RBAC permissions invalidated on role/permission mutations.
+  - `proctor:own:{sessionId}` & `proctor:hb:{sessionId}` — Proctoring session ownership and heartbeat cache keys.
+  - `cert:pdf:{cert.Id}` — Pre-generated certificate PDF payload cache.
+  - `"auth:{ip}"` counter via `IPlatformCache.IncrementCounterAsync` (`1m` fixed window) in [`DistributedRateLimitingMiddleware.cs`](file:///f:/New_folder/examsln_v2/backend/BuildingBlocks/Observability/DistributedRateLimitingMiddleware.cs).
 
 ---
 

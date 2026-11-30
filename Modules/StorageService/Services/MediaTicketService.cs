@@ -9,7 +9,11 @@ public sealed class MediaTicketService
 
     public MediaTicketService(IConfiguration configuration)
     {
-        var key = configuration["Jwt:Key"] ?? throw new InvalidOperationException("Jwt:Key is required for media ticket signing.");
+        var dedicatedSecret = configuration["MediaTicket:SecretKey"];
+        var key = (!string.IsNullOrWhiteSpace(dedicatedSecret) &&
+                   !dedicatedSecret.StartsWith("SET_VIA_ENV", StringComparison.OrdinalIgnoreCase))
+            ? dedicatedSecret
+            : configuration["Jwt:Key"] ?? throw new InvalidOperationException("MediaTicket:SecretKey or Jwt:Key is required for media ticket signing.");
         _signingKey = SHA256.HashData(Encoding.UTF8.GetBytes($"media-stream-v1:{key}"));
     }
 

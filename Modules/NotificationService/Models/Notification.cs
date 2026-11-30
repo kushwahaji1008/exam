@@ -4,6 +4,7 @@ using System.ComponentModel.DataAnnotations;
 
 namespace NotificationService.Models
 {
+    [BsonIgnoreExtraElements]
     public class Notification
     {
         [BsonId]
@@ -31,7 +32,7 @@ namespace NotificationService.Models
 
         public NotificationPriority Priority { get; set; } = NotificationPriority.Normal;
 
-        public Dictionary<string, object> Data { get; set; } = new();
+        public Dictionary<string, string> Data { get; set; } = new();
 
         public string? ActionUrl { get; set; }
 
@@ -48,6 +49,26 @@ namespace NotificationService.Models
         public DateTime? ExpiresAt { get; set; }
     }
 
+    [BsonIgnoreExtraElements]
+    public class NotificationRecipient
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+
+        [Required]
+        public string UserId { get; set; } = string.Empty;
+
+        public string Email { get; set; } = string.Empty;
+
+        public string Role { get; set; } = "Student";
+
+        public bool IsDeleted { get; set; } = false;
+
+        public DateTime SyncedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    [BsonIgnoreExtraElements]
     public class NotificationTemplate
     {
         [BsonId]
@@ -76,6 +97,7 @@ namespace NotificationService.Models
         public bool IsActive { get; set; } = true;
     }
 
+    [BsonIgnoreExtraElements]
     public class UserNotificationPreferences
     {
         [BsonId]
@@ -103,9 +125,7 @@ namespace NotificationService.Models
 
         public TimeSpan QuietHoursEnd { get; set; } = TimeSpan.FromHours(8);
 
-        // FIX: Store user's IANA timezone ID so quiet hours are applied in local time, not UTC.
-        // e.g., "Asia/Kolkata", "America/New_York", "Europe/London"
-        // Default to UTC if not set.
+        // Store user's IANA timezone ID so quiet hours are applied in local time, not UTC.
         public string TimeZoneId { get; set; } = "UTC";
 
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -167,14 +187,14 @@ namespace NotificationService.Models
     {
         public string? UserId { get; set; }
         public List<string>? UserIds { get; set; }
-        public string? Role { get; set; } // Send to all users with this role
-        
+        public string? Role { get; set; }
+
         [Required]
         public string Title { get; set; } = string.Empty;
-        
+
         [Required]
         public string Message { get; set; } = string.Empty;
-        
+
         public NotificationType Type { get; set; } = NotificationType.Info;
         public NotificationCategory Category { get; set; } = NotificationCategory.General;
         public NotificationPriority Priority { get; set; } = NotificationPriority.Normal;

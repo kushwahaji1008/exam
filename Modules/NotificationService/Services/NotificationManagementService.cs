@@ -1,32 +1,63 @@
+using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Persistence;
 using Microsoft.AspNetCore.SignalR;
-using MongoDB.Bson;
 using MongoDB.Driver;
 using NotificationService.Hubs;
 using NotificationService.Models;
 
 namespace NotificationService.Services
 {
+    public sealed record EmailDispatchOutboxPayload(
+        string NotificationId,
+        string UserId,
+        string Email,
+        string Title,
+        string Message);
+
     public class NotificationManagementService
     {
         private readonly MongoDbService _mongoDb;
         private readonly EmailService _emailService;
         private readonly IHubContext<NotificationHub> _hubContext;
         private readonly ILogger<NotificationManagementService> _logger;
+        private readonly INotificationRecipientDirectory? _recipientDirectory;
+        private readonly IOutboxWakeupSignal? _wakeupSignal;
+        private readonly IBackgroundJobQueue? _backgroundJobQueue;
 
         public NotificationManagementService(
             MongoDbService mongoDb,
             EmailService emailService,
             ILogger<NotificationManagementService> logger,
-            IHubContext<NotificationHub>? hubContext = null)
+            IHubContext<NotificationHub>? hubContext = null,
+            INotificationRecipientDirectory? recipientDirectory = null,
+            IOutboxWakeupSignal? wakeupSignal = null,
+            IBackgroundJobQueue? backgroundJobQueue = null)
         {
             _mongoDb = mongoDb;
             _emailService = emailService;
             _logger = logger;
             _hubContext = hubContext!;
+            _recipientDirectory = recipientDirectory;
+            _wakeupSignal = wakeupSignal;
+            _backgroundJobQueue = backgroundJobQueue;
         }
 
         public async Task<Notification> SendNotificationAsync(SendNotificationRequest request)
         {
+            var requestedChannels = request.Channels is { Count: > 0 }
+                ? request.Channels.Distinct().ToList()
+                : new List<NotificationChannel> { NotificationChannel.InApp };
+
+            var normalizedData = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (request.Data != null)
+            {
+                foreach (var kvp in request.Data)
+                {
+                    normalizedData[kvp.Key] = kvp.Value?.ToString() ?? string.Empty;
+                }
+            }
+
             var notification = new Notification
             {
                 UserId = request.UserId ?? string.Empty,
@@ -35,41 +66,59 @@ namespace NotificationService.Services
                 Type = request.Type,
                 Category = request.Category,
                 Priority = request.Priority,
-                Channels = request.Channels ?? new List<NotificationChannel> { NotificationChannel.InApp },
-                Data = request.Data ?? new Dictionary<string, object>(),
+                Channels = requestedChannels,
+                Data = normalizedData,
                 ActionUrl = request.ActionUrl,
                 ImageUrl = request.ImageUrl,
-                CreatedAt = DateTime.UtcNow
+                CreatedAt = DateTime.UtcNow,
+                ExpiresAt = DateTime.UtcNow.AddDays(90)
             };
 
             if (!string.IsNullOrEmpty(request.UserId))
             {
                 var preferences = await GetUserPreferencesAsync(request.UserId);
-                if (!ShouldSendNotification(preferences, notification))
+                var allowedChannels = ResolveAllowedChannels(preferences, notification);
+                if (allowedChannels.Count == 0)
                 {
                     _logger.LogInformation("Notification blocked by user preferences for {UserId}", request.UserId);
                     return notification;
                 }
+                notification.Channels = allowedChannels;
             }
 
+            string? queuedEmailAddress = null;
             if (notification.Channels.Contains(NotificationChannel.Email) && !string.IsNullOrWhiteSpace(request.UserId))
             {
-                var email = await ResolveUserEmailAsync(request.UserId);
-                if (!string.IsNullOrEmpty(email))
-                {
-                    notification.EmailStatus = await _emailService.SendEmailAsync(email, request.Title, request.Message)
-                        ? DeliveryStatus.Sent
-                        : DeliveryStatus.Failed;
-                }
-                else
-                {
-                    notification.EmailStatus = DeliveryStatus.Failed;
-                }
+                queuedEmailAddress = await ResolveUserEmailAsync(request.UserId);
+                notification.EmailStatus = string.IsNullOrEmpty(queuedEmailAddress)
+                    ? DeliveryStatus.Failed
+                    : DeliveryStatus.Pending;
             }
 
             await _mongoDb.Notifications.InsertOneAsync(notification);
 
-            // Real-time SignalR push to connected client
+            if (!string.IsNullOrEmpty(queuedEmailAddress))
+            {
+                var now = DateTime.UtcNow;
+                var emailOutbox = new OutboxMessage
+                {
+                    EventType = nameof(EmailDispatchOutboxPayload),
+                    PayloadJson = JsonSerializer.Serialize(new EmailDispatchOutboxPayload(
+                        notification.Id,
+                        notification.UserId,
+                        queuedEmailAddress,
+                        notification.Title,
+                        notification.Message)),
+                    CorrelationId = notification.Id,
+                    IdempotencyKey = $"NOTIF_EMAIL_{notification.Id}",
+                    Status = OutboxMessageStatus.Pending,
+                    OccurredOnUtc = now,
+                    NextAttemptAtUtc = now
+                };
+                await _mongoDb.NotificationOutbox.InsertOneAsync(emailOutbox);
+                _wakeupSignal?.Signal("outbox");
+            }
+
             if (_hubContext != null && !string.IsNullOrEmpty(notification.UserId) && notification.Channels.Contains(NotificationChannel.InApp))
             {
                 try
@@ -89,52 +138,113 @@ namespace NotificationService.Services
         {
             if (userIdOrEmail.Contains('@')) return userIdOrEmail;
 
-            try
+            var cached = await _mongoDb.Recipients
+                .Find(r => r.UserId == userIdOrEmail && !r.IsDeleted)
+                .FirstOrDefaultAsync();
+            if (cached != null && !string.IsNullOrWhiteSpace(cached.Email))
+                return cached.Email;
+
+            if (_recipientDirectory != null)
             {
-                var usersCollection = _mongoDb.UsersDatabase.GetCollection<BsonDocument>("users");
-                var filter = Builders<BsonDocument>.Filter.And(
-                    Builders<BsonDocument>.Filter.Or(
-                        Builders<BsonDocument>.Filter.Eq("UserId", userIdOrEmail),
-                        Builders<BsonDocument>.Filter.Eq("_id", userIdOrEmail)),
-                    Builders<BsonDocument>.Filter.Ne("IsDeleted", true));
-                var doc = await usersCollection.Find(filter).FirstOrDefaultAsync();
-                if (doc != null && doc.TryGetValue("Email", out var emailVal) && emailVal.IsString)
-                    return emailVal.AsString;
+                try
+                {
+                    var info = await _recipientDirectory.ResolveByUserIdAsync(userIdOrEmail);
+                    if (info != null && !info.IsDeleted && !string.IsNullOrWhiteSpace(info.Email))
+                    {
+                        await UpsertRecipientAsync(info);
+                        return info.Email;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed resolving recipient email via directory for {UserId}", userIdOrEmail);
+                }
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed resolving email for UserId {UserId}", userIdOrEmail);
-            }
+
             return null;
         }
 
-        public async Task<BulkNotificationResult> SendBulkNotificationAsync(SendNotificationRequest request)
+        private async Task UpsertRecipientAsync(NotificationRecipientInfo info)
+        {
+            var update = Builders<NotificationRecipient>.Update
+                .SetOnInsert(r => r.Id, Guid.NewGuid().ToString())
+                .Set(r => r.UserId, info.UserId)
+                .Set(r => r.Email, info.Email)
+                .Set(r => r.Role, info.Role)
+                .Set(r => r.IsDeleted, info.IsDeleted)
+                .Set(r => r.SyncedAt, DateTime.UtcNow);
+
+            await _mongoDb.Recipients.UpdateOneAsync(
+                r => r.UserId == info.UserId,
+                update,
+                new UpdateOptions { IsUpsert = true });
+        }
+
+        public Task<BulkNotificationResult> SendBulkNotificationAsync(SendNotificationRequest request) =>
+            SendBulkNotificationAsync(request, asyncMode: false);
+
+        public async Task<(BulkNotificationResult Result, string? QueuedJobId)> SendBulkNotificationWithJobAsync(
+            SendNotificationRequest request,
+            bool asyncMode = false)
+        {
+            var userIds = await ResolveBulkRecipientUserIdsAsync(request);
+            if ((asyncMode || userIds.Count > 50) && _backgroundJobQueue != null)
+            {
+                var jobId = await _backgroundJobQueue.EnqueueAsync(
+                    BackgroundJobTypes.BulkNotificationDispatch,
+                    JsonSerializer.Serialize(request));
+                return (new BulkNotificationResult { TotalSent = 0 }, jobId);
+            }
+
+            var syncResult = await DispatchBulkUsersAsync(userIds, request);
+            return (syncResult, null);
+        }
+
+        public async Task<BulkNotificationResult> SendBulkNotificationAsync(SendNotificationRequest request, bool asyncMode)
+        {
+            var (res, _) = await SendBulkNotificationWithJobAsync(request, asyncMode);
+            return res;
+        }
+
+        public async Task<BulkNotificationResult> ProcessBulkNotificationJobAsync(string payloadJson)
+        {
+            var request = JsonSerializer.Deserialize<SendNotificationRequest>(payloadJson)
+                ?? throw new InvalidOperationException("Invalid bulk notification payload.");
+            var userIds = await ResolveBulkRecipientUserIdsAsync(request);
+            return await DispatchBulkUsersAsync(userIds, request);
+        }
+
+        private async Task<List<string>> ResolveBulkRecipientUserIdsAsync(SendNotificationRequest request)
+        {
+            if (request.UserIds != null && request.UserIds.Any())
+                return request.UserIds.Distinct().ToList();
+
+            if (!string.IsNullOrEmpty(request.Role))
+            {
+                if (_recipientDirectory != null)
+                {
+                    var resolved = await _recipientDirectory.ResolveByRoleAsync(request.Role);
+                    foreach (var recipient in resolved)
+                    {
+                        await UpsertRecipientAsync(recipient);
+                    }
+                    return resolved.Select(r => r.UserId).Distinct().ToList();
+                }
+
+                var cached = await _mongoDb.Recipients
+                    .Find(r => r.Role == request.Role && !r.IsDeleted)
+                    .ToListAsync();
+                return cached.Select(r => r.UserId).Distinct().ToList();
+            }
+
+            return !string.IsNullOrEmpty(request.UserId)
+                ? new List<string> { request.UserId }
+                : new List<string>();
+        }
+
+        private async Task<BulkNotificationResult> DispatchBulkUsersAsync(List<string> userIds, SendNotificationRequest request)
         {
             var result = new BulkNotificationResult();
-            var userIds = new List<string>();
-
-            if (request.UserIds != null && request.UserIds.Any())
-            {
-                userIds = request.UserIds.Distinct().ToList();
-            }
-            else if (!string.IsNullOrEmpty(request.Role))
-            {
-                var usersCollection = _mongoDb.UsersDatabase.GetCollection<BsonDocument>("users");
-                var roleFilter = Builders<BsonDocument>.Filter.And(
-                    Builders<BsonDocument>.Filter.Eq("Role", GetRoleValue(request.Role)),
-                    Builders<BsonDocument>.Filter.Ne("IsDeleted", true));
-                var users = await usersCollection.Find(roleFilter).ToListAsync();
-                userIds = users
-                    .Select(u => u.TryGetValue("UserId", out var uid) && uid.IsString ? uid.AsString : (u.TryGetValue("_id", out var oid) && oid.IsString ? oid.AsString : string.Empty))
-                    .Where(id => !string.IsNullOrEmpty(id))
-                    .Distinct()
-                    .ToList();
-            }
-            else if (!string.IsNullOrEmpty(request.UserId))
-            {
-                userIds = new List<string> { request.UserId };
-            }
-
             foreach (var userId in userIds)
             {
                 try
@@ -166,6 +276,41 @@ namespace NotificationService.Services
             }
 
             return result;
+        }
+
+        public Task<OutboxProcessResult> ProcessEmailOutboxAsync(
+            int batchSize = 20,
+            TimeSpan? baseRetryDelay = null,
+            CancellationToken cancellationToken = default)
+        {
+            return MongoOutboxProcessor.ProcessBatchAsync(
+                _mongoDb.Database,
+                "notification_outbox",
+                "NotificationEmailWorker",
+                DispatchEmailOutboxMessageAsync,
+                batchSize: batchSize,
+                lockSeconds: 60,
+                maxRetries: 5,
+                baseRetryDelay: baseRetryDelay,
+                logger: _logger,
+                cancellationToken: cancellationToken);
+        }
+
+        private async Task DispatchEmailOutboxMessageAsync(OutboxMessage message, CancellationToken cancellationToken)
+        {
+            var payload = JsonSerializer.Deserialize<EmailDispatchOutboxPayload>(message.PayloadJson)
+                ?? throw new InvalidOperationException($"Invalid EmailDispatchOutboxPayload for outbox message {message.Id}.");
+
+            var sent = await _emailService.SendEmailAsync(payload.Email, payload.Title, payload.Message, cancellationToken);
+            var targetStatus = sent ? DeliveryStatus.Sent : DeliveryStatus.Failed;
+
+            await _mongoDb.Notifications.UpdateOneAsync(
+                n => n.Id == payload.NotificationId,
+                Builders<Notification>.Update.Set(n => n.EmailStatus, targetStatus),
+                cancellationToken: cancellationToken);
+
+            if (!sent)
+                throw new InvalidOperationException($"SMTP delivery failed for notification {payload.NotificationId} ({payload.Email}).");
         }
 
         public async Task<List<Notification>> GetUserNotificationsAsync(string userId, bool unreadOnly = false, int limit = 50)
@@ -255,25 +400,36 @@ namespace NotificationService.Services
 
         public async Task<bool> UpdateUserPreferencesAsync(string userId, UserNotificationPreferences preferences)
         {
-            preferences.UserId = userId;
-            preferences.UpdatedAt = DateTime.UtcNow;
+            var update = Builders<UserNotificationPreferences>.Update
+                .SetOnInsert(p => p.Id, Guid.NewGuid().ToString())
+                .SetOnInsert(p => p.UserId, userId)
+                .Set(p => p.EmailEnabled, preferences.EmailEnabled)
+                .Set(p => p.SMSEnabled, preferences.SMSEnabled)
+                .Set(p => p.PushEnabled, preferences.PushEnabled)
+                .Set(p => p.InAppEnabled, preferences.InAppEnabled)
+                .Set(p => p.CategoryPreferences, preferences.CategoryPreferences ?? new Dictionary<NotificationCategory, bool>())
+                .Set(p => p.MutedCategories, preferences.MutedCategories ?? new List<string>())
+                .Set(p => p.QuietHoursEnabled, preferences.QuietHoursEnabled)
+                .Set(p => p.QuietHoursStart, preferences.QuietHoursStart)
+                .Set(p => p.QuietHoursEnd, preferences.QuietHoursEnd)
+                .Set(p => p.TimeZoneId, string.IsNullOrWhiteSpace(preferences.TimeZoneId) ? "UTC" : preferences.TimeZoneId)
+                .Set(p => p.UpdatedAt, DateTime.UtcNow);
 
-            var result = await _mongoDb.Preferences.ReplaceOneAsync(
+            var result = await _mongoDb.Preferences.UpdateOneAsync(
                 p => p.UserId == userId,
-                preferences,
-                new ReplaceOptions { IsUpsert = true }
-            );
+                update,
+                new UpdateOptions { IsUpsert = true });
 
             return result.MatchedCount > 0 || result.UpsertedId != null;
         }
 
-        private static bool ShouldSendNotification(UserNotificationPreferences preferences, Notification notification)
+        private static List<NotificationChannel> ResolveAllowedChannels(UserNotificationPreferences preferences, Notification notification)
         {
-            if (notification.Channels.Contains(NotificationChannel.InApp) && !preferences.InAppEnabled)
-                return false;
-
             if (preferences.MutedCategories.Contains(notification.Category.ToString()))
-                return false;
+                return new List<NotificationChannel>();
+
+            if (preferences.CategoryPreferences.TryGetValue(notification.Category, out var catEnabled) && !catEnabled)
+                return new List<NotificationChannel>();
 
             if (preferences.QuietHoursEnabled && notification.Priority != NotificationPriority.Urgent)
             {
@@ -282,30 +438,35 @@ namespace NotificationService.Services
                     var tz = TimeZoneInfo.FindSystemTimeZoneById(preferences.TimeZoneId ?? "UTC");
                     var now = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz).TimeOfDay;
                     if (IsInQuietHours(now, preferences.QuietHoursStart, preferences.QuietHoursEnd))
-                        return false;
+                        return new List<NotificationChannel>();
                 }
                 catch
                 {
                     var now = DateTime.UtcNow.TimeOfDay;
                     if (IsInQuietHours(now, preferences.QuietHoursStart, preferences.QuietHoursEnd))
-                        return false;
+                        return new List<NotificationChannel>();
                 }
             }
 
-            return true;
+            var allowed = new List<NotificationChannel>();
+            foreach (var channel in notification.Channels)
+            {
+                bool enabled = channel switch
+                {
+                    NotificationChannel.InApp => preferences.InAppEnabled,
+                    NotificationChannel.Email => preferences.EmailEnabled,
+                    NotificationChannel.SMS => preferences.SMSEnabled,
+                    NotificationChannel.Push => preferences.PushEnabled,
+                    _ => false
+                };
+                if (enabled) allowed.Add(channel);
+            }
+
+            return allowed;
         }
 
         private static bool IsInQuietHours(TimeSpan current, TimeSpan start, TimeSpan end) =>
             start < end ? (current >= start && current <= end) : (current >= start || current <= end);
-
-        private static int GetRoleValue(string role) => role switch
-        {
-            "Student" => 0,
-            "Teacher" => 1,
-            "Admin" => 2,
-            "SuperAdmin" => 3,
-            _ => 0
-        };
 
         public Task SendExamReminderAsync(string studentId, string examTitle, DateTime examTime) =>
             SendNotificationAsync(new SendNotificationRequest

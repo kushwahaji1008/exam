@@ -14,7 +14,7 @@ namespace NotificationService.Services
             _logger = logger;
         }
 
-        public async Task<bool> SendEmailAsync(string toEmail, string subject, string body)
+        public async Task<bool> SendEmailAsync(string toEmail, string subject, string body, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(toEmail) || !toEmail.Contains('@'))
             {
@@ -24,6 +24,17 @@ namespace NotificationService.Services
 
             try
             {
+                if (int.TryParse(_configuration["Email:SimulatedDelayMs"], out var delayMs) && delayMs > 0)
+                {
+                    await Task.Delay(Math.Min(delayMs, 30_000), cancellationToken);
+                }
+
+                if (bool.TryParse(_configuration["Email:ForceFail"], out var forceFail) && forceFail)
+                {
+                    _logger.LogWarning("Email delivery forced to fail via configuration for {Email}", toEmail);
+                    return false;
+                }
+
                 var provider = _configuration["Email:Provider"] ?? "Log";
                 if (!provider.Equals("Smtp", StringComparison.OrdinalIgnoreCase))
                 {
@@ -59,8 +70,12 @@ namespace NotificationService.Services
                 };
                 mailMessage.To.Add(toEmail);
 
-                await smtpClient.SendMailAsync(mailMessage);
+                await smtpClient.SendMailAsync(mailMessage, cancellationToken);
                 return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {

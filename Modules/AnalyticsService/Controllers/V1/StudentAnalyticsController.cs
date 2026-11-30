@@ -19,11 +19,21 @@ namespace AnalyticsService.Controllers
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
-        private bool CanAccessUser(string userId) =>
-            GetUserId() == userId || User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private bool CanAccessUser(string userId)
+        {
+            var caller = GetUserId();
+            if (string.IsNullOrWhiteSpace(caller)) return false;
+            return string.Equals(caller, userId, StringComparison.Ordinal) ||
+                   User.IsInRole("Admin") ||
+                   User.IsInRole("SuperAdmin");
+        }
 
         [HttpGet]
         public async Task<IActionResult> GetUserSummary(string userId) =>
+            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+
+        [HttpGet("overview")]
+        public async Task<IActionResult> GetUserOverview(string userId) =>
             CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("performance")]

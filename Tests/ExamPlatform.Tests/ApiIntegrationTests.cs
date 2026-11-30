@@ -6,7 +6,10 @@ using System.Text.Json;
 using AuthService.Models;
 using AuthService.Services;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using MongoDB.Driver;
 
@@ -21,7 +24,7 @@ public class ExamApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     private static readonly string[] DbSuffixes =
     {
         "auth", "exam", "result", "attempt", "notification", "question",
-        "proctoring", "video", "course", "enrollment", "wallet", "analytics"
+        "proctoring", "video", "course", "enrollment", "wallet", "analytics", "storage", "worker"
     };
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -39,11 +42,17 @@ public class ExamApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         builder.UseSetting("MongoDb:EnrollmentDatabase", $"{DbPrefix}_enrollment");
         builder.UseSetting("MongoDb:WalletDatabase", $"{DbPrefix}_wallet");
         builder.UseSetting("MongoDb:AnalyticsDatabase", $"{DbPrefix}_analytics");
+        builder.UseSetting("MongoDb:StorageDatabase", $"{DbPrefix}_storage");
+        builder.UseSetting("MongoDb:WorkerDatabase", $"{DbPrefix}_worker");
         builder.UseSetting("Email:Provider", "Log");
         builder.UseSetting("Storage:Provider", "Local");
         builder.UseSetting("Storage:LocalRoot", TempStorageRoot);
         builder.UseSetting("InternalAuth:ServiceKey", TestInternalKey);
         builder.UseSetting("RateLimiting:AuthPermitLimit", "500");
+        builder.UseSetting("MongoDb:ServerSelectionTimeoutSeconds", "30");
+        builder.UseSetting("MongoDb:ConnectTimeoutSeconds", "20");
+        builder.UseSetting("MongoDb:WaitQueueTimeoutSeconds", "30");
+        builder.UseSetting("MongoDb:MinConnectionPoolSize", "0");
     }
 
     public async Task InitializeAsync()
@@ -82,6 +91,7 @@ public class ExamApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     }
 }
 
+[Collection("MongoIntegration")]
 public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 {
     private readonly ExamApiFactory _factory;
@@ -323,11 +333,11 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             Assert.Equal(HttpStatusCode.BadRequest, uploadBad.StatusCode);
         }
 
-        // Valid PDF upload -> Local storage fallback -> Download -> Delete
+        // Valid PDF upload -> Local storage fallback -> Bare JWT blocked (401) without signed ticket
         string uploadedUrl;
+        byte[] pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4\n%ValidTestPdf\n%%EOF");
         using (var pdfForm = new MultipartFormDataContent())
         {
-            var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4\n%ValidTestPdf\n%%EOF");
             var pdfContent = new ByteArrayContent(pdfBytes);
             pdfContent.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
             pdfForm.Add(pdfContent, "file", "syllabus.pdf");
@@ -336,10 +346,9 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             uploadedUrl = (await uploadOk.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
             Assert.StartsWith("/api/v1/files/download/", uploadedUrl);
 
-            var downloadOk = await studentClient.GetAsync(uploadedUrl);
-            downloadOk.EnsureSuccessStatusCode();
-            var dlBytes = await downloadOk.Content.ReadAsByteArrayAsync();
-            Assert.Equal(pdfBytes, dlBytes);
+            // Phase 6: bare JWT without signed ticket cannot download protected course-materials
+            var bareJwtBlocked = await studentClient.GetAsync(uploadedUrl);
+            Assert.Equal(HttpStatusCode.Unauthorized, bareJwtBlocked.StatusCode);
         }
 
         // 2. Internal Wallet key enforcement & credit/debit validation
@@ -412,6 +421,12 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         var accessResp = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{courseId}/access");
         Assert.True(accessResp.GetProperty("hasAccess").GetBoolean());
+
+        var mediaResp = await studentClient.PostAsync($"/api/v1/courses/{courseId}/items/{itemId}/media-access", null);
+        mediaResp.EnsureSuccessStatusCode();
+        var signedUrl = (await mediaResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("streamUrl").GetString()!;
+        var dlBytes = await studentClient.GetByteArrayAsync(signedUrl);
+        Assert.Equal(pdfBytes, dlBytes);
 
         var searchResp = await studentClient.GetFromJsonAsync<JsonElement>("/api/v1/courses/search?query=Architecture");
         Assert.True(searchResp.GetProperty("total").GetInt64() >= 1);
@@ -846,7 +861,8 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         {
             title = "CSV Imported Question Exam",
             durationMinutes = 30,
-            questionIds = new[] { mcqId, multiId, tfId }
+            questionIds = new[] { mcqId, multiId, tfId },
+            settings = new { showResultsImmediately = true }
         });
         examCreateResp.EnsureSuccessStatusCode();
         var examId = (await examCreateResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
@@ -890,6 +906,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
     {
         var (_, teacherToken, _) = await SeedAndLoginUserAsync($"teach_media_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
         var (studentId, studentToken, _) = await SeedAndLoginUserAsync($"stud_media_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (_, otherStudentToken, _) = await SeedAndLoginUserAsync($"stud_other_{Guid.NewGuid():N}@example.com", UserRole.Student);
 
         using var anonClient = _factory.CreateClient();
         using var teacherClient = _factory.CreateClient();
@@ -898,19 +915,19 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         using var studentClient = _factory.CreateClient();
         studentClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentToken);
 
-        // 1. Video upload signature check: reject HTML masquerading as MP4, reject Student upload
+        using var otherStudentClient = _factory.CreateClient();
+        otherStudentClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", otherStudentToken);
+
+        // 1. Self-hosted video uploads are disabled (YouTube-only video policy); students remain 403.
         using (var fakeVideoForm = new MultipartFormDataContent())
         {
             fakeVideoForm.Add(new ByteArrayContent(Encoding.ASCII.GetBytes("<html>not a video</html>")), "file", "fake.mp4");
             Assert.Equal(HttpStatusCode.BadRequest, (await teacherClient.PostAsync("/api/v1/files/upload-course-video", fakeVideoForm)).StatusCode);
-
             Assert.Equal(HttpStatusCode.Forbidden, (await studentClient.PostAsync("/api/v1/files/upload-course-video", fakeVideoForm)).StatusCode);
         }
 
-        // 2. Upload valid PDF and valid MP4
+        // 2. Upload valid PDF (videos use YouTube URLs only)
         var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4\n%PlatformOnlyPdf\n%%EOF");
-        var mp4Bytes = new byte[] { 0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m', 0x00, 0x00, 0x02, 0x00 };
-
         string pdfUrl;
         using (var pdfForm = new MultipartFormDataContent())
         {
@@ -920,29 +937,22 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             var up = await teacherClient.PostAsync("/api/v1/files/upload-course-pdf", pdfForm);
             up.EnsureSuccessStatusCode();
             pdfUrl = (await up.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
+            Assert.StartsWith("/api/v1/files/download/course-materials/", pdfUrl);
         }
 
-        string videoUrl;
-        using (var vidForm = new MultipartFormDataContent())
-        {
-            var c = new ByteArrayContent(mp4Bytes);
-            c.Headers.ContentType = new MediaTypeHeaderValue("video/mp4");
-            vidForm.Add(c, "file", "lesson.mp4");
-            var up = await teacherClient.PostAsync("/api/v1/files/upload-course-video", vidForm);
-            up.EnsureSuccessStatusCode();
-            videoUrl = (await up.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
-            Assert.StartsWith("/api/v1/files/download/course-videos/", videoUrl);
-        }
+        const string rawYouTubeUrl = "https://youtu.be/dQw4w9WgXcQ?si=sharetest";
+        const string canonicalYouTubeUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        const string expectedYouTubeEmbedUrl = "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0&modestbranding=1";
 
-        // 3. Anonymous unauthenticated direct download of PDF or video is blocked (401)
+        // 3. Direct download of protected PDF without signed ticket is blocked (both anon and bare JWT 401!)
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonClient.GetAsync(pdfUrl)).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await anonClient.GetAsync(videoUrl)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await studentClient.GetAsync(pdfUrl)).StatusCode);
 
-        // 4. Paid Course with Free Preview Video + Locked PDF redacts locked ContentUrl & blocks unenrolled access
+        // 4. Paid Course with Free Preview YouTube Video + Locked PDF redacts locked ContentUrl & enforces YouTube-only URLs
         var courseResp = await teacherClient.PostAsJsonAsync("/api/v1/courses", new
         {
             title = "Protected Media Course",
-            description = "PDF & Video lock test",
+            description = "PDF & YouTube video lock test",
             level = 0,
             coursePrice = 50m
         });
@@ -954,11 +964,22 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         secResp.EnsureSuccessStatusCode();
         var secId = (await secResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sectionId").GetString()!;
 
+        // Non-YouTube or local video path is rejected (400 BadRequest)
+        var rejectedVidResp = await teacherClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections/{secId}/items", new
+        {
+            title = "Disallowed Self-Hosted Video",
+            type = 0,
+            contentUrl = "/api/v1/files/download/course-videos/sample.mp4",
+            isFreePreview = true,
+            durationSeconds = 120
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, rejectedVidResp.StatusCode);
+
         var previewVidItemResp = await teacherClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections/{secId}/items", new
         {
             title = "Preview Lecture",
             type = 0,
-            contentUrl = videoUrl,
+            contentUrl = rawYouTubeUrl,
             isFreePreview = true,
             durationSeconds = 120
         });
@@ -982,38 +1003,23 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Equal(string.Empty, anonItems[0].GetProperty("contentUrl").GetString());
         Assert.Equal(string.Empty, anonItems[1].GetProperty("contentUrl").GetString());
 
-        // Unenrolled student sees preview URL, locked PDF URL is redacted & media-access is 403
+        // Unenrolled student sees normalized preview YouTube URL, locked PDF URL is redacted & media-access is 403
         var unenrolledCourse = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{courseId}");
         var unenrolledItems = unenrolledCourse.GetProperty("sections")[0].GetProperty("items");
-        Assert.Equal(videoUrl, unenrolledItems[0].GetProperty("contentUrl").GetString());
+        Assert.Equal(canonicalYouTubeUrl, unenrolledItems[0].GetProperty("contentUrl").GetString());
         Assert.Equal(string.Empty, unenrolledItems[1].GetProperty("contentUrl").GetString());
 
         Assert.Equal(HttpStatusCode.Forbidden, (await studentClient.PostAsync($"/api/v1/courses/{courseId}/items/{lockedPdfItemId}/media-access", null)).StatusCode);
 
-        // Free preview video media-access succeeds with signed ticket; direct tab Sec-Fetch-Dest: document is blocked (403)
+        // Free preview video media-access returns privacy-enhanced YouTube embed URL (no server-hosted stream)
         var previewAccessResp = await studentClient.PostAsync($"/api/v1/courses/{courseId}/items/{previewVidItemId}/media-access", null);
         previewAccessResp.EnsureSuccessStatusCode();
-        var signedVidUrl = (await previewAccessResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("streamUrl").GetString()!;
-        Assert.Contains("?ticket=", signedVidUrl);
+        var previewAccessJson = await previewAccessResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(expectedYouTubeEmbedUrl, previewAccessJson.GetProperty("streamUrl").GetString());
+        Assert.False(previewAccessJson.GetProperty("isLocalHosted").GetBoolean());
+        Assert.Equal("youtube", previewAccessJson.GetProperty("provider").GetString());
 
-        using (var navReq = new HttpRequestMessage(HttpMethod.Get, signedVidUrl))
-        {
-            navReq.Headers.Add("Sec-Fetch-Dest", "document");
-            navReq.Headers.Add("Sec-Fetch-Mode", "navigate");
-            Assert.Equal(HttpStatusCode.Forbidden, (await anonClient.SendAsync(navReq)).StatusCode);
-        }
-
-        using (var videoStreamReq = new HttpRequestMessage(HttpMethod.Get, signedVidUrl))
-        {
-            videoStreamReq.Headers.Add("Sec-Fetch-Dest", "video");
-            videoStreamReq.Headers.Range = new RangeHeaderValue(0, 7);
-            var streamResp = await anonClient.SendAsync(videoStreamReq);
-            Assert.Equal(HttpStatusCode.PartialContent, streamResp.StatusCode);
-            Assert.Equal("inline", streamResp.Content.Headers.ContentDisposition?.DispositionType);
-            Assert.True(streamResp.Headers.CacheControl?.NoStore);
-        }
-
-        // Top up wallet, enroll, and unlock PDF media-access
+        // Top up wallet, enroll, and unlock PDF media-access with signed ticket + ticket-owner binding
         using var internalClient = _factory.CreateClient();
         internalClient.DefaultRequestHeaders.Add("X-Internal-Service-Key", ExamApiFactory.TestInternalKey);
         (await internalClient.PostAsJsonAsync("/api/internal/wallet/credit", new
@@ -1032,18 +1038,30 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var signedPdfUrl = (await pdfAccessResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("streamUrl").GetString()!;
         Assert.Contains("?ticket=", signedPdfUrl);
 
+        // Direct tab navigation on protected PDF is blocked (403); another logged-in student cannot replay ticket (403)
+        using (var navReq = new HttpRequestMessage(HttpMethod.Get, signedPdfUrl))
+        {
+            navReq.Headers.Add("Sec-Fetch-Dest", "document");
+            navReq.Headers.Add("Sec-Fetch-Mode", "navigate");
+            Assert.Equal(HttpStatusCode.Forbidden, (await anonClient.SendAsync(navReq)).StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await otherStudentClient.GetAsync(signedPdfUrl)).StatusCode);
+
         var fetchedPdfBytes = await studentClient.GetByteArrayAsync(signedPdfUrl);
         Assert.Equal(pdfBytes, fetchedPdfBytes);
 
-        // 5. VideoClassesService lesson authorization & media-access
+        // 5. VideoClassesService YouTube-only enforcement, authorization & media-access
         var vcCreate = await teacherClient.PostAsJsonAsync("/api/v1/videos/courses", new
         {
             title = "Paid Video Course",
-            description = "Protected playback",
-            isFree = false
+            description = "YouTube-only playback",
+            isFree = false,
+            price = 25m
         });
         vcCreate.EnsureSuccessStatusCode();
         var vcId = (await vcCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("course").GetProperty("id").GetString()!;
+        (await teacherClient.PostAsync($"/api/v1/videos/courses/{vcId}/publish", null)).EnsureSuccessStatusCode();
 
         var chCreate = await teacherClient.PostAsJsonAsync($"/api/v1/videos/courses/{vcId}/chapters", new
         {
@@ -1053,16 +1071,32 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         chCreate.EnsureSuccessStatusCode();
         var chId = (await chCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("chapter").GetProperty("id").GetString()!;
 
+        // Reject non-YouTube URL in VideoClassesService lesson
+        var badVcLesson = await teacherClient.PostAsJsonAsync("/api/v1/videos/lessons", new
+        {
+            chapterId = chId,
+            title = "Rejected Non-YouTube Lesson",
+            videoUrl = "/api/v1/files/download/course-videos/bad.mp4",
+            durationSeconds = 60
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badVcLesson.StatusCode);
+
         var lesCreate = await teacherClient.PostAsJsonAsync("/api/v1/videos/lessons", new
         {
             chapterId = chId,
-            title = "Protected MP4 Lesson",
-            videoUrl,
+            title = "Protected YouTube Lesson",
+            videoUrl = rawYouTubeUrl,
             durationSeconds = 60,
             isFree = false
         });
         lesCreate.EnsureSuccessStatusCode();
         var lessonId = (await lesCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("lesson").GetProperty("id").GetString()!;
+
+        // Chapter lesson list redacts paid VideoUrl for unenrolled users
+        var anonLessons = await anonClient.GetFromJsonAsync<JsonElement[]>($"/api/v1/videos/courses/chapters/{chId}/lessons");
+        Assert.NotNull(anonLessons);
+        Assert.Single(anonLessons!);
+        Assert.Equal(string.Empty, anonLessons![0].GetProperty("videoUrl").GetString());
 
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonClient.GetAsync($"/api/v1/videos/lessons/{lessonId}")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await studentClient.GetAsync($"/api/v1/videos/lessons/{lessonId}")).StatusCode);
@@ -1071,8 +1105,10 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         (await studentClient.PostAsync($"/api/v1/videos/courses/{vcId}/enroll", null)).EnsureSuccessStatusCode();
         var vcAccessResp = await studentClient.PostAsync($"/api/v1/videos/lessons/{lessonId}/media-access", null);
         vcAccessResp.EnsureSuccessStatusCode();
-        var vcStreamUrl = (await vcAccessResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("streamUrl").GetString()!;
-        Assert.Contains("?ticket=", vcStreamUrl);
+        var vcAccessJson = await vcAccessResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(expectedYouTubeEmbedUrl, vcAccessJson.GetProperty("streamUrl").GetString());
+        Assert.False(vcAccessJson.GetProperty("isLocalHosted").GetBoolean());
+        Assert.Equal("youtube", vcAccessJson.GetProperty("provider").GetString());
     }
 
     [Fact]
@@ -1179,7 +1215,8 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
                 new { title = "Section B - Logic", description = "Part B", orderIndex = 1, questionIds = new[] { q2Id } }
             },
             totalMarks = 6,
-            passingMarks = 3
+            passingMarks = 3,
+            settings = new { showResultsImmediately = true }
         });
         examCreateResp.EnsureSuccessStatusCode();
         var examDto = (await examCreateResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam");
@@ -1963,4 +2000,616 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Contains(expiredB.GetProperty("status").GetInt32(), new[] { 3, 4 }); // Submitted (3) or Evaluated (4)
         _ = studentAId;
     }
+
+    [Fact]
+    public async Task Phase4_ResultsSecurity_Concurrency_ReopenInvalidation_ProctoringOffload_And_SignalRHubAuth_Work()
+    {
+        var (_, teacherToken, _) = await SeedAndLoginUserAsync($"teach_p4_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, otherTeacherToken, _) = await SeedAndLoginUserAsync($"teach2_p4_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (studentAId, studentAToken, _) = await SeedAndLoginUserAsync($"studA_p4_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (_, studentBToken, _) = await SeedAndLoginUserAsync($"studB_p4_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var teacherClient = _factory.CreateClient();
+        teacherClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherToken);
+
+        using var studentAClient = _factory.CreateClient();
+        studentAClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentAToken);
+
+        using var studentBClient = _factory.CreateClient();
+        studentBClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentBToken);
+
+        // 1. Create MCQ (2m) + two Subjective questions (4m each) => total 10 marks, ShowResultsImmediately = false
+        var qMcq = await (await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Phase 4 MCQ",
+            type = 0,
+            options = new[] { new { id = "a", text = "No" }, new { id = "b", text = "Yes" } },
+            correctAnswer = "b",
+            correctOptions = new[] { "b" },
+            marks = 2.0,
+            difficultyId = "easy"
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var qMcqId = qMcq.GetProperty("question").GetProperty("id").GetString()!;
+
+        var qSub1 = await (await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Explain CAP theorem",
+            type = 3, // Subjective
+            marks = 4.0,
+            difficultyId = "medium"
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var qSub1Id = qSub1.GetProperty("question").GetProperty("id").GetString()!;
+
+        var qSub2 = await (await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Explain Consistent Hashing",
+            type = 3, // Subjective
+            marks = 4.0,
+            difficultyId = "medium"
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var qSub2Id = qSub2.GetProperty("question").GetProperty("id").GetString()!;
+
+        var examCreate = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
+        {
+            courseId = "CRS-P4",
+            title = "Phase 4 Proctored Subjective Exam",
+            durationMinutes = 45,
+            type = 0,
+            status = 3, // Active
+            questionIds = new[] { qMcqId, qSub1Id, qSub2Id },
+            totalMarks = 10,
+            passingMarks = 4,
+            settings = new { showResultsImmediately = false, requireProctoring = true, enableAutoSubmit = true }
+        });
+        examCreate.EnsureSuccessStatusCode();
+        var examId = (await examCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        // 2. Student A starts attempt; Student B cannot hijack Student A's attempt in proctoring/start
+        var attemptResp = await studentAClient.PostAsJsonAsync("/api/v1/attempts", new { examId });
+        attemptResp.EnsureSuccessStatusCode();
+        var attemptId = (await attemptResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt").GetProperty("id").GetString()!;
+
+        var hijackProc = await studentBClient.PostAsJsonAsync("/api/v1/proctoring/start", new { attemptId, examId });
+        Assert.Equal(HttpStatusCode.Forbidden, hijackProc.StatusCode);
+
+        var startProc = await studentAClient.PostAsJsonAsync("/api/v1/proctoring/start", new { attemptId, examId });
+        startProc.EnsureSuccessStatusCode();
+        var sessionId = (await startProc.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("session").GetProperty("id").GetString()!;
+
+        // Valid snapshot is offloaded cleanly (storageUrl present, no imageBase64 retained on session)
+        var jpegBytes = new byte[128];
+        jpegBytes[0] = 0xFF; jpegBytes[1] = 0xD8; jpegBytes[2] = 0xFF; jpegBytes[3] = 0xE0;
+        jpegBytes[^2] = 0xFF; jpegBytes[^1] = 0xD9;
+        var jpegPayload = $"data:image/jpeg;base64,{Convert.ToBase64String(jpegBytes)}";
+
+        var snapResp = await studentAClient.PostAsJsonAsync("/api/v1/proctoring/snapshot", new
+        {
+            sessionId,
+            imageBase64 = jpegPayload,
+            type = 0
+        });
+        snapResp.EnsureSuccessStatusCode();
+        var snapJson = await snapResp.Content.ReadFromJsonAsync<JsonElement>();
+        var storageUrl = snapJson.GetProperty("storageUrl").GetString()!;
+        Assert.StartsWith("/api/v1/files/download/proctoring-snapshots/", storageUrl);
+        Assert.True(snapJson.GetProperty("analysis").GetProperty("faceDetected").GetBoolean());
+
+        var sessionView = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/proctoring/session/{sessionId}");
+        Assert.True(sessionView.GetProperty("snapshotCount").GetInt32() >= 1);
+        var storedSnap = sessionView.GetProperty("snapshots")[0];
+        Assert.Contains("?ticket=", storedSnap.GetProperty("storageUrl").GetString() ?? string.Empty);
+        Assert.False(storedSnap.TryGetProperty("imageBase64", out var b64Prop) && !string.IsNullOrEmpty(b64Prop.GetString()));
+
+        // Corrupted frame returns 400 and does NOT fabricate random violations
+        var badSnapResp = await studentAClient.PostAsJsonAsync("/api/v1/proctoring/snapshot", new
+        {
+            sessionId,
+            imageBase64 = "corrupt-invalid-bytes",
+            type = 0
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badSnapResp.StatusCode);
+
+        // 3. Submit answers -> AwaitingManualGrading (unpublished results blocked from students!)
+        (await studentAClient.PutAsJsonAsync($"/api/v1/attempts/{attemptId}/responses/{qMcqId}", new { selectedOption = "b", revision = 1, clientRequestId = "p4-q1" })).EnsureSuccessStatusCode();
+        (await studentAClient.PutAsJsonAsync($"/api/v1/attempts/{attemptId}/responses/{qSub1Id}", new { textAnswer = "Consistency, Availability, Partition tolerance", revision = 1, clientRequestId = "p4-q2" })).EnsureSuccessStatusCode();
+        (await studentAClient.PutAsJsonAsync($"/api/v1/attempts/{attemptId}/responses/{qSub2Id}", new { textAnswer = "Hash ring with virtual nodes", revision = 1, clientRequestId = "p4-q3" })).EnsureSuccessStatusCode();
+        (await studentAClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        // Student cannot view unpublished / awaiting-manual result or leaderboard
+        Assert.Equal(HttpStatusCode.Forbidden, (await studentAClient.GetAsync($"/api/v1/queries/attempts/{attemptId}/result")).StatusCode);
+
+        var teacherResults = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/exams/{examId}/results");
+        var resultId = teacherResults[0].GetProperty("id").GetString()!;
+        Assert.Equal(1, teacherResults[0].GetProperty("status").GetInt32()); // AwaitingManualGrading
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await studentAClient.GetAsync($"/api/v1/results/{resultId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await studentAClient.GetAsync($"/api/v1/results/{resultId}/report")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await studentAClient.GetAsync($"/api/v1/results/{resultId}/breakdown")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await studentAClient.GetAsync($"/api/v1/results/{resultId}/rank")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await studentAClient.PostAsJsonAsync("/api/v1/certificates/generate", new { resultId })).StatusCode);
+
+        var publicLeaderboardBefore = await studentAClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/exams/{examId}/leaderboard");
+        Assert.Equal(0, publicLeaderboardBefore.GetProperty("leaderboard").GetArrayLength());
+
+        // Teacher cannot publish before completing manual grades
+        Assert.Equal(HttpStatusCode.BadRequest, (await teacherClient.PostAsync($"/api/v1/results/{resultId}/publish", null)).StatusCode);
+
+        // Concurrent manual grades for qSub1 and qSub2 must NOT clobber each other!
+        var gradeTasks = await Task.WhenAll(
+            teacherClient.PutAsJsonAsync($"/api/v1/results/{resultId}/questions/{qSub1Id}/grade", new { score = 4.0 }),
+            teacherClient.PutAsJsonAsync($"/api/v1/results/{resultId}/questions/{qSub2Id}/grade", new { score = 4.0 }));
+        gradeTasks[0].EnsureSuccessStatusCode();
+        gradeTasks[1].EnsureSuccessStatusCode();
+
+        var afterGrades = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/results/{resultId}");
+        Assert.Equal(10.0, afterGrades.GetProperty("totalScore").GetDouble());
+        Assert.Equal(100.0, afterGrades.GetProperty("percentage").GetDouble());
+        Assert.Equal(2, afterGrades.GetProperty("status").GetInt32()); // Calculated
+
+        // Teacher finalizes & publishes -> Student A can view, leaderboard populates, certificate omits UserId PII on public verify
+        (await teacherClient.PostAsync($"/api/v1/results/{resultId}/finalize", null)).EnsureSuccessStatusCode();
+        (await teacherClient.PostAsync($"/api/v1/results/{resultId}/publish", null)).EnsureSuccessStatusCode();
+
+        var publishedStudentView = await studentAClient.GetFromJsonAsync<JsonElement>($"/api/v1/results/{resultId}");
+        Assert.Equal(10.0, publishedStudentView.GetProperty("totalScore").GetDouble());
+
+        var publicLeaderboardAfter = await studentAClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/exams/{examId}/leaderboard");
+        Assert.Equal(1, publicLeaderboardAfter.GetProperty("leaderboard").GetArrayLength());
+
+        var certResp = await studentAClient.PostAsJsonAsync("/api/v1/certificates/generate", new { resultId });
+        certResp.EnsureSuccessStatusCode();
+        var verCode = (await certResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("verificationCode").GetString()!;
+
+        using var anonClient = _factory.CreateClient();
+        var verifyPublic = await anonClient.GetFromJsonAsync<JsonElement>($"/api/v1/certificates/{verCode}/verify");
+        Assert.True(verifyPublic.GetProperty("valid").GetBoolean());
+        var publicCertObj = verifyPublic.GetProperty("certificate");
+        Assert.False(publicCertObj.TryGetProperty("userId", out _));
+
+        // 4. SignalR Hub Auth & Isolation Tests (ProctoringHub, NotificationHub, LiveClassHub)
+        await using var unauthNotifHub = BuildHubConnection("/hubs/notifications", token: null);
+        await Assert.ThrowsAnyAsync<Exception>(() => unauthNotifHub.StartAsync());
+
+        await using var studentAProcHub = BuildHubConnection("/hubs/proctoring", studentAToken);
+        await using var studentBProcHub = BuildHubConnection("/hubs/proctoring", studentBToken);
+        await using var monitorTeacherHub = BuildHubConnection("/hubs/proctoring", teacherToken);
+        await using var idleTeacherHub = BuildHubConnection("/hubs/proctoring", otherTeacherToken);
+
+        var monitorFrames = new List<string>();
+        var idleTeacherFrames = new List<string>();
+        monitorTeacherHub.On<JsonElement>("LiveFrame", payload => monitorFrames.Add(payload.GetProperty("sessionId").GetString()!));
+        idleTeacherHub.On<JsonElement>("LiveFrame", payload => idleTeacherFrames.Add(payload.GetProperty("sessionId").GetString()!));
+
+        await Task.WhenAll(
+            studentAProcHub.StartAsync(),
+            studentBProcHub.StartAsync(),
+            monitorTeacherHub.StartAsync(),
+            idleTeacherHub.StartAsync());
+
+        // Student cannot invoke staff proctor operations or send frames into Student A's session
+        await Assert.ThrowsAnyAsync<HubException>(() => studentAProcHub.InvokeAsync("SendAlertToStudent", studentAId, "spoof"));
+        await Assert.ThrowsAnyAsync<HubException>(() => studentBProcHub.InvokeAsync("SendFrame", sessionId, jpegPayload));
+
+        // Only monitoring teacher receives LiveFrame (no global "proctors" broadcast)
+        await monitorTeacherHub.InvokeAsync("MonitorStudent", sessionId);
+        await studentAProcHub.InvokeAsync("SendFrame", sessionId, jpegPayload);
+        await Task.Delay(250);
+        Assert.Single(monitorFrames);
+        Assert.Empty(idleTeacherFrames);
+
+        // LiveClassHub enrollment & instructor ShareScreen enforcement
+        var vcResp = await (await teacherClient.PostAsJsonAsync("/api/v1/videos/courses", new
+        {
+            title = "Phase 4 Paid Video Course",
+            description = "Protected classroom",
+            isFree = false,
+            price = 50m
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var vcCourseId = vcResp.GetProperty("course").GetProperty("id").GetString()!;
+
+        var chapResp = await (await teacherClient.PostAsJsonAsync($"/api/v1/videos/courses/{vcCourseId}/chapters", new
+        {
+            courseId = vcCourseId,
+            title = "Chapter 1"
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var chapId = chapResp.GetProperty("chapter").GetProperty("id").GetString()!;
+
+        var lessonResp = await (await teacherClient.PostAsJsonAsync("/api/v1/videos/lessons", new
+        {
+            chapterId = chapId,
+            title = "Live Workshop",
+            type = 1 // LiveClass
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var lessonId = lessonResp.GetProperty("lesson").GetProperty("id").GetString()!;
+
+        var lcResp = await (await teacherClient.PostAsJsonAsync("/api/v1/videos/live", new
+        {
+            lessonId,
+            scheduledStartTime = DateTime.UtcNow.AddMinutes(-5),
+            maxAttendees = 50,
+            enableChat = true,
+            enableQA = true
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var liveClassId = lcResp.GetProperty("liveClass").GetProperty("id").GetString()!;
+        (await teacherClient.PostAsync($"/api/v1/videos/live/{liveClassId}/start", null)).EnsureSuccessStatusCode();
+
+        // Seed StudentProgress enrollment for Student A in paid video course
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var videoDb = scope.ServiceProvider.GetRequiredService<VideoClassesService.Services.MongoDbService>();
+            await videoDb.StudentProgress.InsertOneAsync(new VideoClassesService.Models.StudentProgress
+            {
+                StudentId = studentAId,
+                CourseId = vcCourseId,
+                TotalLessons = 1
+            });
+        }
+
+        await using var studentBLiveHub = BuildHubConnection("/hubs/liveclass", studentBToken);
+        await using var studentALiveHub = BuildHubConnection("/hubs/liveclass", studentAToken);
+        await using var teacherLiveHub = BuildHubConnection("/hubs/liveclass", teacherToken);
+        await Task.WhenAll(studentBLiveHub.StartAsync(), studentALiveHub.StartAsync(), teacherLiveHub.StartAsync());
+
+        // Unenrolled Student B rejected from joining paid live class; Student A allowed but cannot ShareScreen; Teacher can ShareScreen
+        await Assert.ThrowsAnyAsync<HubException>(() => studentBLiveHub.InvokeAsync("JoinClass", liveClassId));
+        await studentALiveHub.InvokeAsync("JoinClass", liveClassId);
+        await Assert.ThrowsAnyAsync<HubException>(() => studentALiveHub.InvokeAsync("ShareScreen", liveClassId, true));
+        await teacherLiveHub.InvokeAsync("ShareScreen", liveClassId, true);
+
+        // 5. Reopening an evaluated attempt invalidates its stale Result & revokes its stale Certificate
+        (await teacherClient.PostAsync($"/api/v1/attempts/{attemptId}/reopen", null)).EnsureSuccessStatusCode();
+        var verifyAfterReopen = await anonClient.GetAsync($"/api/v1/certificates/{verCode}/verify");
+        Assert.Equal(HttpStatusCode.NotFound, verifyAfterReopen.StatusCode);
+
+        var staleResult = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/results/{resultId}");
+        Assert.Equal(0, staleResult.GetProperty("status").GetInt32()); // ResultStatus.PendingCalculation
+    }
+
+    [Fact]
+    public async Task Phase5_WalletAcidTransactions_ConcurrentDoubleSpendProtection_RenewalPricing_And_AccessParity_Work()
+    {
+        var (_, teacherToken, _) = await SeedAndLoginUserAsync($"teach_p5_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (studentId, studentToken, _) = await SeedAndLoginUserAsync($"stud_p5_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (friendId, friendToken, _) = await SeedAndLoginUserAsync($"friend_p5_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var anonClient = _factory.CreateClient();
+        using var teacherClient = _factory.CreateClient();
+        teacherClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherToken);
+
+        using var studentClient = _factory.CreateClient();
+        studentClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentToken);
+
+        using var friendClient = _factory.CreateClient();
+        friendClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", friendToken);
+
+        // 1. Atomic referral reward pair grants +100 coins to BOTH users
+        var refSummary = await studentClient.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/referral");
+        var refCode = refSummary.GetProperty("referralCode").GetString()!;
+        (await friendClient.PostAsJsonAsync("/api/v1/Wallet/referral/apply", new { referralCode = refCode })).EnsureSuccessStatusCode();
+
+        var studentBal1 = await studentClient.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
+        var friendBal1 = await friendClient.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
+        Assert.Equal(100m, studentBal1.GetProperty("balance").GetDecimal());
+        Assert.Equal(100m, friendBal1.GetProperty("balance").GetDecimal());
+        _ = friendId;
+
+        // 2. Course discount > base price validation + Free Draft vs Published access parity across Course & Enrollment modules
+        var invalidDiscountCourse = await teacherClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = "Invalid Pricing Course",
+            description = "Bad discount",
+            coursePrice = 80m,
+            discountCoursePrice = 120m
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidDiscountCourse.StatusCode);
+
+        var freeCourseResp = await teacherClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = "Phase 5 Free Course",
+            description = "Access parity test",
+            coursePrice = 0m
+        });
+        freeCourseResp.EnsureSuccessStatusCode();
+        var freeCourseId = (await freeCourseResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+
+        // While Draft, BOTH endpoints agree student does NOT have free access
+        var draftCourseAccess = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{freeCourseId}/access");
+        var draftEnrollAccess = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/Enrollment/check-access/{freeCourseId}");
+        Assert.False(draftCourseAccess.GetProperty("hasAccess").GetBoolean());
+        Assert.False(draftEnrollAccess.GetProperty("hasAccess").GetBoolean());
+
+        (await teacherClient.PostAsync($"/api/v1/courses/{freeCourseId}/publish", null)).EnsureSuccessStatusCode();
+        var pubCourseAccess = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{freeCourseId}/access");
+        var pubEnrollAccess = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/Enrollment/check-access/{freeCourseId}");
+        Assert.True(pubCourseAccess.GetProperty("hasAccess").GetBoolean());
+        Assert.True(pubEnrollAccess.GetProperty("hasAccess").GetBoolean());
+
+        // 3. 50 concurrent purchase attempts across a 60-coin Exam and a 60-coin Course on a 100-coin wallet -> EXACTLY 1 debit!
+        var paidCourseResp = await teacherClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = "Concurrent Course",
+            description = "60 coins",
+            coursePrice = 60m
+        });
+        paidCourseResp.EnsureSuccessStatusCode();
+        var paidCourseId = (await paidCourseResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+        (await teacherClient.PostAsync($"/api/v1/courses/{paidCourseId}/publish", null)).EnsureSuccessStatusCode();
+
+        // Patch invalid discount > price must fail cleanly
+        var badPatch = await teacherClient.PatchAsJsonAsync($"/api/v1/courses/{paidCourseId}", new { discountCoursePrice = 99m });
+        Assert.Equal(HttpStatusCode.BadRequest, badPatch.StatusCode);
+
+        var qResp = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Concurrent Exam Q",
+            type = 0,
+            options = new[] { new { id = "o1", text = "A" }, new { id = "o2", text = "B" } },
+            correctAnswer = "o1",
+            marks = 2.0,
+            difficultyId = "easy"
+        });
+        qResp.EnsureSuccessStatusCode();
+        var qId = (await qResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
+
+        var paidExamResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
+        {
+            title = "Concurrent 60-Coin Exam",
+            durationMinutes = 30,
+            status = 3, // Active
+            questionIds = new[] { qId },
+            totalMarks = 2,
+            passingMarks = 1,
+            price = 60m
+        });
+        paidExamResp.EnsureSuccessStatusCode();
+        var paidExamId = (await paidExamResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        var raceTasks = Enumerable.Range(0, 50)
+            .Select(i => i % 2 == 0
+                ? studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = paidExamId })
+                : studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId = paidCourseId }))
+            .ToArray();
+
+        var responses = await Task.WhenAll(raceTasks);
+        int successCount = responses.Count(r => r.IsSuccessStatusCode);
+        Assert.Equal(1, successCount);
+        Assert.Equal(49, responses.Count(r => r.StatusCode == HttpStatusCode.BadRequest));
+
+        var balAfterRace = await studentClient.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
+        decimal balanceNow = balAfterRace.GetProperty("balance").GetDecimal();
+        Assert.Equal(40m, balanceNow);
+
+        // Verify ledger invariant Sum(Credits) - Sum(Debits) == Balance == 40m
+        bool courseWonRace;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var walletDb = scope.ServiceProvider.GetRequiredService<WalletService.Services.MongoDbService>();
+            var txns = await walletDb.WalletTransactions.Find(t => t.UserId == studentId).ToListAsync();
+            Assert.Equal(40m, WalletService.Domain.WalletDomainRules.ComputeLedgerBalance(0m, txns));
+            Assert.Single(txns, t => t.Type == "DEBIT");
+
+            // 4. Renewal test: mark whichever enrollment won Expired and top up 100 coins -> re-purchase MUST charge 60 coins again!
+            var enrollDb = scope.ServiceProvider.GetRequiredService<EnrollmentService.Services.MongoDbService>();
+            courseWonRace = await enrollDb.Enrollments.Find(e => e.UserId == studentId && e.CourseId == paidCourseId).AnyAsync();
+            if (courseWonRace)
+            {
+                await enrollDb.Enrollments.UpdateOneAsync(
+                    e => e.UserId == studentId && e.CourseId == paidCourseId,
+                    Builders<EnrollmentService.Models.Enrollment>.Update.Set(e => e.Status, EnrollmentService.Models.EnrollmentStatus.Expired));
+            }
+            else
+            {
+                await enrollDb.ExamEnrollments.UpdateOneAsync(
+                    e => e.UserId == studentId && e.ExamId == paidExamId,
+                    Builders<EnrollmentService.Models.ExamEnrollment>.Update.Set(e => e.Status, EnrollmentService.Models.EnrollmentStatus.Expired));
+            }
+
+            var walletManager = scope.ServiceProvider.GetRequiredService<WalletService.Services.WalletManager>();
+            var topUp = await walletManager.CreditAsync(studentId, 100m, $"TEST_TOPUP_{Guid.NewGuid():N}", "AdminTopUp", "Renewal test top up");
+            Assert.True(topUp.Success);
+        }
+
+        // Now balance is 140 coins; renewing the expired item must charge 60 coins again (PurchaseCount == 2 -> 80 coins left)
+        if (courseWonRace)
+            (await studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId = paidCourseId })).EnsureSuccessStatusCode();
+        else
+            (await studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = paidExamId })).EnsureSuccessStatusCode();
+
+        var balAfterRenewal = await studentClient.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
+        Assert.Equal(80m, balAfterRenewal.GetProperty("balance").GetDecimal());
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enrollDb = scope.ServiceProvider.GetRequiredService<EnrollmentService.Services.MongoDbService>();
+            if (courseWonRace)
+            {
+                var refreshed = await enrollDb.Enrollments.Find(e => e.UserId == studentId && e.CourseId == paidCourseId).FirstAsync();
+                Assert.Equal(2, refreshed.PurchaseCount);
+                Assert.Equal(EnrollmentService.Models.EnrollmentStatus.Active, refreshed.Status);
+            }
+            else
+            {
+                var refreshed = await enrollDb.ExamEnrollments.Find(e => e.UserId == studentId && e.ExamId == paidExamId).FirstAsync();
+                Assert.Equal(2, refreshed.PurchaseCount);
+                Assert.Equal(EnrollmentService.Models.EnrollmentStatus.Active, refreshed.Status);
+            }
+        }
+
+        // 5. InternalWalletController is locked down & hidden from Swagger
+        var unauthInternal = await anonClient.PostAsJsonAsync("/api/internal/wallet/credit", new
+        {
+            userId = studentId,
+            amount = 500m,
+            idempotencyKey = "hack-credit-1"
+        });
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthInternal.StatusCode);
+
+        var swaggerJson = await anonClient.GetStringAsync("/swagger/v1/swagger.json");
+        Assert.DoesNotContain("/api/internal/wallet", swaggerJson, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Phase6_Hardening_Ownership_Decoupling_And_AnalyticsTests()
+    {
+        var (_, adminToken, _) = await SeedAndLoginUserAsync($"admin_p6_{Guid.NewGuid():N}@example.com", UserRole.Admin);
+        var (_, teacherAToken, _) = await SeedAndLoginUserAsync($"teachA_p6_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, teacherBToken, _) = await SeedAndLoginUserAsync($"teachB_p6_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (studentAId, studentAToken, _) = await SeedAndLoginUserAsync($"studA_p6_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (_, studentBToken, _) = await SeedAndLoginUserAsync($"studB_p6_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var adminClient = _factory.CreateClient();
+        adminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+
+        using var teacherAClient = _factory.CreateClient();
+        teacherAClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherAToken);
+
+        using var teacherBClient = _factory.CreateClient();
+        teacherBClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherBToken);
+
+        using var studentAClient = _factory.CreateClient();
+        studentAClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentAToken);
+
+        using var studentBClient = _factory.CreateClient();
+        studentBClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentBToken);
+
+        // 1. CourseService ownership & duplicate-ID reorder guard
+        var courseCreate = await teacherAClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = "Teacher A Owned Course",
+            description = "Ownership boundary verification",
+            level = 0,
+            coursePrice = 20m
+        });
+        courseCreate.EnsureSuccessStatusCode();
+        var courseId = (await courseCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+
+        var s1Resp = await teacherAClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections", new { title = "Section 1" });
+        s1Resp.EnsureSuccessStatusCode();
+        var s1Id = (await s1Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sectionId").GetString()!;
+
+        var s2Resp = await teacherAClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections", new { title = "Section 2" });
+        s2Resp.EnsureSuccessStatusCode();
+        var s2Id = (await s2Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sectionId").GetString()!;
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PatchAsJsonAsync($"/api/v1/courses/{courseId}", new { title = "Hijacked" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections", new { title = "Intruder" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PostAsync($"/api/v1/courses/{courseId}/publish", null)).StatusCode);
+
+        // Duplicate IDs in reorder must be rejected with 400 BadRequest
+        var dupReorder = await teacherAClient.PatchAsJsonAsync($"/api/v1/courses/{courseId}/sections/reorder", new
+        {
+            orderedIds = new[] { s1Id, s1Id }
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, dupReorder.StatusCode);
+
+        (await teacherAClient.PatchAsJsonAsync($"/api/v1/courses/{courseId}/sections/reorder", new
+        {
+            orderedIds = new[] { s2Id, s1Id }
+        })).EnsureSuccessStatusCode();
+
+        // 2. VideoClassesService ownership
+        var vcResp = await teacherAClient.PostAsJsonAsync("/api/v1/videos/courses", new
+        {
+            title = "Teacher A Video Series",
+            description = "Ownership check",
+            isFree = true
+        });
+        vcResp.EnsureSuccessStatusCode();
+        var vcId = (await vcResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("course").GetProperty("id").GetString()!;
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PutAsJsonAsync($"/api/v1/videos/courses/{vcId}", new { title = "Hijack" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PostAsync($"/api/v1/videos/courses/{vcId}/publish", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PostAsJsonAsync($"/api/v1/videos/courses/{vcId}/chapters", new { courseId = vcId, title = "Unauthorized" })).StatusCode);
+
+        // 3. StorageService asset delete ownership
+        var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4\n%OwnerAssetTest\n%%EOF");
+        string uploadedPdfUrl;
+        using (var form = new MultipartFormDataContent())
+        {
+            var c = new ByteArrayContent(pdfBytes);
+            c.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+            form.Add(c, "file", "owner.pdf");
+            var up = await teacherAClient.PostAsync("/api/v1/Files/upload-course-pdf", form);
+            up.EnsureSuccessStatusCode();
+            uploadedPdfUrl = (await up.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
+        }
+
+        using (var delAsOther = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/Files/delete-file")
+        {
+            Content = JsonContent.Create(new { fileUrl = uploadedPdfUrl })
+        })
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.SendAsync(delAsOther)).StatusCode);
+        }
+
+        using (var delAsOwner = new HttpRequestMessage(HttpMethod.Delete, "/api/v1/Files/delete-file")
+        {
+            Content = JsonContent.Create(new { fileUrl = uploadedPdfUrl })
+        })
+        {
+            (await teacherAClient.SendAsync(delAsOwner)).EnsureSuccessStatusCode();
+        }
+
+        // 4. NotificationService decoupled recipient resolution & owner-only read/delete (no Teacher IDOR)
+        var notifResp = await adminClient.PostAsJsonAsync("/api/v1/notifications", new
+        {
+            userId = studentAId,
+            title = "Decoupled Email + InApp Alert",
+            message = "Testing recipient directory port",
+            channels = new[] { 0, 1 },
+            data = new Dictionary<string, string> { ["source"] = "phase6" }
+        });
+        notifResp.EnsureSuccessStatusCode();
+        var notifJson = await notifResp.Content.ReadFromJsonAsync<JsonElement>();
+        var notifId = notifJson.GetProperty("notification").GetProperty("id").GetString()!;
+
+        // Teacher must NOT be able to mark-as-read or delete Student A's notification
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherAClient.PostAsync($"/api/v1/notifications/{notifId}/read", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherAClient.DeleteAsync($"/api/v1/notifications/{notifId}")).StatusCode);
+
+        (await studentAClient.PostAsync($"/api/v1/notifications/{notifId}/read", null)).EnsureSuccessStatusCode();
+        (await studentAClient.DeleteAsync($"/api/v1/notifications/{notifId}")).EnsureSuccessStatusCode();
+
+        // 5. AnalyticsService report ownership + overview endpoints + valid PDF export
+        var repResp = await teacherAClient.PostAsJsonAsync("/api/v1/analytics/reports", new
+        {
+            name = "Teacher A Platform Snapshot",
+            type = "Platform",
+            filters = new Dictionary<string, string> { ["scope"] = "all" }
+        });
+        repResp.EnsureSuccessStatusCode();
+        var reportId = (await repResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.GetAsync($"/api/v1/analytics/reports/{reportId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PostAsync($"/api/v1/analytics/reports/{reportId}/generate", null)).StatusCode);
+
+        var teacherBReports = await teacherBClient.GetFromJsonAsync<JsonElement[]>("/api/v1/analytics/reports");
+        Assert.NotNull(teacherBReports);
+        Assert.DoesNotContain(teacherBReports!, r => r.GetProperty("id").GetString() == reportId);
+
+        (await teacherAClient.PostAsync($"/api/v1/analytics/reports/{reportId}/generate", null)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.GetAsync($"/api/v1/analytics/reports/{reportId}/download")).StatusCode);
+
+        var downloadedPdf = await teacherAClient.GetByteArrayAsync($"/api/v1/analytics/reports/{reportId}/download");
+        Assert.StartsWith("%PDF-1.4", Encoding.ASCII.GetString(downloadedPdf));
+
+        // Analytics dashboard/overview + student privacy boundary
+        (await adminClient.GetAsync("/api/v1/analytics/admin-dashboard")).EnsureSuccessStatusCode();
+        (await adminClient.GetAsync("/api/v1/analytics/revenue")).EnsureSuccessStatusCode();
+        (await studentAClient.GetAsync($"/api/v1/analytics/users/{studentAId}/overview")).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Forbidden, (await studentBClient.GetAsync($"/api/v1/analytics/users/{studentAId}/overview")).StatusCode);
+    }
+
+    private HubConnection BuildHubConnection(string hubPath, string? token) =>
+        new HubConnectionBuilder()
+            .WithUrl(new Uri(_factory.Server.BaseAddress, hubPath), options =>
+            {
+                options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+                options.Transports = HttpTransportType.LongPolling;
+                if (!string.IsNullOrEmpty(token))
+                {
+                    options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+                }
+            })
+            .Build();
 }

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -11,13 +12,40 @@ using Tag = QuestionBankService.Models.Tag;
 
 namespace QuestionBankService.Services
 {
+    public sealed class CachedQuestionListEnvelope
+    {
+        public List<Question> Items { get; set; } = new();
+    }
+
     public class QuestionService
     {
-        private readonly MongoDbService _mongoDb;
+        private static readonly TimeSpan QuestionBundleCacheTtl = TimeSpan.FromMinutes(2);
 
-        public QuestionService(MongoDbService mongoDb)
+        private readonly MongoDbService _mongoDb;
+        private readonly IPlatformCache? _cache;
+        private readonly IBackgroundJobQueue? _backgroundJobQueue;
+
+        public QuestionService(
+            MongoDbService mongoDb,
+            IPlatformCache? cache = null,
+            IBackgroundJobQueue? backgroundJobQueue = null)
         {
             _mongoDb = mongoDb;
+            _cache = cache;
+            _backgroundJobQueue = backgroundJobQueue;
+        }
+
+        private async Task InvalidateQuestionBundleCacheAsync()
+        {
+            if (_cache != null)
+                await _cache.IncrementGenerationAsync("qb");
+        }
+
+        private static string ComputeIdsHash(IEnumerable<string> orderedUniqueIds)
+        {
+            var joined = string.Join('|', orderedUniqueIds);
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(joined));
+            return Convert.ToHexString(hash)[..24].ToLowerInvariant();
         }
 
         #region 1. Questions (CRUD)
@@ -125,6 +153,8 @@ namespace QuestionBankService.Services
             updatedQuestion.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, updatedQuestion);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
 
@@ -211,6 +241,8 @@ namespace QuestionBankService.Services
                     updates.Add(Builders<Question>.Update.Set(q => q.UpdatedBy, updatedBy));
 
                 var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, Builders<Question>.Update.Combine(updates));
+                if (result.MatchedCount > 0)
+                    await InvalidateQuestionBundleCacheAsync();
                 return result.MatchedCount > 0;
             }
             catch
@@ -227,6 +259,8 @@ namespace QuestionBankService.Services
                 .Set(q => q.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, update);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
 
@@ -250,6 +284,8 @@ namespace QuestionBankService.Services
                 update = update.Set(q => q.UpdatedBy, updatedBy);
 
             var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, update);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
 
@@ -348,6 +384,8 @@ namespace QuestionBankService.Services
             if (currentQuestion != null) restoredQuestion.Version = currentQuestion.Version + 1;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, restoredQuestion);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
 
@@ -380,6 +418,8 @@ namespace QuestionBankService.Services
             }
 
             var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, update);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0 ? newOption : null;
         }
 
@@ -414,6 +454,8 @@ namespace QuestionBankService.Services
             question.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, question);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
 
@@ -430,6 +472,8 @@ namespace QuestionBankService.Services
             question.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, question);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
 
@@ -541,7 +585,31 @@ namespace QuestionBankService.Services
         public async Task<List<Question>> GetQuestionsByIdsAsync(List<string> questionIds)
         {
             if (questionIds == null || questionIds.Count == 0) return new List<Question>();
-            var filter = Builders<Question>.Filter.In(q => q.Id, questionIds);
+
+            var uniqueOrdered = questionIds
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToList();
+            if (uniqueOrdered.Count == 0) return new List<Question>();
+
+            if (_cache != null)
+            {
+                var gen = await _cache.GetGenerationAsync("qb");
+                var key = $"qb:v{gen}:bundle:{ComputeIdsHash(uniqueOrdered)}";
+                var envelope = await _cache.GetOrCreateAsync(
+                    key,
+                    async ct => new CachedQuestionListEnvelope
+                    {
+                        Items = await _mongoDb.Questions
+                            .Find(Builders<Question>.Filter.In(q => q.Id, uniqueOrdered))
+                            .ToListAsync(ct)
+                    },
+                    QuestionBundleCacheTtl);
+                return envelope?.Items ?? new List<Question>();
+            }
+
+            var filter = Builders<Question>.Filter.In(q => q.Id, uniqueOrdered);
             return await _mongoDb.Questions.Find(filter).ToListAsync();
         }
 
@@ -559,6 +627,8 @@ namespace QuestionBankService.Services
                 .Set(q => q.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Questions.UpdateManyAsync(filter, update);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount;
         }
 
@@ -567,6 +637,8 @@ namespace QuestionBankService.Services
             if (questionIds == null || questionIds.Count == 0) return 0;
             var filter = Builders<Question>.Filter.In(q => q.Id, questionIds);
             var result = await _mongoDb.Questions.DeleteManyAsync(filter);
+            if (result.DeletedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.DeletedCount;
         }
 
@@ -831,6 +903,7 @@ namespace QuestionBankService.Services
                 Builders<Question>.Filter.Eq(q => q.IsExamExclusive, true));
             var update = Builders<Question>.Update.Set(q => q.ExclusiveExamId, examId);
             await _mongoDb.Questions.UpdateManyAsync(filter, update);
+            await InvalidateQuestionBundleCacheAsync();
         }
 
         public async Task<RandomSelectionResult> SelectRandomBankQuestionsAsync(
@@ -2190,8 +2263,75 @@ namespace QuestionBankService.Services
                 .Push(q => q.ReviewHistory, log);
 
             var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, update);
+            if (result.MatchedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
             return result.MatchedCount > 0;
         }
+
+        public async Task<string?> EnqueueCsvImportJobAsync(
+            string csvContent,
+            string createdBy,
+            bool dryRun,
+            bool skipInvalidRows,
+            string? defaultCategoryId,
+            string? defaultSubjectId,
+            string? defaultTopicId,
+            QuestionStatus? defaultStatus)
+        {
+            if (_backgroundJobQueue == null)
+                return null;
+
+            var payload = JsonSerializer.Serialize(new AsyncCsvImportJobPayload(
+                csvContent,
+                createdBy,
+                dryRun,
+                skipInvalidRows,
+                defaultCategoryId,
+                defaultSubjectId,
+                defaultTopicId,
+                defaultStatus));
+
+            return await _backgroundJobQueue.EnqueueAsync(
+                BackgroundJobTypes.QuestionBankCsvImport,
+                payload,
+                correlationId: createdBy);
+        }
+
+        public Task<BackgroundJobStatusDto?> GetCsvImportJobStatusAsync(string jobId) =>
+            _backgroundJobQueue == null
+                ? Task.FromResult<BackgroundJobStatusDto?>(null)
+                : _backgroundJobQueue.GetStatusAsync(jobId);
+
+        public async Task<BulkQuestionImportResult> ProcessCsvImportJobAsync(string payloadJson)
+        {
+            var payload = JsonSerializer.Deserialize<AsyncCsvImportJobPayload>(payloadJson)
+                ?? throw new InvalidOperationException("Invalid CSV import job payload.");
+
+            var result = await ImportQuestionsFromCsvAsync(
+                payload.CsvContent,
+                payload.CreatedBy,
+                payload.DryRun,
+                payload.SkipInvalidRows,
+                payload.DefaultCategoryId,
+                payload.DefaultSubjectId,
+                payload.DefaultTopicId,
+                payload.DefaultStatus);
+
+            if (result.ImportedCount > 0)
+                await InvalidateQuestionBundleCacheAsync();
+
+            return result;
+        }
+
+        public sealed record AsyncCsvImportJobPayload(
+            string CsvContent,
+            string CreatedBy,
+            bool DryRun,
+            bool SkipInvalidRows,
+            string? DefaultCategoryId,
+            string? DefaultSubjectId,
+            string? DefaultTopicId,
+            QuestionStatus? DefaultStatus);
 
         #endregion
 

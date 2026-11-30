@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CourseService.Domain;
 using CourseService.Models.V1;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -46,6 +47,9 @@ namespace CourseService.Services
             if (string.IsNullOrEmpty(courseId))
                 courseId = $"CRS-{Guid.NewGuid().ToString("N")[..8].ToUpperInvariant()}";
 
+            if (request.DiscountCoursePrice > request.CoursePrice)
+                throw new ArgumentException("Discount course price cannot exceed course price.");
+
             var course = new Course
             {
                 CourseId = courseId,
@@ -53,6 +57,7 @@ namespace CourseService.Services
                 Description = request.Description,
                 Level = request.Level,
                 CoursePrice = request.CoursePrice,
+                DiscountCoursePrice = request.DiscountCoursePrice,
                 CreatedBy = userId,
                 InstructorIds = new List<string> { userId }
             };
@@ -75,7 +80,10 @@ namespace CourseService.Services
 
         public async Task<bool> ChangeCourseStatusAsync(string courseId, CourseStatus status)
         {
-            var update = Builders<Course>.Update.Set(c => c.Status, status).Set(c => c.UpdatedAt, DateTime.UtcNow);
+            var update = Builders<Course>.Update
+                .Set(c => c.Status, status)
+                .Set(c => c.UpdatedAt, DateTime.UtcNow)
+                .Inc(c => c.Version, 1);
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
             return result.MatchedCount > 0;
         }
@@ -84,7 +92,8 @@ namespace CourseService.Services
         {
             var update = Builders<Course>.Update
                 .Inc(c => c.EnrollmentCount, 1)
-                .Set(c => c.UpdatedAt, DateTime.UtcNow);
+                .Set(c => c.UpdatedAt, DateTime.UtcNow)
+                .Inc(c => c.Version, 1);
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
             return result.MatchedCount > 0;
         }
@@ -95,10 +104,15 @@ namespace CourseService.Services
 
             try
             {
+                var existing = await GetCourseByIdAsync(courseId);
+                if (existing == null) return false;
+
                 var json = JsonSerializer.Serialize(request);
                 var patchDict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
                 if (patchDict == null || patchDict.Count == 0) return false;
 
+                decimal effectiveBasePrice = existing.CoursePrice;
+                decimal effectiveDiscountPrice = existing.DiscountCoursePrice;
                 var updates = new List<UpdateDefinition<Course>>();
                 foreach (var kvp in patchDict)
                 {
@@ -119,9 +133,11 @@ namespace CourseService.Services
                             updates.Add(Builders<Course>.Update.Set(c => c.ThumbnailUrl, val.GetString() ?? string.Empty));
                             break;
                         case "courseprice" when val.ValueKind == JsonValueKind.Number && val.TryGetDecimal(out var price) && price >= 0:
+                            effectiveBasePrice = price;
                             updates.Add(Builders<Course>.Update.Set(c => c.CoursePrice, price));
                             break;
                         case "discountcourseprice" when val.ValueKind == JsonValueKind.Number && val.TryGetDecimal(out var discount) && discount >= 0:
+                            effectiveDiscountPrice = discount;
                             updates.Add(Builders<Course>.Update.Set(c => c.DiscountCoursePrice, discount));
                             break;
                         case "level":
@@ -147,10 +163,16 @@ namespace CourseService.Services
                     }
                 }
 
+                if (effectiveDiscountPrice > effectiveBasePrice)
+                    return false;
+
                 if (updates.Count == 0) return false;
 
                 updates.Add(Builders<Course>.Update.Set(c => c.UpdatedAt, DateTime.UtcNow));
-                var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, Builders<Course>.Update.Combine(updates));
+                updates.Add(Builders<Course>.Update.Inc(c => c.Version, 1));
+                var result = await _mongoDb.Courses.UpdateOneAsync(
+                    c => c.CourseId == courseId && c.Version == existing.Version,
+                    Builders<Course>.Update.Combine(updates));
                 return result.MatchedCount > 0;
             }
             catch
@@ -281,7 +303,11 @@ namespace CourseService.Services
                 if (!changed) return false;
 
                 course.UpdatedAt = DateTime.UtcNow;
-                var result = await _mongoDb.Courses.ReplaceOneAsync(c => c.CourseId == courseId, course);
+                long expectedVersion = course.Version;
+                course.Version++;
+                var result = await _mongoDb.Courses.ReplaceOneAsync(
+                    c => c.CourseId == courseId && c.Version == expectedVersion,
+                    course);
                 return result.MatchedCount > 0;
             }
             catch
@@ -292,7 +318,10 @@ namespace CourseService.Services
 
         public async Task<bool> DeleteSectionAsync(string courseId, string sectionId)
         {
-            var update = Builders<Course>.Update.PullFilter(c => c.Sections, s => s.Id == sectionId).Set(c => c.UpdatedAt, DateTime.UtcNow);
+            var update = Builders<Course>.Update
+                .PullFilter(c => c.Sections, s => s.Id == sectionId)
+                .Set(c => c.UpdatedAt, DateTime.UtcNow)
+                .Inc(c => c.Version, 1);
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
             return result.ModifiedCount > 0;
         }
@@ -302,17 +331,15 @@ namespace CourseService.Services
             var course = await GetCourseByIdAsync(courseId);
             if (course == null) return false;
 
-            var orderedSections = orderedSectionIds
-                .Select(id => course.Sections.FirstOrDefault(s => s.Id == id))
-                .Where(s => s != null)
-                .ToList();
+            var orderedSections = CourseDomainRules.ReorderSections(course.Sections, orderedSectionIds);
 
-            if (orderedSections.Count != course.Sections.Count) return false;
-
-            for (int i = 0; i < orderedSections.Count; i++) orderedSections[i]!.OrderIndex = i;
-
-            var update = Builders<Course>.Update.Set(c => c.Sections, orderedSections!).Set(c => c.UpdatedAt, DateTime.UtcNow);
-            var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
+            var update = Builders<Course>.Update
+                .Set(c => c.Sections, orderedSections)
+                .Set(c => c.UpdatedAt, DateTime.UtcNow)
+                .Inc(c => c.Version, 1);
+            var result = await _mongoDb.Courses.UpdateOneAsync(
+                c => c.CourseId == courseId && c.Version == course.Version,
+                update);
             return result.MatchedCount > 0;
         }
 
@@ -325,20 +352,26 @@ namespace CourseService.Services
             var section = course?.Sections.FirstOrDefault(s => s.Id == sectionId);
             if (section == null || course == null) return null;
 
+            var normalizedUrl = CourseDomainRules.ValidateAndNormalizeContentUrl(request.Type, request.ContentUrl);
+
             var newItem = new CurriculumItem
             {
                 Title = request.Title,
                 Type = request.Type,
-                ContentUrl = request.ContentUrl,
+                ContentUrl = normalizedUrl,
                 IsFreePreview = request.IsFreePreview,
                 DurationSeconds = request.DurationSeconds,
                 OrderIndex = section.Items.Count
             };
 
+            long expectedVersion = course.Version;
             section.Items.Add(newItem);
             course.UpdatedAt = DateTime.UtcNow;
+            course.Version++;
 
-            var result = await _mongoDb.Courses.ReplaceOneAsync(c => c.CourseId == courseId, course);
+            var result = await _mongoDb.Courses.ReplaceOneAsync(
+                c => c.CourseId == courseId && c.Version == expectedVersion,
+                course);
             return result.MatchedCount > 0 ? newItem.Id : null;
         }
 
@@ -356,6 +389,7 @@ namespace CourseService.Services
                 if (data == null || data.Count == 0) return false;
 
                 bool changed = false;
+                bool touchedTypeOrUrl = false;
                 foreach (var kvp in data)
                 {
                     switch (kvp.Key.ToLowerInvariant())
@@ -367,6 +401,7 @@ namespace CourseService.Services
                         case "contenturl" when kvp.Value.ValueKind == JsonValueKind.String:
                             item.ContentUrl = kvp.Value.GetString() ?? string.Empty;
                             changed = true;
+                            touchedTypeOrUrl = true;
                             break;
                         case "isfreepreview" when kvp.Value.ValueKind == JsonValueKind.True || kvp.Value.ValueKind == JsonValueKind.False:
                             item.IsFreePreview = kvp.Value.GetBoolean();
@@ -382,17 +417,31 @@ namespace CourseService.Services
                             break;
                         case "type":
                             if (kvp.Value.ValueKind == JsonValueKind.String && Enum.TryParse<CurriculumType>(kvp.Value.GetString(), true, out var ctStr))
-                            { item.Type = ctStr; changed = true; }
+                            { item.Type = ctStr; changed = true; touchedTypeOrUrl = true; }
                             else if (kvp.Value.ValueKind == JsonValueKind.Number && kvp.Value.TryGetInt32(out var ctInt) && Enum.IsDefined(typeof(CurriculumType), ctInt))
-                            { item.Type = (CurriculumType)ctInt; changed = true; }
+                            { item.Type = (CurriculumType)ctInt; changed = true; touchedTypeOrUrl = true; }
                             break;
                     }
                 }
 
                 if (!changed) return false;
+
+                if (touchedTypeOrUrl)
+                {
+                    item.ContentUrl = CourseDomainRules.ValidateAndNormalizeContentUrl(item.Type, item.ContentUrl);
+                }
+
+                long expectedVersion = course.Version;
                 course.UpdatedAt = DateTime.UtcNow;
-                var result = await _mongoDb.Courses.ReplaceOneAsync(c => c.CourseId == courseId, course);
+                course.Version++;
+                var result = await _mongoDb.Courses.ReplaceOneAsync(
+                    c => c.CourseId == courseId && c.Version == expectedVersion,
+                    course);
                 return result.MatchedCount > 0;
+            }
+            catch (ArgumentException)
+            {
+                throw;
             }
             catch
             {
@@ -409,8 +458,12 @@ namespace CourseService.Services
             int removed = section.Items.RemoveAll(i => i.Id == itemId);
             if (removed == 0) return false;
 
+            long expectedVersion = course.Version;
             course.UpdatedAt = DateTime.UtcNow;
-            var result = await _mongoDb.Courses.ReplaceOneAsync(c => c.CourseId == courseId, course);
+            course.Version++;
+            var result = await _mongoDb.Courses.ReplaceOneAsync(
+                c => c.CourseId == courseId && c.Version == expectedVersion,
+                course);
             return result.MatchedCount > 0;
         }
 
@@ -420,18 +473,14 @@ namespace CourseService.Services
             var section = course?.Sections.FirstOrDefault(s => s.Id == sectionId);
             if (section == null || course == null) return false;
 
-            var orderedItems = orderedItemIds
-                .Select(id => section.Items.FirstOrDefault(i => i.Id == id))
-                .Where(i => i != null)
-                .ToList();
-
-            if (orderedItems.Count != section.Items.Count) return false;
-
-            for (int i = 0; i < orderedItems.Count; i++) orderedItems[i]!.OrderIndex = i;
-            section.Items = orderedItems!;
+            section.Items = CourseDomainRules.ReorderItems(section.Items, orderedItemIds);
+            long expectedVersion = course.Version;
             course.UpdatedAt = DateTime.UtcNow;
+            course.Version++;
 
-            var result = await _mongoDb.Courses.ReplaceOneAsync(c => c.CourseId == courseId, course);
+            var result = await _mongoDb.Courses.ReplaceOneAsync(
+                c => c.CourseId == courseId && c.Version == expectedVersion,
+                course);
             return result.MatchedCount > 0;
         }
 

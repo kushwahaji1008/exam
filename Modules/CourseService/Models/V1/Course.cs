@@ -8,6 +8,7 @@ namespace CourseService.Models.V1
     // 1. DATABASE ENTITIES
     // ==========================================
 
+    [BsonIgnoreExtraElements]
     public class Course
     {
         [BsonId]
@@ -31,8 +32,12 @@ namespace CourseService.Models.V1
         
         [Range(0, 1000000, ErrorMessage = "Discount Price cannot be negative.")]
         public decimal DiscountCoursePrice { get; set; } = 0.0m;
-        
+
+        public decimal GetEffectivePrice() =>
+            DiscountCoursePrice > 0 && DiscountCoursePrice < CoursePrice ? DiscountCoursePrice : CoursePrice;
+
         public int EnrollmentCount { get; set; } = 0;
+        public long Version { get; set; } = 0;
 
         [Required]
         public string CreatedBy { get; set; } = string.Empty; // 9-Digit User ID
@@ -113,6 +118,9 @@ namespace CourseService.Models.V1
         
         [Range(0, 1000000, ErrorMessage = "Price cannot be negative.")]
         public decimal CoursePrice { get; set; } = 0;
+
+        [Range(0, 1000000, ErrorMessage = "Discount Price cannot be negative.")]
+        public decimal DiscountCoursePrice { get; set; } = 0;
     }
 
     public class CreateSectionRequest

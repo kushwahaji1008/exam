@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 
@@ -13,7 +14,7 @@ namespace EnrollmentService.Models
     }
 
     [BsonIgnoreExtraElements]
-    public class Enrollment
+    public class Enrollment : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
@@ -23,17 +24,22 @@ namespace EnrollmentService.Models
         public string UserId { get; set; } = string.Empty; // 9-digit ID
         public string CourseId { get; set; } = string.Empty;
 
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
+
         public decimal CoinsPaid { get; set; }
         public string WalletTransactionId { get; set; } = string.Empty;
 
         public EnrollmentStatus Status { get; set; } = EnrollmentStatus.PendingPayment;
+        public int PurchaseCount { get; set; } = 1;
 
         public DateTime EnrolledAt { get; set; } = DateTime.UtcNow;
+        public DateTime? UpdatedAt { get; set; }
         public DateTime? ValidUntil { get; set; }
     }
 
     [BsonIgnoreExtraElements]
-    public class ExamEnrollment
+    public class ExamEnrollment : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
@@ -43,15 +49,20 @@ namespace EnrollmentService.Models
         public string UserId { get; set; } = string.Empty;
         public string ExamId { get; set; } = string.Empty;
 
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
+
         public decimal CoinsPaid { get; set; }
         public string WalletTransactionId { get; set; } = string.Empty;
 
         public EnrollmentStatus Status { get; set; } = EnrollmentStatus.Active;
+        public int PurchaseCount { get; set; } = 1;
         public DateTime EnrolledAt { get; set; } = DateTime.UtcNow;
+        public DateTime? UpdatedAt { get; set; }
     }
 
     [BsonIgnoreExtraElements]
-    public class ExamSeriesEnrollment
+    public class ExamSeriesEnrollment : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
@@ -61,10 +72,15 @@ namespace EnrollmentService.Models
         public string UserId { get; set; } = string.Empty;
         public string SeriesId { get; set; } = string.Empty;
 
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
+
         public decimal CoinsPaid { get; set; }
         public string WalletTransactionId { get; set; } = string.Empty;
 
         public EnrollmentStatus Status { get; set; } = EnrollmentStatus.Active;
+        public int PurchaseCount { get; set; } = 1;
         public DateTime EnrolledAt { get; set; } = DateTime.UtcNow;
+        public DateTime? UpdatedAt { get; set; }
     }
 }

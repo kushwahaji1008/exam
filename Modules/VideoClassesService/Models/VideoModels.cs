@@ -6,6 +6,7 @@ namespace VideoClassesService.Models
 {
     // Hierarchical structure: Course → Chapter → Lesson (Video)
     
+    [BsonIgnoreExtraElements]
     public class Course
     {
         [BsonId]
@@ -230,7 +231,6 @@ namespace VideoClassesService.Models
         [Required]
         public string LessonId { get; set; } = string.Empty;
 
-        [Required]
         public string InstructorId { get; set; } = string.Empty;
 
         public string InstructorName { get; set; } = string.Empty;
@@ -258,6 +258,20 @@ namespace VideoClassesService.Models
         public List<ChatMessage> ChatMessages { get; set; } = new();
 
         public List<Poll> Polls { get; set; } = new();
+    }
+
+    [BsonIgnoreExtraElements]
+    public class LiveClassChatRecord
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+        public string LiveClassId { get; set; } = string.Empty;
+        public string SenderId { get; set; } = string.Empty;
+        public string SenderName { get; set; } = string.Empty;
+        public string Message { get; set; } = string.Empty;
+        public DateTime Timestamp { get; set; } = DateTime.UtcNow;
+        public MessageType Type { get; set; } = MessageType.Text;
     }
 
     public class ChatMessage

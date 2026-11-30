@@ -1,3 +1,5 @@
+using ExamPlatform.BuildingBlocks.Common;
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 using System.ComponentModel.DataAnnotations;
@@ -7,7 +9,8 @@ namespace ResultService.Models
     // ==========================================
     // 1. DATABASE ENTITIES
     // ==========================================
-    public class ExamResult
+    [BsonIgnoreExtraElements]
+    public class ExamResult : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
@@ -17,13 +20,17 @@ namespace ResultService.Models
         [Required] public string ExamId { get; set; } = string.Empty;
         [Required] public string UserId { get; set; } = string.Empty;
 
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
+
         public ResultStatus Status { get; set; } = ResultStatus.PendingCalculation;
         
         public double TotalScore { get; set; }
         public double MaxScore { get; set; }
         public double PassingScore { get; set; }
         public bool IsPassed { get; set; }
-        public double Percentage => MaxScore > 0 ? (TotalScore / MaxScore) * 100 : 0;
+        public double Percentage { get; set; }
+        public long Version { get; set; } = 1;
 
         public List<QuestionGrade> Breakdown { get; set; } = new();
 
@@ -43,7 +50,8 @@ namespace ResultService.Models
         public string? OverrideReason { get; set; }
     }
 
-    public class Certificate
+    [BsonIgnoreExtraElements]
+    public class Certificate : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
@@ -52,6 +60,9 @@ namespace ResultService.Models
         [Required] public string ResultId { get; set; } = string.Empty;
         [Required] public string UserId { get; set; } = string.Empty;
         [Required] public string ExamId { get; set; } = string.Empty;
+
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
 
         public DateTime IssuedAt { get; set; } = DateTime.UtcNow;
         public string CertificateUrl { get; set; } = string.Empty;

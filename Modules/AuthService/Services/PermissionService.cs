@@ -6,10 +6,12 @@ namespace AuthService.Services
     public class PermissionService
     {
         private readonly MongoDbService _mongoDb;
+        private readonly AuthSecurityStampService? _securityStampService;
 
-        public PermissionService(MongoDbService mongoDb)
+        public PermissionService(MongoDbService mongoDb, AuthSecurityStampService? securityStampService = null)
         {
             _mongoDb = mongoDb;
+            _securityStampService = securityStampService;
         }
 
         // ==========================================
@@ -53,6 +55,8 @@ namespace AuthService.Services
                 .Set(p => p.Description, request.Description);
 
             var result = await _mongoDb.Permissions.UpdateOneAsync(p => p.Id == permissionId, update);
+            if (result.MatchedCount > 0 && _securityStampService != null)
+                await _securityStampService.InvalidateRbacGenerationAsync();
             return result.MatchedCount > 0;
         }
 

@@ -22,9 +22,7 @@ namespace EnrollmentService.Controllers.V1
             var userId = User.FindFirst("userId")?.Value;
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            // Note: In real app, fetch coursePrice from CourseService internally. 
-            // For now, accepting from frontend for boilerplate.
-            var result = await _enrollmentManager.PurchaseCourseAsync(userId, request.CourseId);
+            var result = await _enrollmentManager.PurchaseCourseAsync(userId, request.CourseId, request.IdempotencyKey);
 
             if (!result.Success) return BadRequest(new { message = result.Message });
 
@@ -47,7 +45,8 @@ namespace EnrollmentService.Controllers.V1
             var userId = User.FindFirst("userId")?.Value;
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            var hasAccess = await _enrollmentManager.HasAccessAsync(userId, courseId);
+            bool isStaff = User.IsInRole("Admin") || User.IsInRole("SuperAdmin") || User.IsInRole("Teacher");
+            var hasAccess = await _enrollmentManager.HasAccessAsync(userId, courseId, isStaff);
             return Ok(new { hasAccess });
         }
 
@@ -57,7 +56,7 @@ namespace EnrollmentService.Controllers.V1
             var userId = User.FindFirst("userId")?.Value;
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            var result = await _enrollmentManager.PurchaseExamAsync(userId, request.ExamId);
+            var result = await _enrollmentManager.PurchaseExamAsync(userId, request.ExamId, request.IdempotencyKey);
             if (!result.Success) return BadRequest(new { message = result.Message });
             return Ok(new { message = result.Message });
         }
@@ -89,7 +88,7 @@ namespace EnrollmentService.Controllers.V1
             var userId = User.FindFirst("userId")?.Value;
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            var result = await _enrollmentManager.PurchaseSeriesAsync(userId, request.SeriesId);
+            var result = await _enrollmentManager.PurchaseSeriesAsync(userId, request.SeriesId, request.IdempotencyKey);
             if (!result.Success) return BadRequest(new { message = result.Message });
             return Ok(new { message = result.Message });
         }
@@ -119,15 +118,18 @@ namespace EnrollmentService.Controllers.V1
     {
         public string CourseId { get; set; } = string.Empty;
         public decimal Price { get; set; }
+        public string? IdempotencyKey { get; set; }
     }
 
     public class BuyExamRequest
     {
         public string ExamId { get; set; } = string.Empty;
+        public string? IdempotencyKey { get; set; }
     }
 
     public class BuySeriesRequest
     {
         public string SeriesId { get; set; } = string.Empty;
+        public string? IdempotencyKey { get; set; }
     }
 }

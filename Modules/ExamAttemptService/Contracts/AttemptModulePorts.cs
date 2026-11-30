@@ -15,6 +15,11 @@ namespace ExamAttemptService.Services
         Task OnAttemptSubmittedAsync(string attemptId);
     }
 
+    public interface IAttemptReopenedHandler
+    {
+        Task OnAttemptReopenedAsync(string attemptId);
+    }
+
     public sealed record AttemptSubmittedIntegrationEvent(
         string AttemptId,
         string ExamId,

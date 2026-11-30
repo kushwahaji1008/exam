@@ -1,17 +1,14 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Driver;
+using ResultService.Domain;
 using ResultService.Models;
 
 namespace ResultService.Services
 {
-    public interface IAttemptEvaluationSource
-    {
-        Task<EvaluationInputData?> LoadEvaluationDataAsync(string attemptId);
-        Task UpdateEvaluatedAttemptAsync(string attemptId, double score, double percentage, bool passed, IReadOnlyList<QuestionGrade> breakdown);
-        Task NotifyResultPublishedAsync(string userId, string examId, double score, double maxScore, bool passed);
-    }
-
     public class EvaluationInputData
     {
         public string AttemptId { get; set; } = string.Empty;
@@ -20,6 +17,7 @@ namespace ResultService.Services
         public string UserId { get; set; } = string.Empty;
         public string StudentName { get; set; } = string.Empty;
         public double PassingMarks { get; set; }
+        public bool HasExplicitPassingMarks { get; set; } = false;
         public double TotalMarks { get; set; }
         public bool EnableNegativeMarking { get; set; }
         public double NegativeMarkingPercentage { get; set; }
@@ -45,11 +43,42 @@ namespace ResultService.Services
     {
         private readonly MongoDbService _mongoDb;
         private readonly IAttemptEvaluationSource? _evaluationSource;
+        private readonly IBackgroundJobQueue? _backgroundJobQueue;
 
-        public EvaluationService(MongoDbService mongoDb, IAttemptEvaluationSource? evaluationSource = null)
+        public EvaluationService(
+            MongoDbService mongoDb,
+            IAttemptEvaluationSource? evaluationSource = null,
+            IBackgroundJobQueue? backgroundJobQueue = null)
         {
             _mongoDb = mongoDb;
             _evaluationSource = evaluationSource;
+            _backgroundJobQueue = backgroundJobQueue;
+        }
+
+        private async Task EnqueuePostEvaluationJobsAsync(
+            string examId,
+            string? resultId,
+            string? correlationId,
+            bool pregenerateCertificate)
+        {
+            if (_backgroundJobQueue == null)
+                return;
+
+            var bucket5s = DateTime.UtcNow.Ticks / TimeSpan.FromSeconds(5).Ticks;
+            await _backgroundJobQueue.EnqueueAsync(
+                BackgroundJobTypes.AnalyticsProjectExam,
+                JsonSerializer.Serialize(new { examId }),
+                correlationId: correlationId ?? examId,
+                idempotencyKey: $"proj:{examId}:{bucket5s}");
+
+            if (pregenerateCertificate && !string.IsNullOrWhiteSpace(resultId))
+            {
+                await _backgroundJobQueue.EnqueueAsync(
+                    BackgroundJobTypes.CertificatePregenerate,
+                    JsonSerializer.Serialize(new { resultId }),
+                    correlationId: resultId,
+                    idempotencyKey: $"cert:pre:{resultId}");
+            }
         }
 
         // ==========================================
@@ -58,7 +87,7 @@ namespace ResultService.Services
         public async Task<ExamResult?> EvaluateAttemptAsync(string attemptId, bool recalculate = false)
         {
             var existing = await GetResultByAttemptAsync(attemptId);
-            if (existing != null && !recalculate)
+            if (existing != null && !recalculate && existing.Status != ResultStatus.PendingCalculation)
                 return existing;
 
             if (_evaluationSource == null) return existing;
@@ -76,25 +105,34 @@ namespace ResultService.Services
                 breakdown.Add(grade);
             }
 
-            double totalScore = Math.Max(0, breakdown.Sum(b => b.Score));
-            double maxScore = input.TotalMarks > 0 ? input.TotalMarks : breakdown.Sum(b => b.MaxScore);
-            double passingScore = input.PassingMarks > 0 ? input.PassingMarks : (maxScore * 0.4);
+            double totalScore = Math.Round(Math.Max(0, breakdown.Sum(b => b.Score)), 2, MidpointRounding.AwayFromZero);
+            double maxScore = Math.Round(input.TotalMarks > 0 ? input.TotalMarks : breakdown.Sum(b => b.MaxScore), 2, MidpointRounding.AwayFromZero);
+            double passingScore = Math.Round(
+                ResultDomainRules.ResolvePassingScore(maxScore, input.PassingMarks, input.HasExplicitPassingMarks),
+                2,
+                MidpointRounding.AwayFromZero);
+            double percentage = ResultDomainRules.ComputePercentage(totalScore, maxScore);
             bool passed = !anyNeedsManual && totalScore >= passingScore;
 
             var status = anyNeedsManual
                 ? ResultStatus.AwaitingManualGrading
                 : (input.ShowResultsImmediately ? ResultStatus.Published : ResultStatus.Calculated);
 
+            var now = DateTime.UtcNow;
+
             if (existing != null)
             {
                 existing.Breakdown = breakdown;
-                existing.TotalScore = Math.Round(totalScore, 2);
-                existing.MaxScore = Math.Round(maxScore, 2);
-                existing.PassingScore = Math.Round(passingScore, 2);
+                existing.TotalScore = totalScore;
+                existing.MaxScore = maxScore;
+                existing.PassingScore = passingScore;
+                existing.Percentage = percentage;
                 existing.IsPassed = passed;
                 existing.Status = status;
-                existing.CalculatedAt = DateTime.UtcNow;
-                if (status == ResultStatus.Published) existing.PublishedAt = DateTime.UtcNow;
+                existing.CalculatedAt = now;
+                existing.FinalizedAt = null;
+                existing.PublishedAt = status == ResultStatus.Published ? now : null;
+                existing.Version++;
 
                 await _mongoDb.Results.ReplaceOneAsync(r => r.Id == existing.Id, existing);
             }
@@ -106,21 +144,32 @@ namespace ResultService.Services
                     ExamId = input.ExamId,
                     UserId = input.UserId,
                     Breakdown = breakdown,
-                    TotalScore = Math.Round(totalScore, 2),
-                    MaxScore = Math.Round(maxScore, 2),
-                    PassingScore = Math.Round(passingScore, 2),
+                    TotalScore = totalScore,
+                    MaxScore = maxScore,
+                    PassingScore = passingScore,
+                    Percentage = percentage,
                     IsPassed = passed,
                     Status = status,
-                    CalculatedAt = DateTime.UtcNow,
-                    PublishedAt = status == ResultStatus.Published ? DateTime.UtcNow : null
+                    CalculatedAt = now,
+                    PublishedAt = status == ResultStatus.Published ? now : null
                 };
-                await _mongoDb.Results.InsertOneAsync(existing);
+
+                try
+                {
+                    await _mongoDb.Results.InsertOneAsync(existing);
+                }
+                catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+                {
+                    var winner = await GetResultByAttemptAsync(attemptId);
+                    if (winner != null) return winner;
+                    throw;
+                }
             }
 
             await _evaluationSource.UpdateEvaluatedAttemptAsync(
                 attemptId,
                 existing.TotalScore,
-                Math.Round(existing.Percentage, 2),
+                existing.Percentage,
                 existing.IsPassed,
                 breakdown);
 
@@ -134,74 +183,39 @@ namespace ResultService.Services
                     existing.IsPassed);
             }
 
+            await EnqueuePostEvaluationJobsAsync(
+                input.ExamId,
+                existing.Id,
+                attemptId,
+                status == ResultStatus.Published && existing.IsPassed);
+
             return existing;
         }
 
-        public static QuestionGrade EvaluateQuestion(EvaluationQuestionInput q, bool examNegativeMarking, double examNegativePercentage)
+        public async Task<bool> InvalidateResultByAttemptAsync(string attemptId)
         {
-            var type = (q.QuestionType ?? "MCQ").Trim();
-            bool hasTextOrCode = !string.IsNullOrWhiteSpace(q.TextAnswer) || !string.IsNullOrWhiteSpace(q.CodeAnswer);
-            bool hasOption = !string.IsNullOrWhiteSpace(q.SelectedOption) || q.SelectedOptions.Count > 0;
-            bool attempted = hasOption || hasTextOrCode;
+            var existing = await GetResultByAttemptAsync(attemptId);
+            if (existing == null) return false;
 
-            if (type.Equals("Subjective", StringComparison.OrdinalIgnoreCase) ||
-                type.Equals("LongAnswer", StringComparison.OrdinalIgnoreCase) ||
-                type.Equals("CodeEvaluation", StringComparison.OrdinalIgnoreCase))
-            {
-                return new QuestionGrade
-                {
-                    QuestionId = q.QuestionId,
-                    MaxScore = q.Marks,
-                    Score = 0,
-                    IsCorrect = false,
-                    NeedsManualGrading = true
-                };
-            }
+            await _mongoDb.Certificates.DeleteManyAsync(c => c.ResultId == existing.Id);
 
-            bool isCorrect = false;
-            if (attempted)
-            {
-                if (type.Equals("MultipleCorrect", StringComparison.OrdinalIgnoreCase))
-                {
-                    var expected = q.CorrectOptions.Select(s => s.Trim()).Where(s => s.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var actual = q.SelectedOptions.Select(s => s.Trim()).Where(s => s.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    isCorrect = expected.Count > 0 && expected.SetEquals(actual);
-                }
-                else
-                {
-                    var candidate = !string.IsNullOrWhiteSpace(q.SelectedOption) ? q.SelectedOption.Trim() : (q.TextAnswer?.Trim() ?? string.Empty);
-                    var expectedSingle = q.CorrectAnswer?.Trim();
-                    if (!string.IsNullOrEmpty(expectedSingle))
-                    {
-                        isCorrect = string.Equals(candidate, expectedSingle, StringComparison.OrdinalIgnoreCase);
-                    }
-                    else if (q.CorrectOptions.Count > 0)
-                    {
-                        isCorrect = q.CorrectOptions.Any(c => string.Equals(candidate, c.Trim(), StringComparison.OrdinalIgnoreCase));
-                    }
-                }
-            }
+            var update = Builders<ExamResult>.Update
+                .Set(r => r.Status, ResultStatus.PendingCalculation)
+                .Set(r => r.TotalScore, 0)
+                .Set(r => r.Percentage, 0)
+                .Set(r => r.IsPassed, false)
+                .Set(r => r.Breakdown, new List<QuestionGrade>())
+                .Set(r => r.CalculatedAt, null)
+                .Set(r => r.FinalizedAt, null)
+                .Set(r => r.PublishedAt, null)
+                .Inc(r => r.Version, 1);
 
-            double score = 0;
-            if (isCorrect)
-            {
-                score = q.Marks;
-            }
-            else if (attempted && (q.NegativeMarks > 0 || examNegativeMarking))
-            {
-                double penalty = q.NegativeMarks ?? (q.Marks * examNegativePercentage);
-                score = -Math.Abs(penalty);
-            }
-
-            return new QuestionGrade
-            {
-                QuestionId = q.QuestionId,
-                MaxScore = q.Marks,
-                Score = Math.Round(score, 2),
-                IsCorrect = isCorrect,
-                NeedsManualGrading = false
-            };
+            var res = await _mongoDb.Results.UpdateOneAsync(r => r.Id == existing.Id, update);
+            return res.ModifiedCount > 0;
         }
+
+        public static QuestionGrade EvaluateQuestion(EvaluationQuestionInput q, bool examNegativeMarking, double examNegativePercentage) =>
+            ResultDomainRules.EvaluateQuestion(q, examNegativeMarking, examNegativePercentage);
 
         // ==========================================
         // 2. RESULTS & GRADING
@@ -217,86 +231,217 @@ namespace ResultService.Services
             var result = await GetResultByIdAsync(resultId);
             if (result == null) return false;
 
-            if (status == ResultStatus.Calculated)
+            if (status == ResultStatus.Calculated && result.Status is ResultStatus.PendingCalculation or ResultStatus.Calculated)
             {
-                await EvaluateAttemptAsync(result.AttemptId, recalculate: true);
+                var recalc = await EvaluateAttemptAsync(result.AttemptId, recalculate: true);
+                return recalc != null;
             }
 
-            var update = Builders<ExamResult>.Update.Set(r => r.Status, status);
+            bool hasPendingManual = result.Breakdown.Any(b => b.NeedsManualGrading);
+            if (!ResultDomainRules.CanTransition(result.Status, status, hasPendingManual))
+                return false;
+
+            var now = DateTime.UtcNow;
+            var update = Builders<ExamResult>.Update
+                .Set(r => r.Status, status)
+                .Inc(r => r.Version, 1);
 
             if (status == ResultStatus.Calculated)
             {
                 update = update
-                    .Set(r => r.CalculatedAt, DateTime.UtcNow)
+                    .Set(r => r.CalculatedAt, now)
+                    .Set(r => r.FinalizedAt, null)
                     .Set(r => r.PublishedAt, null);
             }
             else if (status == ResultStatus.Finalized)
             {
                 update = update
-                    .Set(r => r.FinalizedAt, DateTime.UtcNow)
+                    .Set(r => r.FinalizedAt, now)
                     .Set(r => r.PublishedAt, null);
             }
             else if (status == ResultStatus.Published)
             {
-                update = update.Set(r => r.PublishedAt, DateTime.UtcNow);
+                update = update.Set(r => r.PublishedAt, now);
             }
 
-            var res = await _mongoDb.Results.UpdateOneAsync(r => r.Id == resultId, update);
-            if (res.MatchedCount > 0 && status == ResultStatus.Published && _evaluationSource != null)
+            var res = await _mongoDb.Results.UpdateOneAsync(
+                r => r.Id == resultId && r.Version == result.Version,
+                update);
+
+            if (res.MatchedCount > 0 && status == ResultStatus.Published && result.Status != ResultStatus.Published)
             {
-                await _evaluationSource.NotifyResultPublishedAsync(result.UserId, result.ExamId, result.TotalScore, result.MaxScore, result.IsPassed);
+                if (_evaluationSource != null)
+                    await _evaluationSource.NotifyResultPublishedAsync(result.UserId, result.ExamId, result.TotalScore, result.MaxScore, result.IsPassed);
+
+                await EnqueuePostEvaluationJobsAsync(
+                    result.ExamId,
+                    result.Id,
+                    result.AttemptId,
+                    result.IsPassed);
             }
+
             return res.MatchedCount > 0;
         }
 
         public async Task<bool> BulkPublishAsync(List<string> resultIds)
         {
             if (resultIds == null || resultIds.Count == 0) return false;
+
+            var candidates = await _mongoDb.Results
+                .Find(r => resultIds.Contains(r.Id)
+                           && (r.Status == ResultStatus.Calculated || r.Status == ResultStatus.Finalized))
+                .ToListAsync();
+
+            var eligible = candidates
+                .Where(r => !r.Breakdown.Any(b => b.NeedsManualGrading))
+                .ToList();
+
+            if (eligible.Count == 0) return false;
+
+            var eligibleIds = eligible.Select(r => r.Id).ToList();
+            var now = DateTime.UtcNow;
             var update = Builders<ExamResult>.Update
                 .Set(r => r.Status, ResultStatus.Published)
-                .Set(r => r.PublishedAt, DateTime.UtcNow);
-            var res = await _mongoDb.Results.UpdateManyAsync(r => resultIds.Contains(r.Id), update);
+                .Set(r => r.PublishedAt, now)
+                .Inc(r => r.Version, 1);
+
+            var res = await _mongoDb.Results.UpdateManyAsync(
+                r => eligibleIds.Contains(r.Id) && r.Status != ResultStatus.Published,
+                update);
+
+            if (res.ModifiedCount > 0)
+            {
+                if (_evaluationSource != null)
+                {
+                    foreach (var r in eligible)
+                    {
+                        await _evaluationSource.NotifyResultPublishedAsync(r.UserId, r.ExamId, r.TotalScore, r.MaxScore, r.IsPassed);
+                    }
+                }
+
+                foreach (var r in eligible)
+                {
+                    await EnqueuePostEvaluationJobsAsync(r.ExamId, r.Id, r.AttemptId, r.IsPassed);
+                }
+            }
+
             return res.MatchedCount > 0;
         }
 
         public async Task<bool> GradeQuestionAsync(string resultId, string questionId, double score, string evaluatorId, string? overrideReason = null)
         {
-            var result = await GetResultByIdAsync(resultId);
-            if (result == null) return false;
+            var initial = await GetResultByIdAsync(resultId);
+            if (initial == null) return false;
 
-            var q = result.Breakdown.FirstOrDefault(b => b.QuestionId == questionId);
-            if (q == null) return false;
+            var targetQuestion = initial.Breakdown.FirstOrDefault(b => b.QuestionId == questionId);
+            if (targetQuestion == null) return false;
 
-            q.Score = Math.Clamp(score, -q.MaxScore, q.MaxScore);
-            q.IsCorrect = score > 0;
-            q.NeedsManualGrading = false;
-            q.EvaluatorId = evaluatorId;
-            if (overrideReason != null) q.OverrideReason = overrideReason;
+            double maxAllowed = Math.Max(0, targetQuestion.MaxScore);
+            double clampedScore = Math.Round(Math.Clamp(score, -maxAllowed, maxAllowed), 2, MidpointRounding.AwayFromZero);
 
-            result.TotalScore = Math.Round(Math.Max(0, result.Breakdown.Sum(x => x.Score)), 2);
-            result.IsPassed = result.TotalScore >= result.PassingScore;
-            if (!result.Breakdown.Any(b => b.NeedsManualGrading) && result.Status == ResultStatus.AwaitingManualGrading)
+            var elemFilter = Builders<ExamResult>.Filter.And(
+                Builders<ExamResult>.Filter.Eq(r => r.Id, resultId),
+                Builders<ExamResult>.Filter.ElemMatch(r => r.Breakdown, b => b.QuestionId == questionId));
+
+            var elemUpdate = Builders<ExamResult>.Update
+                .Set("Breakdown.$.Score", clampedScore)
+                .Set("Breakdown.$.IsCorrect", clampedScore > 0)
+                .Set("Breakdown.$.NeedsManualGrading", false)
+                .Set("Breakdown.$.EvaluatorId", evaluatorId);
+
+            if (overrideReason != null)
+                elemUpdate = elemUpdate.Set("Breakdown.$.OverrideReason", overrideReason);
+
+            var elemRes = await _mongoDb.Results.UpdateOneAsync(elemFilter, elemUpdate);
+            if (elemRes.MatchedCount == 0) return false;
+
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                result.Status = ResultStatus.Calculated;
-                result.CalculatedAt = DateTime.UtcNow;
+                var latest = await GetResultByIdAsync(resultId);
+                if (latest == null) return false;
+
+                double totalScore = Math.Round(Math.Max(0, latest.Breakdown.Sum(x => x.Score)), 2, MidpointRounding.AwayFromZero);
+                double percentage = ResultDomainRules.ComputePercentage(totalScore, latest.MaxScore);
+                bool hasPendingManual = latest.Breakdown.Any(b => b.NeedsManualGrading);
+                bool isPassed = !hasPendingManual && totalScore >= latest.PassingScore;
+
+                var update = Builders<ExamResult>.Update
+                    .Set(r => r.TotalScore, totalScore)
+                    .Set(r => r.Percentage, percentage)
+                    .Set(r => r.IsPassed, isPassed)
+                    .Inc(r => r.Version, 1);
+
+                if (!hasPendingManual && latest.Status == ResultStatus.AwaitingManualGrading)
+                {
+                    update = update
+                        .Set(r => r.Status, ResultStatus.Calculated)
+                        .Set(r => r.CalculatedAt, DateTime.UtcNow);
+                }
+
+                var casRes = await _mongoDb.Results.UpdateOneAsync(
+                    r => r.Id == resultId && r.Version == latest.Version,
+                    update);
+
+                if (casRes.ModifiedCount > 0)
+                {
+                    if (_evaluationSource != null)
+                    {
+                        await _evaluationSource.UpdateEvaluatedAttemptAsync(
+                            latest.AttemptId,
+                            totalScore,
+                            percentage,
+                            isPassed,
+                            latest.Breakdown);
+                    }
+                    return true;
+                }
             }
 
-            var dbResult = await _mongoDb.Results.ReplaceOneAsync(r => r.Id == resultId, result);
-            return dbResult.MatchedCount > 0;
+            return false;
         }
 
         public async Task<bool> FinalizeManualReviewAsync(string resultId)
         {
-            var result = await GetResultByIdAsync(resultId);
-            if (result == null) return false;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                var result = await GetResultByIdAsync(resultId);
+                if (result == null) return false;
 
-            result.TotalScore = Math.Round(Math.Max(0, result.Breakdown.Sum(x => x.Score)), 2);
-            result.IsPassed = result.TotalScore >= result.PassingScore;
-            result.Status = ResultStatus.Finalized;
-            result.FinalizedAt = DateTime.UtcNow;
+                if (result.Breakdown.Any(b => b.NeedsManualGrading))
+                    return false;
 
-            var res = await _mongoDb.Results.ReplaceOneAsync(r => r.Id == resultId, result);
-            return res.MatchedCount > 0;
+                double totalScore = Math.Round(Math.Max(0, result.Breakdown.Sum(x => x.Score)), 2, MidpointRounding.AwayFromZero);
+                double percentage = ResultDomainRules.ComputePercentage(totalScore, result.MaxScore);
+                bool isPassed = totalScore >= result.PassingScore;
+
+                var update = Builders<ExamResult>.Update
+                    .Set(r => r.TotalScore, totalScore)
+                    .Set(r => r.Percentage, percentage)
+                    .Set(r => r.IsPassed, isPassed)
+                    .Set(r => r.Status, ResultStatus.Finalized)
+                    .Set(r => r.FinalizedAt, DateTime.UtcNow)
+                    .Inc(r => r.Version, 1);
+
+                var res = await _mongoDb.Results.UpdateOneAsync(
+                    r => r.Id == resultId && r.Version == result.Version,
+                    update);
+
+                if (res.ModifiedCount > 0)
+                {
+                    if (_evaluationSource != null)
+                    {
+                        await _evaluationSource.UpdateEvaluatedAttemptAsync(
+                            result.AttemptId,
+                            totalScore,
+                            percentage,
+                            isPassed,
+                            result.Breakdown);
+                    }
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         // ==========================================
@@ -316,20 +461,37 @@ namespace ResultService.Services
             var target = await GetResultByIdAsync(resultId);
             if (target == null) return null;
 
-            var peers = await GetResultsByExamAsync(target.ExamId);
-            if (peers.Count == 0) return (1, 1, 100.0);
+            var fb = Builders<ExamResult>.Filter;
+            var statusFilter = target.Status == ResultStatus.Published
+                ? fb.Eq(r => r.Status, ResultStatus.Published)
+                : fb.Gte(r => r.Status, ResultStatus.Calculated);
 
-            int higherCount = peers.Count(p => p.TotalScore > target.TotalScore);
-            int rank = higherCount + 1;
-            int belowOrEqual = peers.Count(p => p.TotalScore <= target.TotalScore);
-            double percentile = Math.Round((belowOrEqual / (double)peers.Count) * 100.0, 2);
-            return (rank, peers.Count, percentile);
+            var peerFilter = fb.And(
+                fb.Eq(r => r.ExamId, target.ExamId),
+                statusFilter);
+
+            long total = await _mongoDb.Results.CountDocumentsAsync(peerFilter);
+            if (total == 0) return (1, 1, 100.0);
+
+            long higherCount = await _mongoDb.Results.CountDocumentsAsync(
+                fb.And(peerFilter, fb.Gt(r => r.TotalScore, target.TotalScore)));
+            long belowOrEqual = await _mongoDb.Results.CountDocumentsAsync(
+                fb.And(peerFilter, fb.Lte(r => r.TotalScore, target.TotalScore)));
+
+            int rank = (int)higherCount + 1;
+            double percentile = Math.Round((belowOrEqual / (double)total) * 100.0, 2, MidpointRounding.AwayFromZero);
+            return (rank, (int)total, percentile);
         }
 
-        public async Task<List<object>> GetExamLeaderboardAsync(string examId, int topN = 20)
+        public async Task<List<object>> GetExamLeaderboardAsync(string examId, int topN = 20, bool includeUnpublished = false)
         {
+            var filter = includeUnpublished
+                ? Builders<ExamResult>.Filter.Where(r => r.ExamId == examId &&
+                    (r.Status == ResultStatus.Published || r.Status == ResultStatus.Finalized || r.Status == ResultStatus.Calculated))
+                : Builders<ExamResult>.Filter.Where(r => r.ExamId == examId && r.Status == ResultStatus.Published);
+
             var results = await _mongoDb.Results
-                .Find(r => r.ExamId == examId && (r.Status == ResultStatus.Published || r.Status == ResultStatus.Finalized || r.Status == ResultStatus.Calculated))
+                .Find(filter)
                 .SortByDescending(r => r.TotalScore)
                 .ThenBy(r => r.CalculatedAt)
                 .Limit(Math.Clamp(topN, 1, 100))
@@ -342,7 +504,7 @@ namespace ResultService.Services
                 userId = r.UserId,
                 totalScore = r.TotalScore,
                 maxScore = r.MaxScore,
-                percentage = Math.Round(r.Percentage, 2),
+                percentage = ResultDomainRules.ComputePercentage(r.TotalScore, r.MaxScore),
                 isPassed = r.IsPassed
             }).ToList();
         }
@@ -373,17 +535,18 @@ namespace ResultService.Services
             sb.AppendLine("ResultId,AttemptId,ExamId,UserId,TotalScore,MaxScore,Percentage,IsPassed,Status,CalculatedAt");
             foreach (var r in results)
             {
+                double pct = ResultDomainRules.ComputePercentage(r.TotalScore, r.MaxScore);
                 sb.AppendLine(string.Join(",",
-                    r.Id,
-                    r.AttemptId,
-                    r.ExamId,
-                    r.UserId,
-                    r.TotalScore.ToString(CultureInfo.InvariantCulture),
-                    r.MaxScore.ToString(CultureInfo.InvariantCulture),
-                    Math.Round(r.Percentage, 2).ToString(CultureInfo.InvariantCulture),
-                    r.IsPassed ? "true" : "false",
-                    r.Status.ToString(),
-                    r.CalculatedAt?.ToString("O") ?? string.Empty));
+                    CsvSecuritySanitizer.EscapeCell(r.Id),
+                    CsvSecuritySanitizer.EscapeCell(r.AttemptId),
+                    CsvSecuritySanitizer.EscapeCell(r.ExamId),
+                    CsvSecuritySanitizer.EscapeCell(r.UserId),
+                    CsvSecuritySanitizer.EscapeCell(r.TotalScore.ToString(CultureInfo.InvariantCulture)),
+                    CsvSecuritySanitizer.EscapeCell(r.MaxScore.ToString(CultureInfo.InvariantCulture)),
+                    CsvSecuritySanitizer.EscapeCell(pct.ToString(CultureInfo.InvariantCulture)),
+                    CsvSecuritySanitizer.EscapeCell(r.IsPassed ? "true" : "false"),
+                    CsvSecuritySanitizer.EscapeCell(r.Status.ToString()),
+                    CsvSecuritySanitizer.EscapeCell(r.CalculatedAt?.ToString("O") ?? string.Empty)));
             }
             return Encoding.UTF8.GetBytes(sb.ToString());
         }
@@ -458,8 +621,8 @@ namespace ResultService.Services
             if (existing != null) return existing;
 
             var result = await GetResultByIdAsync(resultId);
-            if (result == null || !result.IsPassed)
-                throw new InvalidOperationException("Result not found or exam not passed.");
+            if (result == null || !result.IsPassed || result.Status is not (ResultStatus.Finalized or ResultStatus.Published))
+                throw new InvalidOperationException("Result not found, not finalized/published, or exam not passed.");
 
             var cert = new Certificate
             {
@@ -469,8 +632,17 @@ namespace ResultService.Services
             };
             cert.CertificateUrl = $"/api/v1/certificates/{cert.Id}/download";
 
-            await _mongoDb.Certificates.InsertOneAsync(cert);
-            return cert;
+            try
+            {
+                await _mongoDb.Certificates.InsertOneAsync(cert);
+                return cert;
+            }
+            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+            {
+                var winner = await _mongoDb.Certificates.Find(c => c.ResultId == resultId).FirstOrDefaultAsync();
+                if (winner != null) return winner;
+                throw;
+            }
         }
 
         public async Task<List<Certificate>> GetAllCertificatesAsync() =>

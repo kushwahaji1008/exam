@@ -1,5 +1,5 @@
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.SignalR;
 using VideoClassesService.Models;
 using VideoClassesService.Services;
 
@@ -8,6 +8,7 @@ namespace VideoClassesService.Hubs
     [Authorize]
     public class LiveClassHub : Hub
     {
+        private const int MaxChatMessageLength = 2000;
         private readonly LiveClassService _liveClassService;
         private readonly ILogger<LiveClassHub> _logger;
 
@@ -17,64 +18,112 @@ namespace VideoClassesService.Hubs
             _logger = logger;
         }
 
+        private string? GetUserId() => Context.User?.FindFirst("userId")?.Value;
+        private string GetUserName() => Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Unknown";
+        private bool IsAdmin() => Context.User != null &&
+            (Context.User.IsInRole("Admin") || Context.User.IsInRole("SuperAdmin"));
+
         public override async Task OnConnectedAsync()
         {
-            var userId = Context.User?.FindFirst("userId")?.Value;
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                _logger.LogWarning("Rejected LiveClassHub connection {ConnectionId}: missing userId claim.", Context.ConnectionId);
+                Context.Abort();
+                return;
+            }
+
             _logger.LogInformation("User {UserId} connected to live class hub", userId);
             await base.OnConnectedAsync();
         }
 
+        private async Task<LiveClass> AuthorizeRoomAccessAsync(string liveClassId, bool requireActiveSession = false)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId))
+                throw new HubException("Unauthorized connection.");
+
+            var (allowed, reason, liveClass) = await _liveClassService.CanUserAccessLiveClassAsync(
+                liveClassId,
+                userId,
+                IsAdmin());
+
+            if (!allowed || liveClass == null)
+                throw new HubException(reason ?? "Access denied.");
+
+            if (requireActiveSession && liveClass.Status is LiveClassStatus.Completed or LiveClassStatus.Cancelled)
+                throw new HubException("This live class session is closed.");
+
+            return liveClass;
+        }
+
         public async Task JoinClass(string liveClassId)
         {
-            await Groups.AddToGroupAsync(Context.ConnectionId, $"liveclass_{liveClassId}");
-            var userId = Context.User?.FindFirst("userId")?.Value;
-            var userName = Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value;
+            var userId = GetUserId()!;
+            var liveClass = await AuthorizeRoomAccessAsync(liveClassId);
 
-            await Clients.Group($"liveclass_{liveClassId}").SendAsync("UserJoined", new
+            if (!IsAdmin() &&
+                !string.Equals(liveClass.InstructorId, userId, StringComparison.Ordinal) &&
+                !liveClass.AttendeeIds.Contains(userId) &&
+                liveClass.AttendeeIds.Count >= liveClass.MaxAttendees)
+            {
+                throw new HubException("Live class has reached maximum attendee capacity.");
+            }
+
+            await Groups.AddToGroupAsync(Context.ConnectionId, $"liveclass_{liveClass.Id}");
+
+            await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("UserJoined", new
             {
                 userId,
-                userName,
+                userName = GetUserName(),
                 timestamp = DateTime.UtcNow
             });
         }
 
         public async Task LeaveClass(string liveClassId)
         {
+            if (string.IsNullOrWhiteSpace(liveClassId)) return;
             await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"liveclass_{liveClassId}");
-            var userId = Context.User?.FindFirst("userId")?.Value;
-            var userName = Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value;
 
             await Clients.Group($"liveclass_{liveClassId}").SendAsync("UserLeft", new
             {
-                userId,
-                userName,
+                userId = GetUserId(),
+                userName = GetUserName(),
                 timestamp = DateTime.UtcNow
             });
         }
 
         public async Task SendMessage(string liveClassId, string message)
         {
-            var userId = Context.User?.FindFirst("userId")?.Value ?? string.Empty;
-            var userName = Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Unknown";
+            var trimmed = message?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.Length > MaxChatMessageLength)
+                throw new HubException($"Chat messages must be between 1 and {MaxChatMessageLength} characters.");
+
+            var liveClass = await AuthorizeRoomAccessAsync(liveClassId, requireActiveSession: true);
+            if (!liveClass.EnableChat)
+                throw new HubException("Chat is disabled for this live class.");
 
             var chatMessage = new ChatMessage
             {
-                SenderId = userId,
-                SenderName = userName,
-                Message = message,
+                SenderId = GetUserId()!,
+                SenderName = GetUserName(),
+                Message = trimmed,
                 Timestamp = DateTime.UtcNow,
                 Type = MessageType.Text
             };
 
-            await _liveClassService.AddChatMessageAsync(liveClassId, chatMessage);
-
-            await Clients.Group($"liveclass_{liveClassId}").SendAsync("NewMessage", chatMessage);
+            await _liveClassService.AddChatMessageAsync(liveClass.Id, chatMessage);
+            await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("NewMessage", chatMessage);
         }
 
         public async Task RaiseHand(string liveClassId)
         {
-            var userId = Context.User?.FindFirst("userId")?.Value ?? string.Empty;
-            var userName = Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Unknown";
+            var liveClass = await AuthorizeRoomAccessAsync(liveClassId, requireActiveSession: true);
+            if (!liveClass.EnableQA)
+                throw new HubException("Q&A / raise hand is disabled for this live class.");
+
+            var userId = GetUserId()!;
+            var userName = GetUserName();
 
             var chatMessage = new ChatMessage
             {
@@ -85,9 +134,9 @@ namespace VideoClassesService.Hubs
                 Type = MessageType.RaisedHand
             };
 
-            await _liveClassService.AddChatMessageAsync(liveClassId, chatMessage);
+            await _liveClassService.AddChatMessageAsync(liveClass.Id, chatMessage);
 
-            await Clients.Group($"liveclass_{liveClassId}").SendAsync("HandRaised", new
+            await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("HandRaised", new
             {
                 userId,
                 userName,
@@ -98,33 +147,42 @@ namespace VideoClassesService.Hubs
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task CreatePoll(string liveClassId, Poll poll)
         {
-            await _liveClassService.CreatePollAsync(liveClassId, poll);
-            await Clients.Group($"liveclass_{liveClassId}").SendAsync("NewPoll", poll);
+            var liveClass = await AuthorizeRoomAccessAsync(liveClassId, requireActiveSession: true);
+            if (!IsAdmin() && !string.Equals(liveClass.InstructorId, GetUserId(), StringComparison.Ordinal))
+                throw new HubException("Only the class instructor or admin can create polls.");
+            if (poll == null || string.IsNullOrWhiteSpace(poll.Question) || poll.Options.Count < 2)
+                throw new HubException("Poll must include a question and at least 2 options.");
+
+            await _liveClassService.CreatePollAsync(liveClass.Id, poll);
+            await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("NewPoll", poll);
         }
 
         public async Task VotePoll(string liveClassId, string pollId, string optionId)
         {
-            var userId = Context.User?.FindFirst("userId")?.Value ?? string.Empty;
-            var success = await _liveClassService.VotePollAsync(liveClassId, pollId, optionId, userId);
+            var liveClass = await AuthorizeRoomAccessAsync(liveClassId, requireActiveSession: true);
+            var userId = GetUserId()!;
+            var success = await _liveClassService.VotePollAsync(liveClass.Id, pollId, optionId, userId);
 
             if (success)
             {
-                var liveClass = await _liveClassService.GetLiveClassAsync(liveClassId);
-                var poll = liveClass?.Polls.FirstOrDefault(p => p.Id == pollId);
-                
-                await Clients.Group($"liveclass_{liveClassId}").SendAsync("PollUpdated", poll);
+                var refreshed = await _liveClassService.GetLiveClassAsync(liveClass.Id);
+                var poll = refreshed?.Polls.FirstOrDefault(p => p.Id == pollId);
+
+                await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("PollUpdated", poll);
             }
         }
 
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task ShareScreen(string liveClassId, bool isSharing)
         {
-            var userId = Context.User?.FindFirst("userId")?.Value;
-            var userName = Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value;
+            var liveClass = await AuthorizeRoomAccessAsync(liveClassId, requireActiveSession: true);
+            if (!IsAdmin() && !string.Equals(liveClass.InstructorId, GetUserId(), StringComparison.Ordinal))
+                throw new HubException("Only the class instructor or admin can share screen.");
 
-            await Clients.Group($"liveclass_{liveClassId}").SendAsync("ScreenShareUpdate", new
+            await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("ScreenShareUpdate", new
             {
-                userId,
-                userName,
+                userId = GetUserId(),
+                userName = GetUserName(),
                 isSharing,
                 timestamp = DateTime.UtcNow
             });

@@ -78,7 +78,7 @@ public class ModularArchitectureTests
     [Fact]
     public void ModuleAssemblies_MustNotIntroduceNewCrossModuleCompileDependencies()
     {
-        // Baseline: only EnrollmentService temporarily references CourseService & WalletService until Phase 5 removes it.
+        // Zero direct module-to-module compile dependencies across all 13 modules.
         var moduleNames = new[]
         {
             "AuthService", "ExamService", "QuestionBankService", "ExamAttemptService",
@@ -88,7 +88,9 @@ public class ModularArchitectureTests
         };
 
         var moduleSet = moduleNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var hostRefs = typeof(Program).Assembly.GetReferencedAssemblies();
+        var hostRefs = typeof(Program).Assembly.GetReferencedAssemblies()
+            .Concat(typeof(ExamPlatform.HostComposition.HostModuleRegistrationExtensions).Assembly.GetReferencedAssemblies())
+            .ToArray();
 
         foreach (var moduleName in moduleNames)
         {
@@ -101,14 +103,7 @@ public class ModularArchitectureTests
                 .OrderBy(n => n)
                 .ToArray();
 
-            if (string.Equals(moduleName, "EnrollmentService", StringComparison.OrdinalIgnoreCase))
-            {
-                Assert.Equal(new[] { "CourseService", "WalletService" }, peerRefs);
-            }
-            else
-            {
-                Assert.Empty(peerRefs);
-            }
+            Assert.Empty(peerRefs);
         }
     }
 }

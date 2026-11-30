@@ -30,9 +30,25 @@ namespace ProctoringService.Controllers
         public async Task<IActionResult> StartProctoring([FromBody] StartProctoringRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var userId = GetUserId() ?? string.Empty;
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            var session = await _proctoringService.StartSessionAsync(request.AttemptId, request.ExamId, userId);
+            var (success, statusCode, message, session) = await _proctoringService.TryStartSessionAsync(
+                request.AttemptId,
+                request.ExamId,
+                userId,
+                skipOwnershipCheck: IsStaff());
+
+            if (!success || session == null)
+            {
+                return statusCode switch
+                {
+                    403 => StatusCode(StatusCodes.Status403Forbidden, new { message }),
+                    404 => NotFound(new { message }),
+                    _ => BadRequest(new { message })
+                };
+            }
+
             return Ok(new { message = "Proctoring session started", session });
         }
 
@@ -40,29 +56,65 @@ namespace ProctoringService.Controllers
         [Authorize]
         public async Task<IActionResult> GetSession(string sessionId)
         {
-            var session = await _proctoringService.GetSessionAsync(sessionId);
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var session = await _proctoringService.GetSessionAsync(sessionId, userId);
             if (session == null) return NotFound(new { message = "Session not found" });
-            if (!IsStaff() && session.StudentId != GetUserId()) return Forbid();
+            if (!IsStaff() && session.StudentId != userId) return Forbid();
 
             return Ok(session);
+        }
+
+        [HttpGet("session/{sessionId}/violations")]
+        [Authorize]
+        public async Task<IActionResult> GetSessionViolations(string sessionId, [FromQuery] int page = 1, [FromQuery] int pageSize = 50)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var session = await _proctoringService.GetSessionAsync(sessionId);
+            if (session == null) return NotFound(new { message = "Session not found" });
+            if (!IsStaff() && session.StudentId != userId) return Forbid();
+
+            var (items, totalCount) = await _proctoringService.GetSessionViolationsAsync(sessionId, page, pageSize);
+            return Ok(new { items, totalCount, page = Math.Max(1, page), pageSize = Math.Clamp(pageSize, 1, 200) });
+        }
+
+        [HttpGet("session/{sessionId}/snapshots")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetSessionSnapshots(string sessionId, [FromQuery] int page = 1, [FromQuery] int pageSize = 20)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var session = await _proctoringService.GetSessionAsync(sessionId);
+            if (session == null) return NotFound(new { message = "Session not found" });
+
+            var (items, totalCount) = await _proctoringService.GetSessionSnapshotsAsync(sessionId, page, pageSize, userId);
+            return Ok(new { items, totalCount, page = Math.Max(1, page), pageSize = Math.Clamp(pageSize, 1, 100) });
         }
 
         [HttpGet("attempt/{attemptId}")]
         [Authorize]
         public async Task<IActionResult> GetSessionByAttempt(string attemptId)
         {
-            var session = await _proctoringService.GetActiveSessionByAttemptAsync(attemptId);
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var session = await _proctoringService.GetActiveSessionByAttemptAsync(attemptId, userId);
             if (session == null) return NotFound(new { message = "No active proctoring session found" });
-            if (!IsStaff() && session.StudentId != GetUserId()) return Forbid();
+            if (!IsStaff() && session.StudentId != userId) return Forbid();
 
             return Ok(session);
         }
 
         [HttpGet("exam/{examId}/sessions")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-        public async Task<IActionResult> GetExamSessions(string examId)
+        public async Task<IActionResult> GetExamSessions(string examId, [FromQuery] int page = 1, [FromQuery] int pageSize = 100)
         {
-            var sessions = await _proctoringService.GetSessionsByExamAsync(examId);
+            var userId = GetUserId();
+            var sessions = await _proctoringService.GetSessionsByExamAsync(examId, page, pageSize, userId);
             return Ok(sessions);
         }
 
@@ -71,20 +123,22 @@ namespace ProctoringService.Controllers
         public async Task<IActionResult> ReportViolation([FromBody] ReportViolationRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
             var session = await _proctoringService.GetSessionAsync(request.SessionId);
             if (session == null) return NotFound(new { message = "Session not found" });
-            if (!IsStaff() && session.StudentId != GetUserId()) return Forbid();
+            if (!IsStaff() && session.StudentId != userId) return Forbid();
 
             var violation = new Violation
             {
                 Type = request.Type,
                 Description = request.Description,
                 Severity = request.Severity,
-                Timestamp = DateTime.UtcNow,
-                SnapshotUrl = !string.IsNullOrEmpty(request.SnapshotBase64) ? Guid.NewGuid().ToString() : null
+                Timestamp = DateTime.UtcNow
             };
 
-            var success = await _proctoringService.ReportViolationAsync(request.SessionId, violation);
+            var success = await _proctoringService.ReportViolationAsync(request.SessionId, violation, request.SnapshotBase64);
             if (!success) return BadRequest(new { message = "Failed to report violation" });
 
             return Ok(new { message = "Violation reported", violation });
@@ -95,9 +149,12 @@ namespace ProctoringService.Controllers
         public async Task<IActionResult> SubmitSnapshot([FromBody] SubmitSnapshotRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
             var session = await _proctoringService.GetSessionAsync(request.SessionId);
             if (session == null) return NotFound(new { message = "Session not found" });
-            if (!IsStaff() && session.StudentId != GetUserId()) return Forbid();
+            if (!IsStaff() && session.StudentId != userId) return Forbid();
 
             var snapshot = new Snapshot
             {
@@ -107,9 +164,15 @@ namespace ProctoringService.Controllers
             };
 
             var success = await _proctoringService.SubmitSnapshotAsync(request.SessionId, snapshot);
-            if (!success) return BadRequest(new { message = "Failed to submit snapshot or snapshot exceeds size limit" });
+            if (!success) return BadRequest(new { message = "Failed to submit snapshot or invalid/oversized image" });
 
-            return Ok(new { message = "Snapshot submitted", snapshotId = snapshot.Id, analysis = snapshot.Analysis });
+            return Ok(new
+            {
+                message = "Snapshot submitted",
+                snapshotId = snapshot.Id,
+                storageUrl = snapshot.StorageUrl,
+                analysis = snapshot.Analysis
+            });
         }
 
         [HttpPost("session/{sessionId}/suspend")]
@@ -124,14 +187,46 @@ namespace ProctoringService.Controllers
         [Authorize]
         public async Task<IActionResult> EndSession(string sessionId)
         {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
             var session = await _proctoringService.GetSessionAsync(sessionId);
             if (session == null) return NotFound(new { message = "Session not found" });
-            if (!IsStaff() && session.StudentId != GetUserId()) return Forbid();
+            if (!IsStaff() && session.StudentId != userId) return Forbid();
 
             var success = await _proctoringService.EndSessionAsync(sessionId);
             if (!success) return BadRequest(new { message = "Failed to end session" });
 
             return Ok(new { message = "Proctoring session ended" });
+        }
+
+        [HttpPost("session/{sessionId}/heartbeat")]
+        [Authorize]
+        public async Task<IActionResult> RecordHeartbeat(
+            string sessionId,
+            [FromBody] ProctoringHeartbeatRequest? request = null)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var result = await _proctoringService.RecordHeartbeatAsync(
+                sessionId,
+                userId,
+                IsStaff(),
+                request?.TabFocused,
+                request?.CameraActive,
+                request?.MicActive);
+
+            if (!result.Found) return NotFound(new { message = "Session not found" });
+            if (result.Forbidden) return Forbid();
+
+            return Ok(new
+            {
+                sessionId = result.SessionId,
+                status = result.Status,
+                lastHeartbeatAt = result.LastHeartbeatAtUtc,
+                cachedInRedis = result.CachedInRedis
+            });
         }
 
         [HttpGet("health")]

@@ -1,5 +1,5 @@
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.SignalR;
 
 namespace NotificationService.Hubs
 {
@@ -16,24 +16,28 @@ namespace NotificationService.Hubs
         public override async Task OnConnectedAsync()
         {
             var userId = Context.User?.FindFirst("userId")?.Value;
-            if (!string.IsNullOrEmpty(userId))
+            if (string.IsNullOrWhiteSpace(userId))
             {
-                await Groups.AddToGroupAsync(Context.ConnectionId, $"user_{userId}");
-                _logger.LogInformation("User {UserId} connected to notification hub", userId);
+                _logger.LogWarning("Rejected NotificationHub connection {ConnectionId}: missing userId claim.", Context.ConnectionId);
+                Context.Abort();
+                return;
             }
-            
+
+            await Groups.AddToGroupAsync(Context.ConnectionId, $"user_{userId}");
+            _logger.LogInformation("User {UserId} connected to notification hub", userId);
+
             await base.OnConnectedAsync();
         }
 
         public override async Task OnDisconnectedAsync(Exception? exception)
         {
             var userId = Context.User?.FindFirst("userId")?.Value;
-            if (!string.IsNullOrEmpty(userId))
+            if (!string.IsNullOrWhiteSpace(userId))
             {
                 await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"user_{userId}");
                 _logger.LogInformation("User {UserId} disconnected from notification hub", userId);
             }
-            
+
             await base.OnDisconnectedAsync(exception);
         }
     }

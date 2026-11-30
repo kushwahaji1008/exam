@@ -9,6 +9,7 @@
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="9.0.0" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Versioning" Version="5.1.0" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Versioning.ApiExplorer" Version="5.1.0" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.StackExchangeRedis" Version="9.0.23" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="7.2.0" />
   </ItemGroup>
   <ItemGroup>
@@ -31,5 +32,6 @@
     <ProjectReference Include="..\Modules\EnrollmentService\EnrollmentService.csproj" />
     <ProjectReference Include="..\Modules\WalletService\WalletService.csproj" />
     <ProjectReference Include="..\Modules\StorageService\StorageService.csproj" />
+    <ProjectReference Include="..\Host\ExamPlatform.HostComposition\ExamPlatform.HostComposition.csproj" />
   </ItemGroup>
 </Project>

@@ -19,27 +19,54 @@ namespace AnalyticsService.Controllers
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
+        private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private bool CanAccessReport(AnalyticsReport report, string callerId) =>
+            IsAdmin() || string.Equals(report.RequestedBy, callerId, StringComparison.Ordinal);
 
         [HttpPost]
         public async Task<IActionResult> CreateReport([FromBody] CreateReportRequest req)
         {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            return Ok(await _analyticsService.CreateReportAsync(req, GetUserId() ?? "SYSTEM"));
+            return Ok(await _analyticsService.CreateReportAsync(req, userId));
         }
 
         [HttpGet]
-        public async Task<IActionResult> GetAllReports() => Ok(await _analyticsService.GetAllReportsAsync());
+        public async Task<IActionResult> GetAllReports()
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var reports = IsAdmin()
+                ? await _analyticsService.GetAllReportsAsync()
+                : await _analyticsService.GetReportsByUserAsync(userId);
+            return Ok(reports);
+        }
 
         [HttpGet("{reportId}")]
         public async Task<IActionResult> GetReport(string reportId)
         {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
             var report = await _analyticsService.GetReportByIdAsync(reportId);
-            return report != null ? Ok(report) : NotFound(new { message = "Report not found" });
+            if (report == null) return NotFound(new { message = "Report not found" });
+            if (!CanAccessReport(report, userId)) return Forbid();
+
+            return Ok(report);
         }
 
         [HttpPost("{reportId}/generate")]
         public async Task<IActionResult> GenerateReport(string reportId)
         {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var report = await _analyticsService.GetReportByIdAsync(reportId);
+            if (report == null) return NotFound(new { message = "Report not found" });
+            if (!CanAccessReport(report, userId)) return Forbid();
+
             var success = await _analyticsService.ProcessReportAsync(reportId);
             return success ? Ok(new { success = true }) : NotFound(new { message = "Report not found" });
         }
@@ -47,8 +74,12 @@ namespace AnalyticsService.Controllers
         [HttpGet("{reportId}/download")]
         public async Task<IActionResult> DownloadReport(string reportId)
         {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
             var report = await _analyticsService.GetReportByIdAsync(reportId);
             if (report == null) return NotFound(new { message = "Report not found" });
+            if (!CanAccessReport(report, userId)) return Forbid();
             if (report.Status != ReportStatus.Completed) return BadRequest(new { message = "Report not ready" });
 
             var fileBytes = await _analyticsService.BuildReportPdfBytesAsync(report);
@@ -58,6 +89,13 @@ namespace AnalyticsService.Controllers
         [HttpDelete("{reportId}")]
         public async Task<IActionResult> DeleteReport(string reportId)
         {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var report = await _analyticsService.GetReportByIdAsync(reportId);
+            if (report == null) return NotFound(new { message = "Report not found" });
+            if (!CanAccessReport(report, userId)) return Forbid();
+
             var deleted = await _analyticsService.DeleteReportAsync(reportId);
             return deleted ? Ok(new { success = true }) : NotFound(new { message = "Report not found" });
         }

@@ -13,9 +13,11 @@ namespace ExamAttemptService.Services
         private readonly MongoDbService _mongoDb;
         private readonly IAttemptExamProvider? _examProvider;
         private readonly IAttemptSubmittedHandler? _submittedHandler;
+        private readonly IAttemptReopenedHandler? _reopenedHandler;
         private readonly IDateTimeProvider _dateTimeProvider;
         private readonly IUnitOfWork? _unitOfWork;
         private readonly ILogger<AttemptManagementService>? _logger;
+        private readonly IOutboxWakeupSignal? _wakeupSignal;
 
         public AttemptManagementService(
             MongoDbService mongoDb,
@@ -23,14 +25,18 @@ namespace ExamAttemptService.Services
             IAttemptSubmittedHandler? submittedHandler = null,
             IDateTimeProvider? dateTimeProvider = null,
             IUnitOfWork? unitOfWork = null,
-            ILogger<AttemptManagementService>? logger = null)
+            ILogger<AttemptManagementService>? logger = null,
+            IAttemptReopenedHandler? reopenedHandler = null,
+            IOutboxWakeupSignal? wakeupSignal = null)
         {
             _mongoDb = mongoDb;
             _examProvider = examProvider;
             _submittedHandler = submittedHandler;
+            _reopenedHandler = reopenedHandler;
             _dateTimeProvider = dateTimeProvider ?? new SystemDateTimeProvider();
             _unitOfWork = unitOfWork;
             _logger = logger;
+            _wakeupSignal = wakeupSignal;
         }
 
         #region 1. Attempts (CRUD & Validation)
@@ -337,16 +343,40 @@ namespace ExamAttemptService.Services
                 try
                 {
                     await _submittedHandler.OnAttemptSubmittedAsync(attemptId);
+                    var processedAt = _dateTimeProvider.UtcNow;
+                    try
+                    {
+                        await _mongoDb.Database
+                            .GetCollection<ProcessedMessage>(MongoOutboxProcessor.DefaultProcessedCollection)
+                            .InsertOneAsync(new ProcessedMessage
+                            {
+                                MessageId = outbox.Id,
+                                ConsumerName = "AttemptSubmittedWorker",
+                                SourceCollection = "outbox_messages",
+                                EventType = outbox.EventType,
+                                CorrelationId = outbox.CorrelationId,
+                                ProcessedAtUtc = processedAt
+                            });
+                    }
+                    catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+                    {
+                    }
+
                     await _mongoDb.AttemptOutbox.UpdateOneAsync(
                         o => o.Id == outbox.Id,
                         Builders<OutboxMessage>.Update
                             .Set(o => o.Status, OutboxMessageStatus.Processed)
-                            .Set(o => o.ProcessedAtUtc, _dateTimeProvider.UtcNow));
+                            .Set(o => o.ProcessedAtUtc, processedAt));
                 }
                 catch (Exception ex)
                 {
                     _logger?.LogWarning(ex, "Inline post-submission evaluation failed for attempt {AttemptId}; outbox message {OutboxId} stays Pending for background retry.", attemptId, outbox.Id);
+                    _wakeupSignal?.Signal("outbox");
                 }
+            }
+            else
+            {
+                _wakeupSignal?.Signal("outbox");
             }
 
             return (true, false);
@@ -1030,12 +1060,19 @@ namespace ExamAttemptService.Services
                 .Set(a => a.SubmittedAt, null)
                 .Set(a => a.ActualEndTime, null)
                 .Set(a => a.ExpiresAt, extendedDeadline)
-                .Set(a => a.AutoSubmitted, false);
+                .Set(a => a.AutoSubmitted, false)
+                .Set(a => a.Score, null)
+                .Set(a => a.Percentage, null)
+                .Set(a => a.Result, null);
 
             var result = await _mongoDb.ExamAttempts.UpdateOneAsync(a => a.Id == attemptId, update);
             if (result.ModifiedCount > 0)
             {
                 await LogActivityEventAsync(attemptId, EventType.Resumed, "Admin reopened exam for modifications", null, attempt.ExamId, attempt.StudentId);
+                if (_reopenedHandler != null)
+                {
+                    await _reopenedHandler.OnAttemptReopenedAsync(attemptId);
+                }
                 return true;
             }
             return false;
@@ -1080,57 +1117,34 @@ namespace ExamAttemptService.Services
 
         public async Task<int> ProcessPendingOutboxAsync(CancellationToken cancellationToken = default)
         {
-            if (_submittedHandler == null) return 0;
+            var res = await ProcessOutboxDetailedAsync(25, null, cancellationToken);
+            return res.Succeeded + res.Deduplicated;
+        }
 
-            var utcNow = _dateTimeProvider.UtcNow;
-            var claimFilter = Builders<OutboxMessage>.Filter.And(
-                Builders<OutboxMessage>.Filter.Eq(o => o.Status, OutboxMessageStatus.Pending),
-                Builders<OutboxMessage>.Filter.Lte(o => o.NextAttemptAtUtc, utcNow));
-            var claimUpdate = Builders<OutboxMessage>.Update
-                .Set(o => o.Status, OutboxMessageStatus.Processing)
-                .Set(o => o.LockedUntilUtc, utcNow.AddMinutes(1));
+        public Task<OutboxProcessResult> ProcessOutboxDetailedAsync(
+            int batchSize = 25,
+            TimeSpan? baseRetryDelay = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (_submittedHandler == null)
+                return Task.FromResult(new OutboxProcessResult(0, 0, 0, 0, 0));
 
-            int processed = 0;
-            for (int i = 0; i < 25 && !cancellationToken.IsCancellationRequested; i++)
-            {
-                var msg = await _mongoDb.AttemptOutbox.FindOneAndUpdateAsync(
-                    claimFilter,
-                    claimUpdate,
-                    new FindOneAndUpdateOptions<OutboxMessage> { ReturnDocument = ReturnDocument.After },
-                    cancellationToken);
-
-                if (msg == null) break;
-
-                try
+            return MongoOutboxProcessor.ProcessBatchAsync(
+                _mongoDb.Database,
+                "outbox_messages",
+                "AttemptSubmittedWorker",
+                async (msg, ct) =>
                 {
-                    var payload = JsonSerializer.Deserialize<AttemptSubmittedIntegrationEvent>(msg.PayloadJson);
-                    if (payload != null)
-                        await _submittedHandler.OnAttemptSubmittedAsync(payload.AttemptId);
-
-                    await _mongoDb.AttemptOutbox.UpdateOneAsync(
-                        o => o.Id == msg.Id,
-                        Builders<OutboxMessage>.Update
-                            .Set(o => o.Status, OutboxMessageStatus.Processed)
-                            .Set(o => o.ProcessedAtUtc, _dateTimeProvider.UtcNow),
-                        cancellationToken: cancellationToken);
-                    processed++;
-                }
-                catch (Exception ex)
-                {
-                    var nextRetryCount = msg.RetryCount + 1;
-                    var deadLetter = nextRetryCount >= 5;
-                    await _mongoDb.AttemptOutbox.UpdateOneAsync(
-                        o => o.Id == msg.Id,
-                        Builders<OutboxMessage>.Update
-                            .Set(o => o.Status, deadLetter ? OutboxMessageStatus.DeadLettered : OutboxMessageStatus.Pending)
-                            .Set(o => o.RetryCount, nextRetryCount)
-                            .Set(o => o.NextAttemptAtUtc, _dateTimeProvider.UtcNow.AddSeconds(Math.Min(300, 10 * nextRetryCount)))
-                            .Set(o => o.LastError, ex.Message),
-                        cancellationToken: cancellationToken);
-                }
-            }
-
-            return processed;
+                    var payload = JsonSerializer.Deserialize<AttemptSubmittedIntegrationEvent>(msg.PayloadJson)
+                        ?? throw new InvalidOperationException($"Invalid AttemptSubmittedIntegrationEvent payload for {msg.Id}.");
+                    await _submittedHandler.OnAttemptSubmittedAsync(payload.AttemptId);
+                },
+                batchSize: batchSize,
+                lockSeconds: 60,
+                maxRetries: 5,
+                baseRetryDelay: baseRetryDelay,
+                logger: _logger,
+                cancellationToken: cancellationToken);
         }
 
         #endregion

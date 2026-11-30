@@ -28,7 +28,7 @@ namespace ResultService.Controllers
             if (!IsStaff() && GetUserId() != userId) return Forbid();
             var results = await _evalService.GetResultsByUserAsync(userId);
             if (!IsStaff())
-                results = results.Where(r => r.Status is ResultStatus.Published or ResultStatus.Finalized or ResultStatus.Calculated).ToList();
+                results = results.Where(r => r.Status == ResultStatus.Published).ToList();
             return Ok(results);
         }
 
@@ -47,14 +47,14 @@ namespace ResultService.Controllers
         [HttpGet("exams/{examId}/ranking")]
         public async Task<IActionResult> GetExamRanking(string examId)
         {
-            var ranks = await _evalService.GetExamLeaderboardAsync(examId, 50);
+            var ranks = await _evalService.GetExamLeaderboardAsync(examId, 50, includeUnpublished: IsStaff());
             return Ok(new { ranks });
         }
 
         [HttpGet("exams/{examId}/leaderboard")]
         public async Task<IActionResult> GetExamLeaderboard(string examId)
         {
-            var leaderboard = await _evalService.GetExamLeaderboardAsync(examId, 20);
+            var leaderboard = await _evalService.GetExamLeaderboardAsync(examId, 20, includeUnpublished: IsStaff());
             return Ok(new { leaderboard });
         }
 
@@ -64,6 +64,8 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByAttemptAsync(attemptId);
             if (result == null) return NotFound(new { message = "Result not found for this attempt" });
             if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
             return Ok(result);
         }
     }

@@ -9,10 +9,12 @@ namespace AuthService.Services
     public class RoleService
     {
         private readonly MongoDbService _mongoDb;
+        private readonly AuthSecurityStampService? _securityStampService;
 
-        public RoleService(MongoDbService mongoDb)
+        public RoleService(MongoDbService mongoDb, AuthSecurityStampService? securityStampService = null)
         {
             _mongoDb = mongoDb;
+            _securityStampService = securityStampService;
         }
 
         // ==========================================
@@ -63,6 +65,8 @@ namespace AuthService.Services
                 .Set(r => r.Description, request.Description);
 
             var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
+            if (result.MatchedCount > 0 && _securityStampService != null)
+                await _securityStampService.InvalidateRbacGenerationAsync();
             return result.MatchedCount > 0;
         }
 
@@ -100,6 +104,8 @@ namespace AuthService.Services
                 if (updates.Count == 0) return false;
 
                 var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, Builders<Role>.Update.Combine(updates));
+                if (result.MatchedCount > 0 && _securityStampService != null)
+                    await _securityStampService.InvalidateRbacGenerationAsync();
                 return result.MatchedCount > 0;
             }
             catch
@@ -136,6 +142,8 @@ namespace AuthService.Services
                 u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted,
                 update);
 
+            if (result.MatchedCount > 0 && _securityStampService != null)
+                await _securityStampService.InvalidateUserAsync(userId);
             return result.MatchedCount > 0;
         }
 
@@ -146,6 +154,8 @@ namespace AuthService.Services
                 u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted,
                 update);
 
+            if (result.ModifiedCount > 0 && _securityStampService != null)
+                await _securityStampService.InvalidateUserAsync(userId);
             return result.ModifiedCount > 0;
         }
 
@@ -185,6 +195,8 @@ namespace AuthService.Services
             // AddToSetEach ensures no duplicates are added to the PermissionIds array
             var update = Builders<Role>.Update.AddToSetEach(r => r.PermissionIds, existingPermissions);
             var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
+            if (result.ModifiedCount > 0 && _securityStampService != null)
+                await _securityStampService.InvalidateRbacGenerationAsync();
             
             return result.ModifiedCount > 0;
         }
@@ -194,6 +206,8 @@ namespace AuthService.Services
             // Pull removes the specific permissionId from the array
             var update = Builders<Role>.Update.Pull(r => r.PermissionIds, permissionId);
             var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
+            if (result.ModifiedCount > 0 && _securityStampService != null)
+                await _securityStampService.InvalidateRbacGenerationAsync();
             
             return result.ModifiedCount > 0;
         }

@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Claims;
 using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Common;
@@ -5,10 +6,13 @@ using ExamPlatform.BuildingBlocks.Messaging;
 using ExamPlatform.BuildingBlocks.Persistence;
 using ExamPlatform.BuildingBlocks.Security;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using StackExchange.Redis;
 
 namespace ExamPlatform.Tests;
 
@@ -171,5 +175,108 @@ public class BuildingBlocksUnitTests
         var opts = MongoClientFactory.ReadOptions(config);
         Assert.Equal(2000, opts.MaxConnectionPoolSize);
         Assert.Equal(1, opts.WaitQueueTimeoutSeconds);
+    }
+
+    private sealed class SampleCachePayload
+    {
+        public string Title { get; set; } = string.Empty;
+        public int Version { get; set; }
+    }
+
+    private class ThrowingRedisProxy : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_IsConnected")
+                return true;
+
+            throw new RedisConnectionException(ConnectionFailureType.UnableToConnect, "Simulated Redis outage");
+        }
+    }
+
+    [Fact]
+    public async Task ResilientRedisCache_SingleFlight_PreventsStampede_AndIsolatesCachedReferences()
+    {
+        using var mem = new MemoryCache(new MemoryCacheOptions());
+        var cache = new ResilientRedisCache(mem, NullLogger<ResilientRedisCache>.Instance, redis: null);
+        int factoryCalls = 0;
+
+        var tasks = Enumerable.Range(0, 100).Select(_ => cache.GetOrCreateAsync(
+            "exam:def:stampede-test",
+            async ct =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                await Task.Delay(25, ct);
+                return new SampleCachePayload { Title = "Stampede Safe", Version = 3 };
+            },
+            TimeSpan.FromMinutes(1)));
+
+        var results = await Task.WhenAll(tasks);
+
+        Assert.Equal(1, factoryCalls);
+        Assert.All(results, item =>
+        {
+            Assert.NotNull(item);
+            Assert.Equal("Stampede Safe", item!.Title);
+            Assert.Equal(3, item.Version);
+        });
+
+        // Mutating one returned instance must not pollute future cached reads
+        results[0]!.Title = "Mutated Caller Copy";
+        var cleanAgain = await cache.GetAsync<SampleCachePayload>("exam:def:stampede-test");
+        Assert.NotNull(cleanAgain);
+        Assert.Equal("Stampede Safe", cleanAgain!.Title);
+    }
+
+    [Fact]
+    public async Task ResilientRedisCache_DegradesGracefullyOnRedisOutage_ForCacheGenerationsAndCounters()
+    {
+        using var mem = new MemoryCache(new MemoryCacheOptions());
+        var brokenMux = DispatchProxy.Create<IConnectionMultiplexer, ThrowingRedisProxy>();
+        var cache = new ResilientRedisCache(mem, NullLogger<ResilientRedisCache>.Instance, brokenMux);
+
+        Assert.True(cache.IsRedisConfigured);
+
+        var first = await cache.GetOrCreateAsync(
+            "exam:def:fallback",
+            _ => Task.FromResult<SampleCachePayload?>(new SampleCachePayload { Title = "From Mongo Fallback", Version = 1 }),
+            TimeSpan.FromMinutes(1));
+        var second = await cache.GetAsync<SampleCachePayload>("exam:def:fallback");
+
+        Assert.Equal("From Mongo Fallback", first?.Title);
+        Assert.Equal("From Mongo Fallback", second?.Title);
+
+        var c1 = await cache.IncrementCounterAsync("auth:127.0.0.1", TimeSpan.FromMinutes(1));
+        var c2 = await cache.IncrementCounterAsync("auth:127.0.0.1", TimeSpan.FromMinutes(1));
+        Assert.Equal(1, c1);
+        Assert.Equal(2, c2);
+
+        var gen1 = await cache.GetGenerationAsync("qb");
+        var gen2 = await cache.IncrementGenerationAsync("qb");
+        Assert.True(gen2 > gen1);
+
+        var stats = cache.GetStats();
+        Assert.True(stats.RedisConfigured);
+        Assert.False(stats.RedisAvailable);
+        Assert.True(stats.RedisErrors > 0);
+        Assert.True(stats.FallbackServed > 0);
+    }
+
+    [Fact]
+    public async Task ChannelOutboxWakeupSignal_CoalescesAndIsolatesNamedChannels()
+    {
+        var signal = new ChannelOutboxWakeupSignal();
+        signal.Signal("outbox");
+        signal.Signal("jobs");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await using var outboxEnum = signal.WaitForSignalsAsync("outbox", cts.Token).GetAsyncEnumerator(cts.Token);
+        await using var jobsEnum = signal.WaitForSignalsAsync("jobs", cts.Token).GetAsyncEnumerator(cts.Token);
+
+        Assert.True(await outboxEnum.MoveNextAsync());
+        Assert.Equal("outbox", outboxEnum.Current);
+
+        Assert.True(await jobsEnum.MoveNextAsync());
+        Assert.Equal("jobs", jobsEnum.Current);
     }
 }

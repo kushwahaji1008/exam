@@ -1,54 +1,58 @@
+using ExamPlatform.BuildingBlocks.Persistence;
 using MongoDB.Driver;
 using ResultService.Models;
 
 namespace ResultService.Services
 {
-    public class MongoDbService
+    public class MongoDbService : IMongoIndexDefinitionProvider
     {
         private readonly IMongoDatabase _database;
+        private readonly ILogger<MongoDbService>? _logger;
 
-        public MongoDbService(IConfiguration configuration, IMongoClient? mongoClient = null)
+        public string ModuleName => "ResultService";
+
+        public MongoDbService(
+            IConfiguration configuration,
+            IMongoClient? mongoClient = null,
+            ILogger<MongoDbService>? logger = null)
         {
+            _logger = logger;
             var connectionString = configuration["MongoDb:ConnectionString"] ?? "mongodb://localhost:27017";
             var databaseName = configuration["MongoDb:ResultDatabase"] ?? "exam_results_db";
 
             var client = mongoClient ?? new MongoClient(connectionString);
             _database = client.GetDatabase(databaseName);
-
-            EnsureIndexesAsync().GetAwaiter().GetResult();
         }
 
-        private static async Task TryCreateIndexAsync<T>(IMongoCollection<T> collection, CreateIndexModel<T> model)
+        public async Task EnsureIndexesAsync(CancellationToken cancellationToken = default)
         {
-            try { await collection.Indexes.CreateOneAsync(model); }
-            catch (MongoCommandException ex) when (ex.Code is 85 or 86 or 11000) { }
-        }
-
-        private async Task EnsureIndexesAsync()
-        {
-            await TryCreateIndexAsync(Results, new CreateIndexModel<ExamResult>(
+            await MongoIndexHelper.EnsureIndexAsync(Results, new CreateIndexModel<ExamResult>(
                 Builders<ExamResult>.IndexKeys.Ascending(r => r.UserId),
-                new CreateIndexOptions { Name = "idx_results_userId" }));
+                new CreateIndexOptions { Name = "idx_results_userId" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(Results, new CreateIndexModel<ExamResult>(
-                Builders<ExamResult>.IndexKeys.Ascending(r => r.ExamId),
-                new CreateIndexOptions { Name = "idx_results_examId" }));
+            await MongoIndexHelper.EnsureIndexAsync(Results, new CreateIndexModel<ExamResult>(
+                Builders<ExamResult>.IndexKeys
+                    .Ascending(r => r.ExamId)
+                    .Ascending(r => r.Status)
+                    .Descending(r => r.TotalScore)
+                    .Ascending(r => r.CalculatedAt),
+                new CreateIndexOptions { Name = "idx_results_exam_status_score" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(Results, new CreateIndexModel<ExamResult>(
+            await MongoIndexHelper.EnsureIndexAsync(Results, new CreateIndexModel<ExamResult>(
                 Builders<ExamResult>.IndexKeys.Ascending(r => r.AttemptId),
-                new CreateIndexOptions { Unique = true, Name = "idx_results_attemptId" }));
+                new CreateIndexOptions { Unique = true, Name = "idx_results_attemptId" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(Certificates, new CreateIndexModel<Certificate>(
+            await MongoIndexHelper.EnsureIndexAsync(Certificates, new CreateIndexModel<Certificate>(
                 Builders<Certificate>.IndexKeys.Ascending(c => c.ResultId),
-                new CreateIndexOptions { Name = "idx_certificates_resultId" }));
+                new CreateIndexOptions { Unique = true, Name = "idx_certificates_resultId" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(Certificates, new CreateIndexModel<Certificate>(
+            await MongoIndexHelper.EnsureIndexAsync(Certificates, new CreateIndexModel<Certificate>(
                 Builders<Certificate>.IndexKeys.Ascending(c => c.VerificationCode),
-                new CreateIndexOptions { Name = "idx_certificates_code" }));
+                new CreateIndexOptions { Unique = true, Name = "idx_certificates_code" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(Certificates, new CreateIndexModel<Certificate>(
+            await MongoIndexHelper.EnsureIndexAsync(Certificates, new CreateIndexModel<Certificate>(
                 Builders<Certificate>.IndexKeys.Ascending(c => c.UserId),
-                new CreateIndexOptions { Name = "idx_certificates_userId" }));
+                new CreateIndexOptions { Name = "idx_certificates_userId" }), _logger, cancellationToken);
         }
 
         public IMongoCollection<ExamResult> Results => _database.GetCollection<ExamResult>("results");

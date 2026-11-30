@@ -1,51 +1,64 @@
+using ExamPlatform.BuildingBlocks.Persistence;
+using Microsoft.Extensions.Logging;
 using MongoDB.Driver;
 using NotificationService.Models;
 
 namespace NotificationService.Services
 {
-    public class MongoDbService
+    public class MongoDbService : IMongoIndexDefinitionProvider
     {
-        private readonly IMongoClient _client;
         private readonly IMongoDatabase _database;
-        private readonly string _authDbName;
+        private readonly ILogger<MongoDbService>? _logger;
 
-        public MongoDbService(IConfiguration configuration, IMongoClient? mongoClient = null)
+        public string ModuleName => "NotificationService";
+
+        public MongoDbService(
+            IConfiguration configuration,
+            IMongoClient? mongoClient = null,
+            ILogger<MongoDbService>? logger = null)
         {
             var connectionString = configuration["MongoDb:ConnectionString"] ?? "mongodb://localhost:27017";
             var databaseName = configuration["MongoDb:NotificationDatabase"] ?? "exam_notifications_db";
-            _authDbName = configuration["MongoDb:AuthDatabase"] ?? "exam_auth_db";
 
-            _client = mongoClient ?? new MongoClient(connectionString);
-            _database = _client.GetDatabase(databaseName);
-
-            EnsureIndexesAsync().GetAwaiter().GetResult();
+            var client = mongoClient ?? new MongoClient(connectionString);
+            _database = client.GetDatabase(databaseName);
+            _logger = logger;
         }
 
-        private static async Task TryCreateIndexAsync<T>(IMongoCollection<T> collection, CreateIndexModel<T> model)
+        public async Task EnsureIndexesAsync(CancellationToken cancellationToken = default)
         {
-            try { await collection.Indexes.CreateOneAsync(model); }
-            catch (MongoCommandException ex) when (ex.Code is 85 or 86 or 11000) { }
-        }
+            await MongoIndexHelper.EnsureIndexAsync(Notifications, new CreateIndexModel<Notification>(
+                Builders<Notification>.IndexKeys
+                    .Ascending(n => n.UserId)
+                    .Ascending(n => n.IsRead)
+                    .Descending(n => n.CreatedAt),
+                new CreateIndexOptions { Name = "idx_notifications_user_unread_ts" }), _logger, cancellationToken);
 
-        private async Task EnsureIndexesAsync()
-        {
-            await TryCreateIndexAsync(Notifications, new CreateIndexModel<Notification>(
-                Builders<Notification>.IndexKeys.Ascending(n => n.UserId).Descending(n => n.CreatedAt),
-                new CreateIndexOptions { Name = "idx_notifications_user_ts" }));
+            await MongoIndexHelper.EnsureIndexAsync(Notifications, new CreateIndexModel<Notification>(
+                Builders<Notification>.IndexKeys.Ascending(n => n.ExpiresAt),
+                new CreateIndexOptions { ExpireAfter = TimeSpan.Zero, Name = "idx_notifications_expires_ttl" }), _logger, cancellationToken);
 
-            await TryCreateIndexAsync(Notifications, new CreateIndexModel<Notification>(
-                Builders<Notification>.IndexKeys.Ascending(n => n.UserId).Ascending(n => n.IsRead),
-                new CreateIndexOptions { Name = "idx_notifications_user_unread" }));
-
-            await TryCreateIndexAsync(Preferences, new CreateIndexModel<UserNotificationPreferences>(
+            await MongoIndexHelper.EnsureIndexAsync(Preferences, new CreateIndexModel<UserNotificationPreferences>(
                 Builders<UserNotificationPreferences>.IndexKeys.Ascending(p => p.UserId),
-                new CreateIndexOptions { Name = "idx_notif_prefs_userId" }));
+                new CreateIndexOptions { Unique = true, Name = "idx_notif_prefs_userId_unique" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(Recipients, new CreateIndexModel<NotificationRecipient>(
+                Builders<NotificationRecipient>.IndexKeys.Ascending(r => r.UserId),
+                new CreateIndexOptions { Unique = true, Name = "idx_notif_recipients_userId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(Recipients, new CreateIndexModel<NotificationRecipient>(
+                Builders<NotificationRecipient>.IndexKeys.Ascending(r => r.Role).Ascending(r => r.IsDeleted),
+                new CreateIndexOptions { Name = "idx_notif_recipients_role" }), _logger, cancellationToken);
+
+            await MongoOutboxProcessor.EnsureStandardIndexesAsync(
+                _database, "notification_outbox", _logger, cancellationToken);
         }
 
+        public IMongoDatabase Database => _database;
         public IMongoCollection<Notification> Notifications => _database.GetCollection<Notification>("notifications");
         public IMongoCollection<NotificationTemplate> Templates => _database.GetCollection<NotificationTemplate>("templates");
         public IMongoCollection<UserNotificationPreferences> Preferences => _database.GetCollection<UserNotificationPreferences>("preferences");
-
-        public IMongoDatabase UsersDatabase => _client.GetDatabase(_authDbName);
+        public IMongoCollection<NotificationRecipient> Recipients => _database.GetCollection<NotificationRecipient>("notification_recipients");
+        public IMongoCollection<OutboxMessage> NotificationOutbox => _database.GetCollection<OutboxMessage>("notification_outbox");
     }
 }

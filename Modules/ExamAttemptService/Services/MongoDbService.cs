@@ -67,9 +67,8 @@ namespace ExamAttemptService.Services
                 Builders<AttemptActivityLog>.IndexKeys.Ascending(l => l.AttemptId).Descending(l => l.Timestamp),
                 new CreateIndexOptions { Name = "idx_attempt_activity_logs_attempt_ts" }), _logger, cancellationToken);
 
-            await MongoIndexHelper.EnsureIndexAsync(AttemptOutbox, new CreateIndexModel<OutboxMessage>(
-                Builders<OutboxMessage>.IndexKeys.Ascending(o => o.Status).Ascending(o => o.NextAttemptAtUtc),
-                new CreateIndexOptions { Name = "idx_attempt_outbox_pending" }), _logger, cancellationToken);
+            await MongoOutboxProcessor.EnsureStandardIndexesAsync(
+                _database, "outbox_messages", _logger, cancellationToken);
         }
 
         public IMongoDatabase Database => _database;

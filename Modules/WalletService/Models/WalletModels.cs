@@ -1,10 +1,11 @@
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 
 namespace WalletService.Models
 {
     [BsonIgnoreExtraElements]
-    public class Wallet
+    public class Wallet : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
@@ -12,27 +13,33 @@ namespace WalletService.Models
 
         public string UserId { get; set; } = string.Empty; // 9-digit Student ID
         public decimal Balance { get; set; } = 0;
-        
+
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
+
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }
 
     [BsonIgnoreExtraElements]
-    public class WalletTransaction
+    public class WalletTransaction : IOwnedResource
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = Guid.NewGuid().ToString();
 
         public string UserId { get; set; } = string.Empty;
-        
-        // IDEMPOTENCY KEY: Network retry par duplicate transaction block karne ke liye
-        public string IdempotencyKey { get; set; } = string.Empty; 
 
-        public decimal Amount { get; set; } // Hamesha positive hoga, Type batayega Debit/Credit
+        [BsonIgnore]
+        string? IOwnedResource.OwnerId => UserId;
+
+        // IDEMPOTENCY KEY (scoped per UserId): Prevents duplicate execution on retries or concurrency
+        public string IdempotencyKey { get; set; } = string.Empty;
+
+        public decimal Amount { get; set; }
         public string Type { get; set; } = string.Empty; // "CREDIT" or "DEBIT"
-        public string Description { get; set; } = string.Empty; 
-        
+        public string Description { get; set; } = string.Empty;
+
         public string ReferenceId { get; set; } = string.Empty; // CourseId, ExamId, SeriesId, or ReferralCode
         public string SourceService { get; set; } = string.Empty; // "EnrollmentService", "ExamService", "ReferralProgram"
 

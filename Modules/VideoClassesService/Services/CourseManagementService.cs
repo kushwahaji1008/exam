@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using ExamPlatform.BuildingBlocks.Security;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using VideoClassesService.Models;
@@ -134,8 +135,61 @@ namespace VideoClassesService.Services
 
         #region Lesson Management
 
+        public static void NormalizeLessonMediaUrls(Lesson lesson)
+        {
+            if (lesson.Type == LessonType.Video)
+            {
+                lesson.VideoUrl = YouTubeUrlHelper.RequireValidWatchUrl(lesson.VideoUrl, nameof(Lesson.VideoUrl));
+                lesson.VideoFileName = null;
+            }
+            else if (!string.IsNullOrWhiteSpace(lesson.VideoUrl))
+            {
+                lesson.VideoUrl = YouTubeUrlHelper.RequireValidWatchUrl(lesson.VideoUrl, nameof(Lesson.VideoUrl));
+                lesson.VideoFileName = null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(lesson.RecordingUrl))
+            {
+                lesson.RecordingUrl = YouTubeUrlHelper.RequireValidWatchUrl(lesson.RecordingUrl, nameof(Lesson.RecordingUrl));
+            }
+        }
+
+        public static Lesson RedactLockedLesson(Lesson lesson, bool hasAccess, bool allowFreePreviewUrl)
+        {
+            bool reveal = hasAccess || (allowFreePreviewUrl && lesson.IsFree);
+            if (reveal)
+                return lesson;
+
+            return new Lesson
+            {
+                Id = lesson.Id,
+                ChapterId = lesson.ChapterId,
+                Title = lesson.Title,
+                Description = lesson.Description,
+                OrderIndex = lesson.OrderIndex,
+                Type = lesson.Type,
+                VideoUrl = string.Empty,
+                VideoFileName = null,
+                DurationSeconds = lesson.DurationSeconds,
+                ThumbnailUrl = lesson.ThumbnailUrl,
+                AvailableQualities = lesson.AvailableQualities,
+                ScheduledStartTime = lesson.ScheduledStartTime,
+                ScheduledEndTime = lesson.ScheduledEndTime,
+                LiveStreamUrl = null,
+                IsLive = lesson.IsLive,
+                RecordingUrl = null,
+                Resources = new List<LessonResource>(),
+                HasQuiz = lesson.HasQuiz,
+                QuizId = lesson.QuizId,
+                CreatedAt = lesson.CreatedAt,
+                ViewCount = lesson.ViewCount,
+                IsFree = lesson.IsFree
+            };
+        }
+
         public async Task<Lesson> CreateLessonAsync(Lesson lesson)
         {
+            NormalizeLessonMediaUrls(lesson);
             lesson.CreatedAt = DateTime.UtcNow;
             await _mongoDb.Lessons.InsertOneAsync(lesson);
 
@@ -155,7 +209,9 @@ namespace VideoClassesService.Services
         {
             var existing = await GetLessonByIdAsync(lessonId);
             if (existing == null) return false;
+            NormalizeLessonMediaUrls(updatedLesson);
             updatedLesson.Id = existing.Id;
+            updatedLesson.ChapterId = existing.ChapterId;
             updatedLesson.CreatedAt = existing.CreatedAt;
             var result = await _mongoDb.Lessons.ReplaceOneAsync(l => l.Id == lessonId, updatedLesson);
             return result.MatchedCount > 0;

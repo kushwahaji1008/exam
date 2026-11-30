@@ -12,11 +12,16 @@ namespace AuthService.Services
     {
         private readonly MongoDbService _mongoDb;
         private readonly AuditService? _auditService;
+        private readonly AuthSecurityStampService? _securityStampService;
 
-        public UserService(MongoDbService mongoDb, AuditService? auditService = null)
+        public UserService(
+            MongoDbService mongoDb,
+            AuditService? auditService = null,
+            AuthSecurityStampService? securityStampService = null)
         {
             _mongoDb = mongoDb;
             _auditService = auditService;
+            _securityStampService = securityStampService;
         }
 
         // ==========================================
@@ -160,12 +165,19 @@ namespace AuthService.Services
 
             if (!request.IsActive || existing.Role != request.Role)
             {
-                update = update.Set(u => u.Sessions, new List<ActiveSession>());
+                update = update
+                    .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                    .Set(u => u.Sessions, new List<ActiveSession>());
             }
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
-            if (result.MatchedCount > 0 && _auditService != null)
-                await _auditService.LogAuditAsync(userId, "UserUpdatedByAdmin", $"Updated profile/status/role ({request.Role})");
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(userId, "UserUpdatedByAdmin", $"Updated profile/status/role ({request.Role})");
+            }
 
             return result.MatchedCount > 0;
         }
@@ -219,13 +231,20 @@ namespace AuthService.Services
                         case "isactive" when val.ValueKind == JsonValueKind.True || val.ValueKind == JsonValueKind.False:
                             var active = val.GetBoolean();
                             updates.Add(Builders<User>.Update.Set(u => u.IsActive, active));
-                            if (!active) updates.Add(Builders<User>.Update.Set(u => u.Sessions, new List<ActiveSession>()));
+                            if (!active)
+                            {
+                                updates.Add(Builders<User>.Update.Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp()));
+                                updates.Add(Builders<User>.Update.Set(u => u.Sessions, new List<ActiveSession>()));
+                            }
                             break;
                         case "isemailverified" when val.ValueKind == JsonValueKind.True || val.ValueKind == JsonValueKind.False:
                             updates.Add(Builders<User>.Update.Set(u => u.IsEmailVerified, val.GetBoolean()));
                             break;
                         case "requirespasswordreset" when val.ValueKind == JsonValueKind.True || val.ValueKind == JsonValueKind.False:
-                            updates.Add(Builders<User>.Update.Set(u => u.RequiresPasswordReset, val.GetBoolean()));
+                            var requiresReset = val.GetBoolean();
+                            updates.Add(Builders<User>.Update.Set(u => u.RequiresPasswordReset, requiresReset));
+                            if (requiresReset)
+                                updates.Add(Builders<User>.Update.Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp()));
                             break;
                     }
                 }
@@ -236,8 +255,13 @@ namespace AuthService.Services
                     u => u.UserId == userId && !u.IsDeleted,
                     Builders<User>.Update.Combine(updates));
 
-                if (result.MatchedCount > 0 && _auditService != null)
-                    await _auditService.LogAuditAsync(userId, "UserPatchedByAdmin", "Admin patched allowed user fields.");
+                if (result.MatchedCount > 0)
+                {
+                    if (_securityStampService != null)
+                        await _securityStampService.InvalidateUserAsync(userId);
+                    if (_auditService != null)
+                        await _auditService.LogAuditAsync(userId, "UserPatchedByAdmin", "Admin patched allowed user fields.");
+                }
 
                 return result.MatchedCount > 0;
             }
@@ -267,11 +291,17 @@ namespace AuthService.Services
             var update = Builders<User>.Update
                 .Set(u => u.IsDeleted, true)
                 .Set(u => u.IsActive, false)
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
                 .Set(u => u.Sessions, new List<ActiveSession>());
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
-            if (result.ModifiedCount > 0 && _auditService != null)
-                await _auditService.LogAuditAsync(userId, "UserDeleted", "Account soft-deleted by admin.");
+            if (result.ModifiedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(userId, "UserDeleted", "Account soft-deleted by admin.");
+            }
 
             return result.ModifiedCount > 0;
         }
@@ -285,12 +315,19 @@ namespace AuthService.Services
             var update = Builders<User>.Update.Set(u => u.IsActive, isActive);
             if (!isActive)
             {
-                update = update.Set(u => u.Sessions, new List<ActiveSession>());
+                update = update
+                    .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                    .Set(u => u.Sessions, new List<ActiveSession>());
             }
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
-            if (result.MatchedCount > 0 && _auditService != null)
-                await _auditService.LogAuditAsync(userId, isActive ? "UserActivated" : "UserDeactivated", $"Account active state set to {isActive}");
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(userId, isActive ? "UserActivated" : "UserDeactivated", $"Account active state set to {isActive}");
+            }
 
             return result.MatchedCount > 0;
         }
@@ -304,6 +341,7 @@ namespace AuthService.Services
             if (isLocked)
             {
                 update = update.Set(u => u.LockoutEnd, DateTime.UtcNow.AddYears(100))
+                               .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
                                .Set(u => u.Sessions, new List<ActiveSession>());
             }
             else
@@ -312,8 +350,13 @@ namespace AuthService.Services
             }
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
-            if (result.MatchedCount > 0 && _auditService != null)
-                await _auditService.LogSecurityEventAsync(userId, isLocked ? "AccountLockedByAdmin" : "AccountUnlockedByAdmin", isLocked ? "Warning" : "Info", $"Admin set lock={isLocked}");
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogSecurityEventAsync(userId, isLocked ? "AccountLockedByAdmin" : "AccountUnlockedByAdmin", isLocked ? "Warning" : "Info", $"Admin set lock={isLocked}");
+            }
 
             return result.MatchedCount > 0;
         }
@@ -326,11 +369,17 @@ namespace AuthService.Services
         {
             var update = Builders<User>.Update
                 .Set(u => u.RequiresPasswordReset, true)
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
                 .Set(u => u.Sessions, new List<ActiveSession>());
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
-            if (result.MatchedCount > 0 && _auditService != null)
-                await _auditService.LogSecurityEventAsync(userId, "ForcePasswordReset", "Warning", "Admin forced password reset and terminated active sessions.");
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogSecurityEventAsync(userId, "ForcePasswordReset", "Warning", "Admin forced password reset and terminated active sessions.");
+            }
 
             return result.MatchedCount > 0;
         }
@@ -366,10 +415,17 @@ namespace AuthService.Services
 
         public async Task<bool> RevokeAllUserSessionsAsync(string userId)
         {
-            var update = Builders<User>.Update.Set(u => u.Sessions, new List<ActiveSession>());
+            var update = Builders<User>.Update
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                .Set(u => u.Sessions, new List<ActiveSession>());
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
-            if (result.MatchedCount > 0 && _auditService != null)
-                await _auditService.LogSecurityEventAsync(userId, "AllSessionsRevokedByAdmin", "Info", "Admin revoked all sessions.");
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogSecurityEventAsync(userId, "AllSessionsRevokedByAdmin", "Info", "Admin revoked all sessions.");
+            }
 
             return result.MatchedCount > 0;
         }

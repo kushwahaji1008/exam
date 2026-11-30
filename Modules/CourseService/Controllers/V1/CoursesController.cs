@@ -1,8 +1,11 @@
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Authorization;
-using CourseService.Models.V1;
-using CourseService.Services;
 using System.Security.Claims;
+using CourseService.Domain;
+using CourseService.Models.V1;
+using CourseService.Security;
+using CourseService.Services;
+using ExamPlatform.BuildingBlocks.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 
 namespace CourseService.Controllers.V1
 {
@@ -25,10 +28,49 @@ namespace CourseService.Controllers.V1
             _mediaSigner = mediaSigner;
         }
 
-        private string? GetCurrentUserId() => User.FindFirst("userId")?.Value;
+        private string? GetCurrentUserId() => CourseAuthorizationHelper.GetUserId(User);
         private string? GetCurrentUserRole() =>
             User.FindAll(ClaimTypes.Role).Select(c => c.Value).FirstOrDefault(v => !int.TryParse(v, out _))
             ?? User.FindFirst(ClaimTypes.Role)?.Value;
+
+        private async Task<bool> HasCourseAccessAsync(Course course, string? userId)
+        {
+            if (string.IsNullOrEmpty(userId)) return false;
+
+            if (CourseAuthorizationHelper.CanManageCourse(course, User))
+                return true;
+
+            if (course.Status == CourseStatus.Published && course.GetEffectivePrice() <= 0m)
+                return true;
+
+            return _enrollmentLookup != null && await _enrollmentLookup.IsUserEnrolledAsync(userId, course.CourseId);
+        }
+
+        private async Task<List<Course>> SanitizeCoursesForViewerAsync(IEnumerable<Course> courses)
+        {
+            var userId = GetCurrentUserId();
+            var enrolledIds = (!string.IsNullOrEmpty(userId) && _enrollmentLookup != null)
+                ? await _enrollmentLookup.GetEnrolledCourseIdsAsync(userId)
+                : new List<string>();
+            var enrolledSet = enrolledIds.ToHashSet(StringComparer.Ordinal);
+            bool includePreviewUrls = !string.IsNullOrEmpty(userId);
+
+            var visible = new List<Course>();
+            foreach (var course in courses)
+            {
+                bool canManage = CourseAuthorizationHelper.CanManageCourse(course, User);
+                bool isEnrolled = enrolledSet.Contains(course.CourseId);
+                if (course.Status != CourseStatus.Published && !canManage && !isEnrolled)
+                    continue;
+
+                bool hasFullAccess = canManage ||
+                                     isEnrolled ||
+                                     (!string.IsNullOrEmpty(userId) && course.Status == CourseStatus.Published && course.GetEffectivePrice() <= 0m);
+                visible.Add(CourseDomainRules.CreateSanitizedCourseView(course, hasFullAccess, includePreviewUrls));
+            }
+
+            return visible;
+        }
 
         // ==========================================
         // 1. CORE CRUD & LIFECYCLE
@@ -38,7 +80,7 @@ namespace CourseService.Controllers.V1
         public async Task<IActionResult> GetAllCourses()
         {
             var courses = await _courseService.GetAllCoursesAsync();
-            return Ok(courses);
+            return Ok(await SanitizeCoursesForViewerAsync(courses));
         }
 
         [HttpPost]
@@ -47,6 +89,8 @@ namespace CourseService.Controllers.V1
         {
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            if (request.DiscountCoursePrice > request.CoursePrice)
+                return BadRequest(new { message = "Discount course price cannot exceed course price." });
 
             var course = await _courseService.CreateCourseAsync(request, userId);
             return CreatedAtAction(nameof(GetCourseById), new { courseId = course.CourseId }, course);
@@ -59,54 +103,15 @@ namespace CourseService.Controllers.V1
             if (course == null) return NotFound();
 
             var userId = GetCurrentUserId();
-            var role = GetCurrentUserRole();
-            bool hasCourseAccess = false;
-            if (!string.IsNullOrEmpty(userId))
-            {
-                bool isStaff = role is "Teacher" or "Admin" or "SuperAdmin" ||
-                               course.CreatedBy == userId ||
-                               course.InstructorIds.Contains(userId);
-                hasCourseAccess = isStaff ||
-                                  course.CoursePrice == 0 ||
-                                  (_enrollmentLookup != null && await _enrollmentLookup.IsUserEnrolledAsync(userId, courseId));
-            }
+            bool hasCourseAccess = await HasCourseAccessAsync(course, userId);
 
-            // Redact protected ContentUrl values for unauthorized visitors so media cannot be scraped directly.
-            var safeSections = course.Sections.Select(s => new CourseSection
-            {
-                Id = s.Id,
-                Title = s.Title,
-                OrderIndex = s.OrderIndex,
-                Items = s.Items.Select(i => new CurriculumItem
-                {
-                    Id = i.Id,
-                    Title = i.Title,
-                    Type = i.Type,
-                    ContentUrl = (hasCourseAccess || (!string.IsNullOrEmpty(userId) && i.IsFreePreview)) ? i.ContentUrl : string.Empty,
-                    OrderIndex = i.OrderIndex,
-                    IsFreePreview = i.IsFreePreview,
-                    DurationSeconds = i.DurationSeconds
-                }).ToList()
-            }).ToList();
+            if (course.Status != CourseStatus.Published && !hasCourseAccess)
+                return NotFound();
 
-            return Ok(new Course
-            {
-                Id = course.Id,
-                CourseId = course.CourseId,
-                Title = course.Title,
-                Description = course.Description,
-                ThumbnailUrl = course.ThumbnailUrl,
-                Status = course.Status,
-                Level = course.Level,
-                CoursePrice = course.CoursePrice,
-                DiscountCoursePrice = course.DiscountCoursePrice,
-                EnrollmentCount = course.EnrollmentCount,
-                CreatedBy = course.CreatedBy,
-                InstructorIds = course.InstructorIds,
-                CreatedAt = course.CreatedAt,
-                UpdatedAt = course.UpdatedAt,
-                Sections = safeSections
-            });
+            return Ok(CourseDomainRules.CreateSanitizedCourseView(
+                course,
+                hasCourseAccess,
+                includeFreePreviewUrls: !string.IsNullOrEmpty(userId)));
         }
 
         [HttpPost("{courseId}/items/{itemId}/media-access")]
@@ -122,14 +127,8 @@ namespace CourseService.Controllers.V1
             var item = course.Sections.SelectMany(s => s.Items).FirstOrDefault(i => i.Id == itemId);
             if (item == null) return NotFound(new { message = "Curriculum item not found." });
 
-            var role = GetCurrentUserRole();
-            bool isStaff = role is "Teacher" or "Admin" or "SuperAdmin" ||
-                           course.CreatedBy == userId ||
-                           course.InstructorIds.Contains(userId);
-            bool hasAccess = isStaff ||
-                             item.IsFreePreview ||
-                             course.CoursePrice == 0 ||
-                             (_enrollmentLookup != null && await _enrollmentLookup.IsUserEnrolledAsync(userId, courseId));
+            bool hasAccess = await HasCourseAccessAsync(course, userId) ||
+                             (course.Status == CourseStatus.Published && item.IsFreePreview);
 
             if (!hasAccess)
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Enroll in this course to open this material on the platform." });
@@ -137,20 +136,44 @@ namespace CourseService.Controllers.V1
             if (string.IsNullOrWhiteSpace(item.ContentUrl))
                 return NotFound(new { message = "No media content is attached to this item." });
 
+            var identityLabel = User.FindFirst(ClaimTypes.Email)?.Value
+                ?? User.FindFirst(ClaimTypes.Name)?.Value
+                ?? userId;
+
+            if (item.Type == CurriculumType.Video)
+            {
+                if (!YouTubeUrlHelper.TryBuildEmbedUrl(item.ContentUrl, out var embedUrl))
+                {
+                    return BadRequest(new
+                    {
+                        message = "Video lessons must use a valid YouTube URL. Direct video hosting is disabled."
+                    });
+                }
+
+                return Ok(new
+                {
+                    streamUrl = embedUrl,
+                    isLocalHosted = false,
+                    provider = "youtube",
+                    itemType = item.Type,
+                    title = item.Title,
+                    durationSeconds = item.DurationSeconds,
+                    watermarkText = $"{identityLabel} · ID:{userId}",
+                    expiresAt = DateTime.UtcNow.AddMinutes(15)
+                });
+            }
+
             bool isLocal = _mediaSigner?.IsLocalPlatformMedia(item.ContentUrl)
                 ?? item.ContentUrl.StartsWith("/api/v1/files/download/", StringComparison.OrdinalIgnoreCase);
             string streamUrl = _mediaSigner != null
                 ? _mediaSigner.SignMediaUrl(item.ContentUrl, userId)
                 : item.ContentUrl;
 
-            var identityLabel = User.FindFirst(ClaimTypes.Email)?.Value
-                ?? User.FindFirst(ClaimTypes.Name)?.Value
-                ?? userId;
-
             return Ok(new
             {
                 streamUrl,
                 isLocalHosted = isLocal,
+                provider = isLocal ? "platform-local" : "external",
                 itemType = item.Type,
                 title = item.Title,
                 durationSeconds = item.DurationSeconds,
@@ -163,8 +186,12 @@ namespace CourseService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateCourse(string courseId, [FromBody] object request)
         {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found" });
+            if (!CourseAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+
             var success = await _courseService.PatchCourseAsync(courseId, request);
-            return success ? Ok(new { message = "Course updated" }) : BadRequest(new { message = "Course not found or invalid update payload" });
+            return success ? Ok(new { message = "Course updated" }) : BadRequest(new { message = "Invalid update payload or concurrent modification detected" });
         }
 
         [HttpDelete("{courseId}")]
@@ -179,6 +206,10 @@ namespace CourseService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PublishCourse(string courseId)
         {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found" });
+            if (!CourseAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+
             var success = await _courseService.ChangeCourseStatusAsync(courseId, CourseStatus.Published);
             return success ? Ok(new { message = "Course published" }) : NotFound(new { message = "Course not found" });
         }
@@ -187,6 +218,10 @@ namespace CourseService.Controllers.V1
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UnpublishCourse(string courseId)
         {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found" });
+            if (!CourseAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+
             var success = await _courseService.ChangeCourseStatusAsync(courseId, CourseStatus.Draft);
             return success ? Ok(new { message = "Course unpublished" }) : NotFound(new { message = "Course not found" });
         }
@@ -199,14 +234,14 @@ namespace CourseService.Controllers.V1
         public async Task<IActionResult> GetFeaturedCourses([FromQuery] int limit = 10)
         {
             var courses = await _courseService.GetFeaturedCoursesAsync(limit);
-            return Ok(new { courses });
+            return Ok(new { courses = await SanitizeCoursesForViewerAsync(courses) });
         }
 
         [HttpGet("popular")]
         public async Task<IActionResult> GetPopularCourses([FromQuery] int limit = 10)
         {
             var courses = await _courseService.GetPopularCoursesAsync(limit);
-            return Ok(new { courses });
+            return Ok(new { courses = await SanitizeCoursesForViewerAsync(courses) });
         }
 
         [HttpGet("recommended")]
@@ -218,7 +253,7 @@ namespace CourseService.Controllers.V1
                 : new List<string>();
 
             var courses = await _courseService.GetRecommendedCoursesAsync(enrolledIds, limit);
-            return Ok(new { courses });
+            return Ok(new { courses = await SanitizeCoursesForViewerAsync(courses) });
         }
 
         [HttpGet("search")]
@@ -229,7 +264,14 @@ namespace CourseService.Controllers.V1
             [FromQuery] int pageSize = 20)
         {
             var (results, total) = await _courseService.SearchCoursesAsync(query, level, page, pageSize);
-            return Ok(new { results, total, page = Math.Max(1, page), pageSize = Math.Clamp(pageSize, 1, 100), query });
+            return Ok(new
+            {
+                results = await SanitizeCoursesForViewerAsync(results),
+                total,
+                page = Math.Max(1, page),
+                pageSize = Math.Clamp(pageSize, 1, 100),
+                query
+            });
         }
 
         // ==========================================
@@ -241,6 +283,11 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
+
+            var userId = GetCurrentUserId();
+            bool hasCourseAccess = await HasCourseAccessAsync(course, userId);
+            if (course.Status != CourseStatus.Published && !hasCourseAccess)
+                return NotFound(new { message = "Course not found" });
 
             var totalItems = course.Sections.Sum(s => s.Items.Count);
             var totalDurationSeconds = course.Sections.SelectMany(s => s.Items).Sum(i => i.DurationSeconds);
@@ -287,9 +334,7 @@ namespace CourseService.Controllers.V1
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
 
-            var role = GetCurrentUserRole();
-            bool isStaff = role is "Admin" or "SuperAdmin" || course.CreatedBy == userId || course.InstructorIds.Contains(userId);
-            bool isEnrolled = isStaff || (_enrollmentLookup != null && await _enrollmentLookup.IsUserEnrolledAsync(userId, courseId));
+            bool isEnrolled = await HasCourseAccessAsync(course, userId);
 
             var orderedItems = course.Sections
                 .OrderBy(s => s.OrderIndex)
@@ -319,13 +364,7 @@ namespace CourseService.Controllers.V1
             if (course == null) return NotFound(new { message = "Course not found" });
 
             var role = GetCurrentUserRole();
-            bool isAdminOrInstructor = role is "Admin" or "SuperAdmin" ||
-                                       course.CreatedBy == userId ||
-                                       course.InstructorIds.Contains(userId);
-
-            bool hasAccess = isAdminOrInstructor ||
-                             course.CoursePrice == 0 ||
-                             (_enrollmentLookup != null && await _enrollmentLookup.IsUserEnrolledAsync(userId, courseId));
+            bool hasAccess = await HasCourseAccessAsync(course, userId);
 
             return Ok(new { hasAccess, role = role ?? "Student" });
         }
@@ -340,10 +379,9 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
+            if (!CourseAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
 
-            var effectivePrice = course.DiscountCoursePrice > 0 && course.DiscountCoursePrice < course.CoursePrice
-                ? course.DiscountCoursePrice
-                : course.CoursePrice;
+            var effectivePrice = course.GetEffectivePrice();
 
             return Ok(new
             {

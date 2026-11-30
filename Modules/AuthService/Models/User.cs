@@ -96,6 +96,9 @@ namespace AuthService.Models
 
         // Sessions Management (Replaces single RefreshToken fields for multi-device support)
         public List<ActiveSession> Sessions { get; set; } = new();
+
+        // Security stamp rotated on privilege/credential/revocation mutations
+        public string SecurityStamp { get; set; } = string.Empty;
     }
 
     public class ActiveSession

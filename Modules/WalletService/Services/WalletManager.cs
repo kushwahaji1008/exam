@@ -1,47 +1,67 @@
+using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Persistence;
 using MongoDB.Driver;
+using WalletService.Domain;
 using WalletService.Models;
 
 namespace WalletService.Services
 {
-    public interface IWalletReferralService
-    {
-        Task<(string ReferralCode, bool CanApplyReferralCode, string? ReferredByCode, bool ReferralRewarded)> GetReferralStatusAsync(string userId);
-        Task<(bool Success, string Message, string? AppliedCode)> ApplyReferralCodeAsync(string userId, string referralCode);
-    }
-
     public class WalletManager
     {
         public const decimal ReferralRewardCoins = 100m;
 
+        private readonly IMongoDatabase _database;
         private readonly IMongoCollection<Wallet> _wallets;
         private readonly IMongoCollection<WalletTransaction> _transactions;
         private readonly IMongoCollection<ReferralRecord> _referrals;
+        private readonly IMongoCollection<OutboxMessage> _outbox;
+        private readonly IUnitOfWork? _unitOfWork;
+        private readonly ILogger<WalletManager>? _logger;
+        private readonly IOutboxWakeupSignal? _wakeupSignal;
+        private readonly IEventPublisher? _eventPublisher;
 
-        public WalletManager(MongoDbService mongoDb)
+        public WalletManager(
+            MongoDbService mongoDb,
+            IUnitOfWork? unitOfWork = null,
+            ILogger<WalletManager>? logger = null,
+            IOutboxWakeupSignal? wakeupSignal = null,
+            IEventPublisher? eventPublisher = null)
         {
+            _database = mongoDb.Database;
             _wallets = mongoDb.Wallets;
             _transactions = mongoDb.WalletTransactions;
             _referrals = mongoDb.Referrals;
+            _outbox = mongoDb.WalletOutbox;
+            _unitOfWork = unitOfWork;
+            _logger = logger;
+            _wakeupSignal = wakeupSignal;
+            _eventPublisher = eventPublisher;
         }
 
         public async Task<Wallet> GetBalanceAsync(string userId)
         {
-            var filter = Builders<Wallet>.Filter.Eq(w => w.UserId, userId);
-            var update = Builders<Wallet>.Update
-                .SetOnInsert(w => w.Id, Guid.NewGuid().ToString())
-                .SetOnInsert(w => w.UserId, userId)
-                .SetOnInsert(w => w.Balance, 0m)
-                .SetOnInsert(w => w.CreatedAt, DateTime.UtcNow)
-                .SetOnInsert(w => w.UpdatedAt, DateTime.UtcNow);
+            var existing = await _wallets.Find(w => w.UserId == userId).FirstOrDefaultAsync();
+            if (existing != null) return existing;
 
-            return await _wallets.FindOneAndUpdateAsync(
-                filter,
-                update,
-                new FindOneAndUpdateOptions<Wallet>
-                {
-                    IsUpsert = true,
-                    ReturnDocument = ReturnDocument.After
-                });
+            var now = DateTime.UtcNow;
+            var created = new Wallet
+            {
+                UserId = userId,
+                Balance = 0m,
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+
+            try
+            {
+                await _wallets.InsertOneAsync(created);
+                return created;
+            }
+            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+            {
+                return await _wallets.Find(w => w.UserId == userId).FirstAsync();
+            }
         }
 
         public async Task<(List<WalletTransaction> Items, long Total)> GetTransactionsAsync(
@@ -72,10 +92,41 @@ namespace WalletService.Services
             return (items, total);
         }
 
+        private async Task<TResult> ExecuteWithOptionalTransactionAsync<TResult>(
+            Func<IClientSessionHandle?, CancellationToken, Task<TResult>> action,
+            CancellationToken cancellationToken = default)
+        {
+            var activeSession = MongoUnitOfWork.CurrentSession;
+            if (activeSession != null)
+            {
+                return await action(activeSession, cancellationToken);
+            }
+
+            if (_unitOfWork != null)
+            {
+                try
+                {
+                    return await _unitOfWork.ExecuteInTransactionAsync(
+                        async ct => await action(MongoUnitOfWork.CurrentSession, ct),
+                        cancellationToken);
+                }
+                catch (Exception ex) when (IsUnsupportedTransactionTopology(ex))
+                {
+                    _logger?.LogDebug(ex, "MongoDB standalone topology detected; executing WalletManager without replica-set session.");
+                }
+            }
+
+            return await action(null, cancellationToken);
+        }
+
+        private static bool IsUnsupportedTransactionTopology(Exception ex) =>
+            ex is NotSupportedException ||
+            ex.Message.Contains("Transaction numbers are only allowed on a replica set", StringComparison.OrdinalIgnoreCase);
+
         // ==========================================
-        // DEBIT LOGIC (Strict Amount Validation + Idempotency-First + Atomic)
+        // DEBIT LOGIC (ACID Transaction + Conditional Balance Check + Ledger + Outbox)
         // ==========================================
-        public async Task<(bool Success, string Message)> DebitAsync(
+        public Task<(bool Success, string Message)> DebitAsync(
             string userId,
             decimal amount,
             string idempotencyKey,
@@ -83,63 +134,116 @@ namespace WalletService.Services
             string sourceService,
             string? description = null)
         {
-            if (string.IsNullOrWhiteSpace(userId)) return (false, "User ID is required.");
-            if (amount < 0) return (false, "Debit amount cannot be negative.");
-            if (amount == 0) return (true, "No payment required.");
-            if (string.IsNullOrWhiteSpace(idempotencyKey)) return (false, "Idempotency key is required.");
+            if (string.IsNullOrWhiteSpace(userId)) return Task.FromResult((false, "User ID is required."));
+            var rounded = WalletDomainRules.RoundCoins(amount);
+            if (rounded < 0) return Task.FromResult((false, "Debit amount cannot be negative."));
+            if (rounded == 0) return Task.FromResult((true, "No payment required."));
+            if (string.IsNullOrWhiteSpace(idempotencyKey)) return Task.FromResult((false, "Idempotency key is required."));
 
-            // Claim idempotency key FIRST to eliminate concurrent double-spend races
-            var txn = new WalletTransaction
+            var cleanDesc = string.IsNullOrWhiteSpace(description)
+                ? $"Paid for {referenceId} via {sourceService}"
+                : description.Trim();
+
+            return ExecuteWithOptionalTransactionAsync(async (session, ct) =>
             {
-                UserId = userId,
-                IdempotencyKey = idempotencyKey,
-                Amount = amount,
-                Type = "DEBIT",
-                ReferenceId = referenceId,
-                SourceService = sourceService,
-                Description = string.IsNullOrWhiteSpace(description)
-                    ? $"Paid for {referenceId} via {sourceService}"
-                    : description.Trim(),
-                Timestamp = DateTime.UtcNow
-            };
+                var existingTxn = session != null
+                    ? await _transactions.Find(session, t => t.UserId == userId && t.IdempotencyKey == idempotencyKey).FirstOrDefaultAsync(ct)
+                    : await _transactions.Find(t => t.UserId == userId && t.IdempotencyKey == idempotencyKey).FirstOrDefaultAsync(ct);
 
-            try
-            {
-                await _transactions.InsertOneAsync(txn);
-            }
-            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
-            {
-                return (true, "Transaction already processed successfully.");
-            }
+                if (existingTxn != null)
+                {
+                    if (string.Equals(existingTxn.Type, "DEBIT", StringComparison.OrdinalIgnoreCase) &&
+                        existingTxn.Amount == rounded)
+                    {
+                        return (true, "Transaction already processed successfully.");
+                    }
+                    return (false, "Idempotency key conflict with a different transaction.");
+                }
 
-            // Atomic balance check & deduction
-            var filter = Builders<Wallet>.Filter.And(
-                Builders<Wallet>.Filter.Eq(w => w.UserId, userId),
-                Builders<Wallet>.Filter.Gte(w => w.Balance, amount)
-            );
+                var now = DateTime.UtcNow;
+                var filter = Builders<Wallet>.Filter.And(
+                    Builders<Wallet>.Filter.Eq(w => w.UserId, userId),
+                    Builders<Wallet>.Filter.Gte(w => w.Balance, rounded));
+                var update = Builders<Wallet>.Update
+                    .Inc(w => w.Balance, -rounded)
+                    .Set(w => w.UpdatedAt, now);
 
-            var update = Builders<Wallet>.Update
-                .Inc(w => w.Balance, -amount)
-                .Set(w => w.UpdatedAt, DateTime.UtcNow);
+                var updated = session != null
+                    ? await _wallets.FindOneAndUpdateAsync(
+                        session,
+                        filter,
+                        update,
+                        new FindOneAndUpdateOptions<Wallet> { ReturnDocument = ReturnDocument.After },
+                        ct)
+                    : await _wallets.FindOneAndUpdateAsync(
+                        filter,
+                        update,
+                        new FindOneAndUpdateOptions<Wallet> { ReturnDocument = ReturnDocument.After },
+                        ct);
 
-            var result = await _wallets.FindOneAndUpdateAsync(
-                filter,
-                update,
-                new FindOneAndUpdateOptions<Wallet> { ReturnDocument = ReturnDocument.After });
+                if (updated == null)
+                {
+                    var exists = session != null
+                        ? await _wallets.Find(session, w => w.UserId == userId).AnyAsync(ct)
+                        : await _wallets.Find(w => w.UserId == userId).AnyAsync(ct);
+                    return exists
+                        ? (false, "Insufficient coin balance. Earn 100 coins per referral or top up your wallet.")
+                        : (false, "Wallet has 0 coins. Earn 100 coins per referral before purchasing.");
+                }
 
-            if (result == null)
-            {
-                // Compensate: release idempotency lock so user can retry after topping up
-                await _transactions.DeleteOneAsync(t => t.Id == txn.Id);
-                var exists = await _wallets.Find(w => w.UserId == userId).AnyAsync();
-                return exists ? (false, "Insufficient coin balance. Earn 100 coins per referral or top up your wallet.") : (false, "Wallet has 0 coins. Earn 100 coins per referral before purchasing.");
-            }
+                var txn = new WalletTransaction
+                {
+                    UserId = userId,
+                    IdempotencyKey = idempotencyKey,
+                    Amount = rounded,
+                    Type = "DEBIT",
+                    ReferenceId = referenceId,
+                    SourceService = sourceService,
+                    Description = cleanDesc,
+                    Timestamp = now
+                };
 
-            return (true, "Payment successful.");
+                var outboxMsg = new OutboxMessage
+                {
+                    EventType = nameof(WalletDebitedIntegrationEvent),
+                    PayloadJson = JsonSerializer.Serialize(new WalletDebitedIntegrationEvent(
+                        userId, rounded, referenceId, sourceService, idempotencyKey, now)),
+                    IdempotencyKey = $"WALLET_OUTBOX_DEBIT_{userId}_{idempotencyKey}",
+                    Status = OutboxMessageStatus.Pending,
+                    NextAttemptAtUtc = now,
+                    OccurredOnUtc = now
+                };
+
+                if (session != null)
+                {
+                    await _transactions.InsertOneAsync(session, txn, cancellationToken: ct);
+                    await _outbox.InsertOneAsync(session, outboxMsg, cancellationToken: ct);
+                }
+                else
+                {
+                    try
+                    {
+                        await _transactions.InsertOneAsync(txn, cancellationToken: ct);
+                        await _outbox.InsertOneAsync(outboxMsg, cancellationToken: ct);
+                    }
+                    catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+                    {
+                        // Compensate standalone debit increment cleanly if concurrent duplicate won
+                        await _wallets.UpdateOneAsync(
+                            w => w.UserId == userId,
+                            Builders<Wallet>.Update.Inc(w => w.Balance, rounded).Set(w => w.UpdatedAt, DateTime.UtcNow),
+                            cancellationToken: ct);
+                        return (true, "Transaction already processed successfully.");
+                    }
+                }
+
+                _wakeupSignal?.Signal("outbox");
+                return (true, "Payment successful.");
+            });
         }
 
         // ==========================================
-        // CREDIT LOGIC (Validation + Idempotency-First + Atomic)
+        // CREDIT LOGIC (ACID Transaction + Upsert-Safe + Idempotent)
         // ==========================================
         public async Task<(bool Success, string Message)> CreditAsync(
             string userId,
@@ -150,42 +254,98 @@ namespace WalletService.Services
             string sourceService = "InternalSystem")
         {
             if (string.IsNullOrWhiteSpace(userId)) return (false, "User ID is required.");
-            if (amount <= 0) return (false, "Credit amount must be greater than zero.");
+            var rounded = WalletDomainRules.RoundCoins(amount);
+            if (rounded <= 0) return (false, "Credit amount must be greater than zero.");
             if (string.IsNullOrWhiteSpace(idempotencyKey)) return (false, "Idempotency key is required.");
 
-            var txn = new WalletTransaction
+            if (MongoUnitOfWork.CurrentSession == null)
             {
-                UserId = userId,
-                IdempotencyKey = idempotencyKey,
-                Amount = amount,
-                Type = "CREDIT",
-                ReferenceId = referenceId,
-                SourceService = sourceService,
-                Description = description,
-                Timestamp = DateTime.UtcNow
-            };
-
-            try
-            {
-                await _transactions.InsertOneAsync(txn);
+                await GetBalanceAsync(userId);
             }
-            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+
+            return await ExecuteWithOptionalTransactionAsync((session, ct) =>
+                CreditInternalAsync(session, userId, rounded, idempotencyKey, referenceId, description, sourceService, ct));
+        }
+
+        private async Task<(bool Success, string Message)> CreditInternalAsync(
+            IClientSessionHandle? session,
+            string userId,
+            decimal roundedAmount,
+            string idempotencyKey,
+            string referenceId,
+            string description,
+            string sourceService,
+            CancellationToken ct)
+        {
+            var existingTxn = session != null
+                ? await _transactions.Find(session, t => t.UserId == userId && t.IdempotencyKey == idempotencyKey).FirstOrDefaultAsync(ct)
+                : await _transactions.Find(t => t.UserId == userId && t.IdempotencyKey == idempotencyKey).FirstOrDefaultAsync(ct);
+
+            if (existingTxn != null)
             {
                 return (true, "Transaction already processed.");
             }
 
-            await GetBalanceAsync(userId); // Ensure wallet exists atomically
+            var now = DateTime.UtcNow;
+            var txn = new WalletTransaction
+            {
+                UserId = userId,
+                IdempotencyKey = idempotencyKey,
+                Amount = roundedAmount,
+                Type = "CREDIT",
+                ReferenceId = referenceId,
+                SourceService = sourceService,
+                Description = description,
+                Timestamp = now
+            };
 
-            var update = Builders<Wallet>.Update
-                .Inc(w => w.Balance, amount)
-                .Set(w => w.UpdatedAt, DateTime.UtcNow);
+            if (session != null)
+            {
+                await _transactions.InsertOneAsync(session, txn, cancellationToken: ct);
 
-            await _wallets.UpdateOneAsync(w => w.UserId == userId, update);
+                var wallet = await _wallets.Find(session, w => w.UserId == userId).FirstOrDefaultAsync(ct);
+                if (wallet == null)
+                {
+                    await _wallets.InsertOneAsync(session, new Wallet
+                    {
+                        UserId = userId,
+                        Balance = roundedAmount,
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    }, cancellationToken: ct);
+                }
+                else
+                {
+                    await _wallets.UpdateOneAsync(
+                        session,
+                        w => w.UserId == userId,
+                        Builders<Wallet>.Update.Inc(w => w.Balance, roundedAmount).Set(w => w.UpdatedAt, now),
+                        cancellationToken: ct);
+                }
+            }
+            else
+            {
+                try
+                {
+                    await _transactions.InsertOneAsync(txn, cancellationToken: ct);
+                }
+                catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+                {
+                    return (true, "Transaction already processed.");
+                }
+
+                await GetBalanceAsync(userId);
+                await _wallets.UpdateOneAsync(
+                    w => w.UserId == userId,
+                    Builders<Wallet>.Update.Inc(w => w.Balance, roundedAmount).Set(w => w.UpdatedAt, now),
+                    cancellationToken: ct);
+            }
+
             return (true, "Coins added successfully.");
         }
 
         // ==========================================
-        // REFERRAL REWARD LOGIC (100 Coins to BOTH Users)
+        // REFERRAL REWARD LOGIC (Atomic Dual 100-Coin Pair in One TX)
         // ==========================================
         public async Task<(bool Success, string Message)> CreditReferralBonusPairAsync(
             string referrerUserId,
@@ -204,51 +364,93 @@ namespace WalletService.Services
             var friendlyReferred = string.IsNullOrWhiteSpace(referredName) ? referredUserId : referredName.Trim();
             var friendlyReferrer = string.IsNullOrWhiteSpace(referrerName) ? referrerUserId : referrerName.Trim();
 
-            var referrerResult = await CreditAsync(
-                referrerUserId,
-                ReferralRewardCoins,
-                $"REF_BONUS_REFERRER_{referredUserId}",
-                safeCode,
-                $"Referral reward: {friendlyReferred} joined using your code {safeCode} (+{ReferralRewardCoins} coins)",
-                "ReferralProgram");
-
-            if (!referrerResult.Success)
-                return referrerResult;
-
-            var refereeResult = await CreditAsync(
-                referredUserId,
-                ReferralRewardCoins,
-                $"REF_BONUS_REFEREE_{referredUserId}",
-                safeCode,
-                $"Referral welcome bonus from {friendlyReferrer} using code {safeCode} (+{ReferralRewardCoins} coins)",
-                "ReferralProgram");
-
-            if (!refereeResult.Success)
-                return refereeResult;
-
-            var record = new ReferralRecord
+            if (MongoUnitOfWork.CurrentSession == null)
             {
-                ReferrerUserId = referrerUserId,
-                ReferrerName = friendlyReferrer,
-                ReferredUserId = referredUserId,
-                ReferredUserName = friendlyReferred,
-                ReferredUserEmail = referredEmail ?? string.Empty,
-                ReferralCode = safeCode,
-                ReferrerCoins = ReferralRewardCoins,
-                ReferredCoins = ReferralRewardCoins,
-                CreatedAt = DateTime.UtcNow
-            };
-
-            try
-            {
-                await _referrals.InsertOneAsync(record);
-            }
-            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
-            {
-                // Already recorded idempotently
+                await GetBalanceAsync(referrerUserId);
+                await GetBalanceAsync(referredUserId);
             }
 
-            return (true, $"Credited {ReferralRewardCoins} coins to both referrer and new user.");
+            return await ExecuteWithOptionalTransactionAsync(async (session, ct) =>
+            {
+                var referrerResult = await CreditInternalAsync(
+                    session,
+                    referrerUserId,
+                    ReferralRewardCoins,
+                    $"REF_BONUS_REFERRER_{referredUserId}",
+                    safeCode,
+                    $"Referral reward: {friendlyReferred} joined using your code {safeCode} (+{ReferralRewardCoins} coins)",
+                    "ReferralProgram",
+                    ct);
+
+                if (!referrerResult.Success)
+                    return referrerResult;
+
+                var refereeResult = await CreditInternalAsync(
+                    session,
+                    referredUserId,
+                    ReferralRewardCoins,
+                    $"REF_BONUS_REFEREE_{referredUserId}",
+                    safeCode,
+                    $"Referral welcome bonus from {friendlyReferrer} using code {safeCode} (+{ReferralRewardCoins} coins)",
+                    "ReferralProgram",
+                    ct);
+
+                if (!refereeResult.Success)
+                    return refereeResult;
+
+                var now = DateTime.UtcNow;
+                var existingReferral = session != null
+                    ? await _referrals.Find(session, r => r.ReferredUserId == referredUserId).AnyAsync(ct)
+                    : await _referrals.Find(r => r.ReferredUserId == referredUserId).AnyAsync(ct);
+
+                if (!existingReferral)
+                {
+                    var record = new ReferralRecord
+                    {
+                        ReferrerUserId = referrerUserId,
+                        ReferrerName = friendlyReferrer,
+                        ReferredUserId = referredUserId,
+                        ReferredUserName = friendlyReferred,
+                        ReferredUserEmail = referredEmail ?? string.Empty,
+                        ReferralCode = safeCode,
+                        ReferrerCoins = ReferralRewardCoins,
+                        ReferredCoins = ReferralRewardCoins,
+                        CreatedAt = now
+                    };
+
+                    var outboxMsg = new OutboxMessage
+                    {
+                        EventType = nameof(ReferralRewardedIntegrationEvent),
+                        PayloadJson = JsonSerializer.Serialize(new ReferralRewardedIntegrationEvent(
+                            referrerUserId, referredUserId, ReferralRewardCoins, safeCode, now)),
+                        IdempotencyKey = $"WALLET_OUTBOX_REF_{referredUserId}",
+                        Status = OutboxMessageStatus.Pending,
+                        NextAttemptAtUtc = now,
+                        OccurredOnUtc = now
+                    };
+
+                    if (session != null)
+                    {
+                        await _referrals.InsertOneAsync(session, record, cancellationToken: ct);
+                        await _outbox.InsertOneAsync(session, outboxMsg, cancellationToken: ct);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await _referrals.InsertOneAsync(record, cancellationToken: ct);
+                            await _outbox.InsertOneAsync(outboxMsg, cancellationToken: ct);
+                        }
+                        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+                        {
+                            // Already recorded idempotently
+                        }
+                    }
+                }
+
+                _wakeupSignal?.Signal("outbox");
+                return (true, $"Credited {ReferralRewardCoins} coins to both referrer and new user.");
+            });
         }
 
         public async Task<(List<ReferralRecord> ReferralsAsReferrer, ReferralRecord? ReceivedReferral)> GetReferralDataAsync(string userId)
@@ -263,6 +465,40 @@ namespace WalletService.Services
                 .FirstOrDefaultAsync();
 
             return (asReferrer, asReferred);
+        }
+
+        public Task<OutboxProcessResult> ProcessOutboxAsync(
+            int batchSize = 20,
+            TimeSpan? baseRetryDelay = null,
+            CancellationToken cancellationToken = default)
+        {
+            return MongoOutboxProcessor.ProcessBatchAsync(
+                _database,
+                "wallet_outbox",
+                "WalletOutboxWorker",
+                async (msg, ct) =>
+                {
+                    if (string.Equals(msg.EventType, nameof(WalletDebitedIntegrationEvent), StringComparison.Ordinal))
+                    {
+                        var evt = JsonSerializer.Deserialize<WalletDebitedIntegrationEvent>(msg.PayloadJson)
+                            ?? throw new InvalidOperationException($"Invalid WalletDebitedIntegrationEvent for {msg.Id}.");
+                        if (_eventPublisher != null)
+                            await _eventPublisher.PublishAsync(evt, ct);
+                    }
+                    else if (string.Equals(msg.EventType, nameof(ReferralRewardedIntegrationEvent), StringComparison.Ordinal))
+                    {
+                        var evt = JsonSerializer.Deserialize<ReferralRewardedIntegrationEvent>(msg.PayloadJson)
+                            ?? throw new InvalidOperationException($"Invalid ReferralRewardedIntegrationEvent for {msg.Id}.");
+                        if (_eventPublisher != null)
+                            await _eventPublisher.PublishAsync(evt, ct);
+                    }
+                },
+                batchSize: batchSize,
+                lockSeconds: 60,
+                maxRetries: 5,
+                baseRetryDelay: baseRetryDelay,
+                logger: _logger,
+                cancellationToken: cancellationToken);
         }
     }
 }

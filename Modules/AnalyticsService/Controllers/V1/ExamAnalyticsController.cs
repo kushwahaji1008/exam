@@ -21,6 +21,10 @@ namespace AnalyticsService.Controllers
         public async Task<IActionResult> GetExamOverview(string examId) =>
             Ok(await _analytics.GetExamOverviewAsync(examId));
 
+        [HttpGet("summary")]
+        public async Task<IActionResult> GetExamSummary(string examId) =>
+            Ok(await _analytics.GetExamSummaryAsync(examId));
+
         [HttpGet("performance")]
         public async Task<IActionResult> GetPerformance(string examId) =>
             Ok(await _analytics.GetExamPerformanceAsync(examId));

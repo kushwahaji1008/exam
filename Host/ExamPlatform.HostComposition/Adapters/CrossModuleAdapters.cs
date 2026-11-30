@@ -1,4 +1,5 @@
 using AuthService.Services;
+using CourseService.Services;
 using EnrollmentService.Services;
 using ExamAttemptService.Models;
 using ExamAttemptService.Services;
@@ -11,12 +12,11 @@ using ProctoringService.Services;
 using QuestionBankService.Services;
 using ResultService.Models;
 using ResultService.Services;
-using CourseService.Services;
 using StorageService.Services;
 using VideoClassesService.Services;
 using WalletService.Services;
 
-namespace examsolution.Services;
+namespace ExamPlatform.HostComposition.Adapters;
 
 public sealed class ExamQuestionDetailResolver : IExamQuestionDetailResolver
 {
@@ -271,6 +271,19 @@ public sealed class AttemptSubmittedHandlerAdapter : IAttemptSubmittedHandler
     }
 }
 
+public sealed class AttemptReopenedHandlerAdapter : IAttemptReopenedHandler
+{
+    private readonly EvaluationService _evaluationService;
+
+    public AttemptReopenedHandlerAdapter(EvaluationService evaluationService)
+    {
+        _evaluationService = evaluationService;
+    }
+
+    public Task OnAttemptReopenedAsync(string attemptId) =>
+        _evaluationService.InvalidateResultByAttemptAsync(attemptId);
+}
+
 public sealed class ProctoringAttemptSuspenderAdapter : IProctoringAttemptSuspender
 {
     private readonly AttemptManagementService _attemptService;
@@ -282,6 +295,79 @@ public sealed class ProctoringAttemptSuspenderAdapter : IProctoringAttemptSuspen
 
     public Task SuspendAttemptAsync(string attemptId, string reason) =>
         _attemptService.TerminateAttemptAsync(attemptId, $"Proctor suspension: {reason}");
+}
+
+public sealed class ProctoringAttemptVerifierAdapter : IProctoringAttemptVerifier
+{
+    private readonly ExamAttemptService.Services.MongoDbService _attemptDb;
+
+    public ProctoringAttemptVerifierAdapter(ExamAttemptService.Services.MongoDbService attemptDb)
+    {
+        _attemptDb = attemptDb;
+    }
+
+    public async Task<(bool Found, bool IsOwner, bool IsActive, string? ExamId)> VerifyAttemptOwnershipAsync(
+        string attemptId,
+        string studentId)
+    {
+        var attempt = await _attemptDb.ExamAttempts
+            .Find(a => a.Id == attemptId)
+            .FirstOrDefaultAsync();
+
+        if (attempt == null)
+            return (false, false, false, null);
+
+        bool isOwner = string.Equals(attempt.StudentId, studentId, StringComparison.Ordinal);
+        bool isActive = attempt.Status is AttemptStatus.NotStarted or AttemptStatus.InProgress or AttemptStatus.Paused;
+        return (true, isOwner, isActive, attempt.ExamId);
+    }
+}
+
+public sealed class ProctoringSnapshotStorageAdapter : IProctoringSnapshotStorage
+{
+    private readonly IStorageService _storageService;
+    private readonly MediaTicketService _ticketService;
+
+    public ProctoringSnapshotStorageAdapter(IStorageService storageService, MediaTicketService ticketService)
+    {
+        _storageService = storageService;
+        _ticketService = ticketService;
+    }
+
+    public async Task<(string StorageUrl, string? StorageKey)> SaveSnapshotAsync(
+        string sessionId,
+        string snapshotId,
+        byte[] imageBytes,
+        string contentType,
+        CancellationToken cancellationToken = default)
+    {
+        string ext = contentType.ToLowerInvariant() switch
+        {
+            "image/png" => ".png",
+            "image/webp" => ".webp",
+            _ => ".jpg"
+        };
+
+        using var ms = new MemoryStream(imageBytes, writable: false);
+        var formFile = new Microsoft.AspNetCore.Http.FormFile(ms, 0, imageBytes.Length, "snapshot", $"{sessionId}_{snapshotId}{ext}")
+        {
+            Headers = new Microsoft.AspNetCore.Http.HeaderDictionary(),
+            ContentType = contentType
+        };
+
+        var url = await _storageService.UploadFileAsync(formFile, "proctoring-snapshots");
+        return (url, $"{sessionId}/{snapshotId}{ext}");
+    }
+
+    public string SignSnapshotUrl(string? rawUrl, string userId)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl) || string.IsNullOrWhiteSpace(userId))
+            return rawUrl ?? string.Empty;
+
+        return MediaTicketService.TryParseLocalDownloadPath(rawUrl, out _, out _)
+            ? _ticketService.CreateSignedStreamUrl(rawUrl, userId, TimeSpan.FromMinutes(15))
+            : rawUrl;
+    }
 }
 
 public sealed class ExamAnalyticsProviderAdapter : IExamAnalyticsProvider
@@ -596,6 +682,79 @@ public sealed class ExamPurchaseCatalogAdapter : IExamPurchaseCatalog
     }
 }
 
+public sealed class WalletPaymentPortAdapter : IWalletPaymentPort
+{
+    private readonly WalletManager _walletManager;
+
+    public WalletPaymentPortAdapter(WalletManager walletManager)
+    {
+        _walletManager = walletManager;
+    }
+
+    public Task<(bool Success, string Message)> DebitAsync(
+        string userId,
+        decimal amount,
+        string idempotencyKey,
+        string referenceId,
+        string sourceService,
+        string? description = null) =>
+        _walletManager.DebitAsync(userId, amount, idempotencyKey, referenceId, sourceService, description);
+
+    public Task<(bool Success, string Message)> CreditRefundAsync(
+        string userId,
+        decimal amount,
+        string idempotencyKey,
+        string referenceId,
+        string description) =>
+        _walletManager.CreditAsync(userId, amount, idempotencyKey, referenceId, description, "EnrollmentCompensation");
+}
+
+public sealed class CoursePurchaseCatalogAdapter : ICoursePurchaseCatalog
+{
+    private readonly CourseService.Services.CourseManagementService _courseService;
+
+    public CoursePurchaseCatalogAdapter(CourseService.Services.CourseManagementService courseService)
+    {
+        _courseService = courseService;
+    }
+
+    public async Task<PurchaseableCourseInfo?> GetCourseInfoAsync(string courseId)
+    {
+        var course = await _courseService.GetCourseByIdAsync(courseId);
+        if (course == null) return null;
+
+        return new PurchaseableCourseInfo
+        {
+            CourseId = course.CourseId,
+            Title = course.Title,
+            CoursePrice = course.CoursePrice,
+            DiscountCoursePrice = course.DiscountCoursePrice,
+            IsPublished = course.Status == CourseService.Models.V1.CourseStatus.Published,
+            CreatedBy = course.CreatedBy,
+            InstructorIds = course.InstructorIds ?? new List<string>()
+        };
+    }
+
+    public Task<bool> IncrementEnrollmentCountAsync(string courseId) =>
+        _courseService.IncrementEnrollmentCountAsync(courseId);
+}
+
+public sealed class CourseEnrollmentLookupAdapter : ICourseEnrollmentLookup
+{
+    private readonly EnrollmentManager _enrollmentManager;
+
+    public CourseEnrollmentLookupAdapter(EnrollmentManager enrollmentManager)
+    {
+        _enrollmentManager = enrollmentManager;
+    }
+
+    public Task<bool> IsUserEnrolledAsync(string userId, string courseId) =>
+        _enrollmentManager.IsCourseEnrolledAsync(userId, courseId);
+
+    public Task<List<string>> GetEnrolledCourseIdsAsync(string userId) =>
+        _enrollmentManager.GetEnrolledCourseIdsAsync(userId);
+}
+
 public sealed class VideoCoursePaymentAdapter : IVideoCoursePaymentHandler
 {
     private readonly WalletManager _walletManager;
@@ -614,4 +773,48 @@ public sealed class VideoCoursePaymentAdapter : IVideoCoursePaymentHandler
             courseId,
             "VideoCoursePurchase",
             $"Purchased video course: {courseTitle}");
+}
+
+public sealed class NotificationRecipientDirectoryAdapter : INotificationRecipientDirectory
+{
+    private readonly AuthService.Services.MongoDbService _authDb;
+
+    public NotificationRecipientDirectoryAdapter(AuthService.Services.MongoDbService authDb)
+    {
+        _authDb = authDb;
+    }
+
+    public async Task<NotificationRecipientInfo?> ResolveByUserIdAsync(string userId, CancellationToken cancellationToken = default)
+    {
+        var user = await _authDb.Users
+            .Find(u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted)
+            .Project(u => new { u.UserId, u.Id, u.Email, u.Role, u.IsDeleted })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (user == null)
+            return null;
+
+        var canonicalId = !string.IsNullOrWhiteSpace(user.UserId) ? user.UserId : user.Id;
+        return new NotificationRecipientInfo(canonicalId, user.Email, user.Role.ToString(), user.IsDeleted);
+    }
+
+    public async Task<IReadOnlyList<NotificationRecipientInfo>> ResolveByRoleAsync(string role, CancellationToken cancellationToken = default)
+    {
+        if (!Enum.TryParse<AuthService.Models.UserRole>(role, true, out var parsedRole))
+            return Array.Empty<NotificationRecipientInfo>();
+
+        var users = await _authDb.Users
+            .Find(u => u.Role == parsedRole && !u.IsDeleted)
+            .Project(u => new { u.UserId, u.Id, u.Email, u.Role, u.IsDeleted })
+            .ToListAsync(cancellationToken);
+
+        return users
+            .Select(u => new NotificationRecipientInfo(
+                !string.IsNullOrWhiteSpace(u.UserId) ? u.UserId : u.Id,
+                u.Email,
+                u.Role.ToString(),
+                u.IsDeleted))
+            .Where(r => !string.IsNullOrWhiteSpace(r.UserId))
+            .ToList();
+    }
 }

@@ -10,6 +10,7 @@ namespace StorageService.Services
     {
         private readonly DriveService? _driveService;
         private readonly string _folderId;
+        private readonly bool _allowPublicRead;
         private readonly ILogger<GoogleDriveStorageService> _logger;
         private readonly bool _isConfigured;
 
@@ -18,14 +19,14 @@ namespace StorageService.Services
             _logger = logger;
 
             _folderId = configuration["GoogleDrive:FolderId"] ?? string.Empty;
+            _allowPublicRead = configuration.GetValue<bool>("GoogleDrive:PublicRead");
             var credentialsPath = configuration["GoogleDrive:CredentialsPath"] ?? string.Empty;
 
-            // FIX: Don't throw at startup — log a warning instead, fail gracefully at call time.
-            if (string.IsNullOrEmpty(_folderId) || _folderId.StartsWith("SET_VIA_ENV") ||
-                string.IsNullOrEmpty(credentialsPath) || credentialsPath.StartsWith("SET_VIA_ENV") ||
+            if (string.IsNullOrEmpty(_folderId) || _folderId.StartsWith("SET_VIA_ENV", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrEmpty(credentialsPath) || credentialsPath.StartsWith("SET_VIA_ENV", StringComparison.OrdinalIgnoreCase) ||
                 !File.Exists(credentialsPath))
             {
-                _logger.LogWarning("GoogleDriveStorageService: Credentials not configured or file not found at '{Path}'. File upload/delete will return errors.", credentialsPath);
+                _logger.LogWarning("GoogleDriveStorageService: Credentials not configured or file not found at '{Path}'.", credentialsPath);
                 _isConfigured = false;
                 _driveService = null;
                 return;
@@ -36,8 +37,10 @@ namespace StorageService.Services
                 GoogleCredential credential;
                 using (var stream = new FileStream(credentialsPath, FileMode.Open, FileAccess.Read))
                 {
-                    credential = GoogleCredential.FromStream(stream)
-                                    .CreateScoped(DriveService.Scope.Drive);
+                    credential = CredentialFactory
+                        .FromStream<ServiceAccountCredential>(stream)
+                        .ToGoogleCredential()
+                        .CreateScoped(DriveService.Scope.Drive);
                 }
 
                 _driveService = new DriveService(new BaseClientService.Initializer
@@ -63,42 +66,35 @@ namespace StorageService.Services
             var fileExtension = Path.GetExtension(file.FileName);
             var uniqueFileName = $"{folderName}_{Guid.NewGuid()}_{DateTime.UtcNow.Ticks}{fileExtension}";
 
-            // 1. Setup file metadata for Google Drive
-            var fileMetadata = new Google.Apis.Drive.v3.Data.File()
+            var fileMetadata = new Google.Apis.Drive.v3.Data.File
             {
                 Name = uniqueFileName,
-                Parents = new List<string> { _folderId } // Main folder jahan save hoga
+                Parents = new List<string> { _folderId }
             };
 
-            string fileId = "";
-
-            // 2. Upload file stream
-            using (var memoryStream = new MemoryStream())
+            string fileId;
+            await using (var readStream = file.OpenReadStream())
             {
-                await file.CopyToAsync(memoryStream);
-                memoryStream.Position = 0;
+                var request = _driveService.Files.Create(fileMetadata, readStream, file.ContentType);
+                request.Fields = "id, webViewLink, webContentLink";
 
-                var request = _driveService.Files.Create(fileMetadata, memoryStream, file.ContentType);
-                request.Fields = "id, webViewLink, webContentLink"; // Return public URLs
-                
                 var response = await request.UploadAsync();
-                
                 if (response.Status == Google.Apis.Upload.UploadStatus.Failed)
-                    throw new Exception("Google Drive upload failed.");
+                    throw new InvalidOperationException("Google Drive upload failed.");
 
                 fileId = request.ResponseBody.Id;
             }
 
-            // 3. Make the uploaded file "Public" so frontend can view/download it
-            var permission = new Google.Apis.Drive.v3.Data.Permission
+            if (_allowPublicRead || string.Equals(folderName, "profiles", StringComparison.OrdinalIgnoreCase))
             {
-                Type = "anyone",
-                Role = "reader"
-            };
-            await _driveService.Permissions.Create(permission, fileId).ExecuteAsync();
+                var permission = new Google.Apis.Drive.v3.Data.Permission
+                {
+                    Type = "anyone",
+                    Role = "reader"
+                };
+                await _driveService.Permissions.Create(permission, fileId).ExecuteAsync();
+            }
 
-            // 4. Return the direct access URL
-            // Google Drive normally returns a viewer link, we modify it to act as a direct image/PDF link
             return $"https://drive.google.com/uc?id={fileId}";
         }
 
@@ -109,11 +105,9 @@ namespace StorageService.Services
 
             try
             {
-                // Extract File ID from the URL (e.g., https://drive.google.com/uc?id=XXXXXX)
                 var fileId = fileUrl.Split("id=").LastOrDefault();
                 if (string.IsNullOrEmpty(fileId)) return false;
 
-                // Delete from Drive
                 await _driveService.Files.Delete(fileId).ExecuteAsync();
                 return true;
             }

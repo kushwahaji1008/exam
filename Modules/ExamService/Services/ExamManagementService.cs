@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamService.Domain;
 using ExamService.Models;
 using MongoDB.Driver;
@@ -9,18 +10,51 @@ namespace ExamService.Services
 {
     public class ExamManagementService
     {
+        private static readonly TimeSpan ExamCacheTtl = TimeSpan.FromMinutes(2);
+
         private readonly MongoDbService _mongoDb;
         private readonly IExamAnalyticsProvider? _analyticsProvider;
         private readonly IExamQuestionAutomation? _questionAutomation;
+        private readonly IPlatformCache? _cache;
 
         public ExamManagementService(
             MongoDbService mongoDb,
             IExamAnalyticsProvider? analyticsProvider = null,
-            IExamQuestionAutomation? questionAutomation = null)
+            IExamQuestionAutomation? questionAutomation = null,
+            IPlatformCache? cache = null)
         {
             _mongoDb = mongoDb;
             _analyticsProvider = analyticsProvider;
             _questionAutomation = questionAutomation;
+            _cache = cache;
+        }
+
+        private static string ExamCacheKey(string key) => $"exam:def:{key}";
+
+        private async Task InvalidateExamCacheAsync(string keyOrId, Exam? knownExam = null)
+        {
+            if (_cache == null) return;
+
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(keyOrId)) keys.Add(keyOrId);
+            if (!string.IsNullOrWhiteSpace(knownExam?.Id)) keys.Add(knownExam.Id);
+            if (!string.IsNullOrWhiteSpace(knownExam?.ExamId)) keys.Add(knownExam.ExamId);
+
+            if (knownExam == null && !string.IsNullOrWhiteSpace(keyOrId))
+            {
+                var ids = await _mongoDb.Exams
+                    .Find(ExamKeyFilter(keyOrId))
+                    .Project(e => new { e.Id, e.ExamId })
+                    .FirstOrDefaultAsync();
+                if (ids != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(ids.Id)) keys.Add(ids.Id);
+                    if (!string.IsNullOrWhiteSpace(ids.ExamId)) keys.Add(ids.ExamId);
+                }
+            }
+
+            foreach (var k in keys)
+                await _cache.RemoveAsync(ExamCacheKey(k));
         }
 
         private static FilterDefinition<Exam> ExamKeyFilter(string examId) =>
@@ -126,6 +160,17 @@ namespace ExamService.Services
 
         public async Task<Exam?> GetExamByIdAsync(string examId)
         {
+            if (string.IsNullOrWhiteSpace(examId))
+                return null;
+
+            if (_cache != null)
+            {
+                return await _cache.GetOrCreateAsync(
+                    ExamCacheKey(examId),
+                    async ct => (Exam?)await _mongoDb.Exams.Find(e => e.ExamId == examId || e.Id == examId).FirstOrDefaultAsync(ct),
+                    ExamCacheTtl);
+            }
+
             return await _mongoDb.Exams.Find(e => e.ExamId == examId || e.Id == examId).FirstOrDefaultAsync();
         }
 
@@ -155,6 +200,7 @@ namespace ExamService.Services
             if (result.MatchedCount > 0)
             {
                 await BindExamExclusiveQuestionsAsync(updatedExam);
+                await InvalidateExamCacheAsync(examId, updatedExam);
                 return true;
             }
             return false;
@@ -248,6 +294,7 @@ namespace ExamService.Services
                 targetExam.UpdatedAt = DateTime.UtcNow;
                 await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == targetExam.Id, targetExam);
                 await BindExamExclusiveQuestionsAsync(targetExam);
+                await InvalidateExamCacheAsync(targetExam.ExamId, targetExam);
             }
 
             return result;
@@ -393,6 +440,8 @@ namespace ExamService.Services
                 updates.Add(Builders<Exam>.Update.Set(e => e.UpdatedAt, DateTime.UtcNow));
 
                 var result = await _mongoDb.Exams.UpdateOneAsync(e => e.Id == existing.Id, Builders<Exam>.Update.Combine(updates));
+                if (result.MatchedCount > 0)
+                    await InvalidateExamCacheAsync(examId, existing);
                 return result.MatchedCount > 0;
             }
             catch
@@ -403,8 +452,10 @@ namespace ExamService.Services
 
         public async Task<bool> DeleteExamAsync(string examId)
         {
-            var result = await _mongoDb.Exams.DeleteOneAsync(e => e.ExamId == examId || e.Id == examId);
-            return result.DeletedCount > 0;
+            var deleted = await _mongoDb.Exams.FindOneAndDeleteAsync(e => e.ExamId == examId || e.Id == examId);
+            if (deleted == null) return false;
+            await InvalidateExamCacheAsync(examId, deleted);
+            return true;
         }
 
         #endregion
@@ -418,6 +469,8 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId || e.Id == examId, update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -449,6 +502,8 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -463,6 +518,8 @@ namespace ExamService.Services
         {
             var update = Builders<Exam>.Update.Set(e => e.Settings, settings).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -478,6 +535,8 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -486,6 +545,8 @@ namespace ExamService.Services
             var sanitized = ExamDomainRules.SanitizeInstructionsHtml(instructionsHtml) ?? string.Empty;
             var update = Builders<Exam>.Update.Set(e => e.InstructionsHtml, sanitized).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -493,6 +554,8 @@ namespace ExamService.Services
         {
             var update = Builders<Exam>.Update.Set(e => e.Grading, grading).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -507,6 +570,8 @@ namespace ExamService.Services
                 .AddToSet(e => e.QuestionIds, questionId)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -525,6 +590,8 @@ namespace ExamService.Services
 
             exam.UpdatedAt = DateTime.UtcNow;
             var result = await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId, exam);
             return result.MatchedCount > 0;
         }
 
@@ -533,6 +600,8 @@ namespace ExamService.Services
             var deduplicated = (orderedIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
             var update = Builders<Exam>.Update.Set(e => e.QuestionIds, deduplicated).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -547,6 +616,7 @@ namespace ExamService.Services
             exam.UpdatedAt = DateTime.UtcNow;
 
             await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
+            await InvalidateExamCacheAsync(examId, exam);
             return exam.QuestionIds;
         }
 
@@ -564,6 +634,7 @@ namespace ExamService.Services
 
             var update = Builders<Exam>.Update.Push(e => e.Sections, newSection).Set(e => e.UpdatedAt, DateTime.UtcNow);
             await _mongoDb.Exams.UpdateOneAsync(e => e.Id == exam.Id, update);
+            await InvalidateExamCacheAsync(examId, exam);
             return newSection.Id;
         }
 
@@ -581,6 +652,8 @@ namespace ExamService.Services
             exam.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId, exam);
             return result.MatchedCount > 0;
         }
 
@@ -588,6 +661,8 @@ namespace ExamService.Services
         {
             var update = Builders<Exam>.Update.PullFilter(e => e.Sections, s => s.Id == sectionId).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.ModifiedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.ModifiedCount > 0;
         }
 
@@ -612,6 +687,8 @@ namespace ExamService.Services
 
             var update = Builders<Exam>.Update.Set(e => e.Sections, reordered!).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(e => e.Id == exam.Id, update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId, exam);
             return result.MatchedCount > 0;
         }
 
@@ -624,6 +701,8 @@ namespace ExamService.Services
             if (userIds == null || userIds.Count == 0) return false;
             var update = Builders<Exam>.Update.AddToSetEach(e => e.AllowedStudents, userIds).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -631,6 +710,8 @@ namespace ExamService.Services
         {
             var update = Builders<Exam>.Update.Pull(e => e.AllowedStudents, userId).Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -642,6 +723,8 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -653,6 +736,8 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId);
             return result.MatchedCount > 0;
         }
 
@@ -745,6 +830,8 @@ namespace ExamService.Services
                 .Set(e => e.Status, ExamStatus.Published)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(e => e.Id == versionExam.Id, update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId, versionExam);
             return result.MatchedCount > 0;
         }
 
@@ -768,6 +855,8 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
 
             var result = await _mongoDb.Exams.UpdateOneAsync(e => e.Id == currentExam.Id, update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId, currentExam);
             return result.MatchedCount > 0;
         }
 

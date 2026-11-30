@@ -1,16 +1,17 @@
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Observability;
 using ExamPlatform.BuildingBlocks.Persistence;
-using examsolution.Services;
+using ExamPlatform.HostComposition;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.AspNetCore.Mvc.Versioning;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using System.Text;
-using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -75,6 +76,7 @@ builder.Services.AddAuthentication(options =>
     };
 
     // Support SignalR WebSocket/SSE access_token query parameter on /hubs/*
+    // and enforce distributed SecurityStamp / account active-lock validation via Redis/MongoDB.
     options.Events = new JwtBearerEvents
     {
         OnMessageReceived = context =>
@@ -86,40 +88,28 @@ builder.Services.AddAuthentication(options =>
                 context.Token = accessToken;
             }
             return Task.CompletedTask;
-        }
-    };
-});
-
-builder.Services.AddRateLimiter(options =>
-{
-    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.OnRejected = async (context, token) =>
-    {
-        if (!context.HttpContext.Response.HasStarted)
+        },
+        OnTokenValidated = async context =>
         {
-            context.HttpContext.Response.ContentType = "application/json";
-            await context.HttpContext.Response.WriteAsJsonAsync(new
+            var validator = context.HttpContext.RequestServices.GetService<ITokenSecurityValidator>();
+            if (validator == null) return;
+
+            var userId = context.Principal?.FindFirst("userId")?.Value
+                ?? context.Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                ?? context.Principal?.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+            var stamp = context.Principal?.FindFirst("sst")?.Value;
+            var jti = context.Principal?.FindFirst(JwtRegisteredClaimNames.Jti)?.Value;
+
+            if (string.IsNullOrWhiteSpace(userId) ||
+                !await validator.IsTokenValidAsync(userId, stamp, jti, context.HttpContext.RequestAborted))
             {
-                message = "Too many requests. Please try again later."
-            }, token);
+                context.Fail("Token has been revoked or user account is no longer active.");
+            }
         }
     };
-
-    var authPermitLimit = builder.Configuration.GetValue<int?>("RateLimiting:AuthPermitLimit") ?? 30;
-    options.AddPolicy("auth", httpContext =>
-    {
-        var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-        return RateLimitPartition.GetFixedWindowLimiter(ip, _ => new FixedWindowRateLimiterOptions
-        {
-            PermitLimit = Math.Max(1, authPermitLimit),
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0,
-            AutoReplenishment = true
-        });
-    });
 });
 
-// Shared BuildingBlocks: pooled MongoClient, native CQRS dispatcher, security context, observability, health checks
+// Shared BuildingBlocks: pooled MongoClient, resilient Redis cache, native CQRS dispatcher, observability, health checks
 builder.Services.AddExamPlatformBuildingBlocks(builder.Configuration, builder.Environment);
 
 
@@ -197,102 +187,37 @@ builder.Services.AddSwaggerGen(options =>
     });
 });
 
-builder.Services.AddSignalR();
+var signalRBuilder = builder.Services.AddSignalR(options =>
+{
+    options.EnableDetailedErrors = builder.Environment.IsDevelopment();
+    options.MaximumReceiveMessageSize = 1024 * 1024; // 1 MB bounded hub payload
+});
+
+var redisConnection = builder.Configuration["Redis:ConnectionString"]
+    ?? builder.Configuration.GetConnectionString("Redis");
+if (!string.IsNullOrWhiteSpace(redisConnection) && !redisConnection.StartsWith("SET_VIA_ENV", StringComparison.OrdinalIgnoreCase))
+{
+    signalRBuilder.AddStackExchangeRedis(redisConnection, options =>
+    {
+        options.Configuration = StackExchange.Redis.ConfigurationOptions.Parse(redisConnection);
+        options.Configuration.AbortOnConnectFail = false;
+        options.Configuration.ConnectTimeout = 2000;
+        options.Configuration.ChannelPrefix = StackExchange.Redis.RedisChannel.Literal("ExamPlatform");
+    });
+}
 builder.Services.AddRazorPages();
 builder.Services.AddHttpClient();
 
 
 // ==========================================
-// 3. REGISTER ALL MICROSERVICES DEPENDENCIES
+// 3. REGISTER ALL MODULES & SHARED WORKERS
 // ==========================================
+builder.Services.AddExamPlatformModules();
 
-// --- AuthService ---
-// FIX: Standardized to Singleton (MongoDB driver is thread-safe; singleton avoids per-request connection overhead)
-builder.Services.AddTransient<AuthService.Services.IEmailService, AuthService.Services.EmailService>();
-builder.Services.AddTransient<AuthService.Services.IPhoneService, AuthService.Services.PhoneService>();
-builder.Services.AddSingleton<AuthService.Services.MongoDbService>();
-builder.Services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<AuthService.Services.MongoDbService>());
-builder.Services.AddScoped<AuthService.Services.IReferralRewardHandler, AuthReferralRewardAdapter>();
-builder.Services.AddScoped<AuthService.Services.AuthenticationService>();
-builder.Services.AddScoped<AuthService.Services.UserService>();
-builder.Services.AddScoped<AuthService.Services.RoleService>();
-builder.Services.AddScoped<AuthService.Services.PermissionService>();
-builder.Services.AddScoped<AuthService.Services.AuditService>();
-
-// --- ExamService ---
-builder.Services.AddSingleton<ExamService.Services.MongoDbService>();
-builder.Services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<ExamService.Services.MongoDbService>());
-builder.Services.AddScoped<ExamService.Services.IExamAnalyticsProvider, ExamAnalyticsProviderAdapter>();
-builder.Services.AddScoped<ExamService.Controllers.V1.IExamQuestionDetailResolver, ExamQuestionDetailResolver>();
-builder.Services.AddScoped<ExamService.Services.IExamQuestionAutomation, ExamQuestionAutomationAdapter>();
-builder.Services.AddScoped<ExamService.Services.ExamManagementService>();
-builder.Services.AddScoped<ExamService.Services.ExamSeriesManagementService>();
-
-// --- ResultService ---
-builder.Services.AddSingleton<ResultService.Services.MongoDbService>();
-builder.Services.AddScoped<ResultService.Services.IAttemptEvaluationSource, AttemptEvaluationSourceAdapter>();
-builder.Services.AddScoped<ResultService.Services.EvaluationService>();
-
-// --- ExamAttemptService ---
-builder.Services.AddSingleton<ExamAttemptService.Services.MongoDbService>();
-builder.Services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<ExamAttemptService.Services.MongoDbService>());
-builder.Services.AddScoped<ExamAttemptService.Services.IAttemptExamProvider, AttemptExamProviderAdapter>();
-builder.Services.AddScoped<ExamAttemptService.Services.IAttemptSubmittedHandler, AttemptSubmittedHandlerAdapter>();
-builder.Services.AddScoped<ExamAttemptService.Services.AttemptManagementService>();
-builder.Services.AddHostedService<ExamAttemptService.Services.AttemptExpirationHostedService>();
-
-// --- NotificationService ---
-builder.Services.AddSingleton<NotificationService.Services.MongoDbService>();
-builder.Services.AddScoped<NotificationService.Services.NotificationManagementService>();
-builder.Services.AddScoped<NotificationService.Services.EmailService>();
-
-// --- QuestionBankService ---
-builder.Services.AddSingleton<QuestionBankService.Services.MongoDbService>();
-builder.Services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<QuestionBankService.Services.MongoDbService>());
-builder.Services.AddScoped<QuestionBankService.Services.QuestionService>();
-
-// --- ProctoringService ---
-builder.Services.AddSingleton<ProctoringService.Services.MongoDbService>();
-builder.Services.AddScoped<ProctoringService.Services.IProctoringAttemptSuspender, ProctoringAttemptSuspenderAdapter>();
-builder.Services.AddScoped<ProctoringService.Services.ProctoringManagementService>();
-builder.Services.AddScoped<ProctoringService.Services.AIAnalysisService>();
-
-// --- VideoClassesService ---
-builder.Services.AddSingleton<VideoClassesService.Services.MongoDbService>();
-builder.Services.AddScoped<VideoClassesService.Services.LiveClassService>();
-builder.Services.AddScoped<VideoClassesService.Services.IVideoCoursePaymentHandler, VideoCoursePaymentAdapter>();
-builder.Services.AddScoped<VideoClassesService.Services.ProgressTrackingService>();
-builder.Services.AddScoped<VideoClassesService.Services.CommentService>();
-builder.Services.AddScoped<VideoClassesService.Services.CourseManagementService>();
-
-// --- CourseService ---
-builder.Services.AddSingleton<CourseService.Services.MongoDbService>();
-builder.Services.AddScoped<CourseService.Services.CourseManagementService>();
-
-// --- AnalyticsService ---
-builder.Services.AddSingleton<AnalyticsService.Services.MongoDbService>();
-builder.Services.AddScoped<AnalyticsService.Services.AnalyticsManagementService>();
-
-// --- EnrollmentService ---
-builder.Services.AddSingleton<EnrollmentService.Services.MongoDbService>();
-builder.Services.AddScoped<EnrollmentService.Services.IExamPurchaseCatalog, ExamPurchaseCatalogAdapter>();
-builder.Services.AddScoped<EnrollmentService.Services.EnrollmentManager>();
-builder.Services.AddScoped<CourseService.Services.ICourseEnrollmentLookup>(sp =>
-    sp.GetRequiredService<EnrollmentService.Services.EnrollmentManager>());
-builder.Services.AddScoped<EnrollmentService.Clients.WalletServiceClient>();
-
-// --- WalletService ---
-builder.Services.AddSingleton<WalletService.Services.MongoDbService>();
-builder.Services.AddScoped<WalletService.Services.IWalletReferralService, WalletReferralServiceAdapter>();
-builder.Services.AddScoped<WalletService.Services.WalletManager>();
-
-// --- StorageService ---
-builder.Services.AddSingleton<StorageService.Services.MediaTicketService>();
-builder.Services.AddSingleton<StorageService.Services.LocalStorageService>();
-builder.Services.AddScoped<StorageService.Services.GoogleDriveStorageService>();
-builder.Services.AddScoped<StorageService.Services.IStorageService, StorageService.Services.SmartStorageService>();
-builder.Services.AddScoped<CourseService.Services.ICourseMediaSigner, PlatformMediaSignerAdapter>();
-builder.Services.AddScoped<VideoClassesService.Services.IVideoMediaSigner, PlatformMediaSignerAdapter>();
+if (builder.Configuration.GetValue<bool?>("Worker:RunBackgroundWorkersInApiHost") ?? true)
+{
+    builder.Services.AddExamPlatformBackgroundWorkers();
+}
 
 var app = builder.Build();
 
@@ -328,10 +253,11 @@ if (app.Environment.IsDevelopment())
     });
 }
 
-// Enable CORS middleware before Authentication and Authorization
+// Enable CORS middleware before Routing, Rate Limiting, Authentication and Authorization
 app.UseCors("AllowFrontend");
 
-app.UseRateLimiter();
+app.UseRouting();
+app.UseMiddleware<DistributedRateLimitingMiddleware>();
 
 app.UseAuthentication();
 app.UseAuthorization();

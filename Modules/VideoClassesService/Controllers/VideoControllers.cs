@@ -1,7 +1,9 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using VideoClassesService.Models;
+using VideoClassesService.Security;
 using VideoClassesService.Services;
 
 namespace VideoClassesService.Controllers
@@ -29,7 +31,8 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CreateCourse([FromBody] Course course)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var userName = User.FindFirst(ClaimTypes.Name)?.Value ?? "Unknown";
 
             course.InstructorId = userId;
@@ -43,7 +46,10 @@ namespace VideoClassesService.Controllers
         public async Task<IActionResult> GetAllCourses([FromQuery] CourseStatus? status, [FromQuery] CourseCategory? category)
         {
             var courses = await _courseService.GetAllCoursesAsync(status, category);
-            return Ok(courses);
+            var filtered = courses
+                .Where(c => c.Status == CourseStatus.Published || VideoAuthorizationHelper.CanManageCourse(c, User))
+                .ToList();
+            return Ok(filtered);
         }
 
         [HttpGet("{courseId}")]
@@ -51,6 +57,15 @@ namespace VideoClassesService.Controllers
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
+
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            bool canManage = VideoAuthorizationHelper.CanManageCourse(course, User);
+            bool isEnrolled = !string.IsNullOrWhiteSpace(userId) &&
+                              await _progressService.GetStudentProgressAsync(userId, courseId) != null;
+
+            if (course.Status != CourseStatus.Published && !canManage && !isEnrolled)
+                return NotFound(new { message = "Course not found" });
+
             return Ok(course);
         }
 
@@ -58,6 +73,11 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateCourse(string courseId, [FromBody] Course course)
         {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found" });
+            if (!VideoAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+
+            course.InstructorId = existing.InstructorId;
             var success = await _courseService.UpdateCourseAsync(courseId, course);
             if (!success) return NotFound(new { message = "Course not found" });
             return Ok(new { message = "Course updated" });
@@ -67,6 +87,10 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteCourse(string courseId)
         {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found" });
+            if (!VideoAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+
             var success = await _courseService.DeleteCourseAsync(courseId);
             if (!success) return NotFound(new { message = "Course not found" });
             return Ok(new { message = "Course deleted" });
@@ -76,6 +100,10 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PublishCourse(string courseId)
         {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found" });
+            if (!VideoAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+
             var success = await _courseService.PublishCourseAsync(courseId);
             if (!success) return NotFound(new { message = "Course not found" });
             return Ok(new { message = "Course published" });
@@ -85,7 +113,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> EnrollCourse(string courseId)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             try
             {
                 var progress = await _progressService.EnrollStudentAsync(userId, courseId);
@@ -100,6 +129,17 @@ namespace VideoClassesService.Controllers
         [HttpGet("{courseId}/chapters")]
         public async Task<IActionResult> GetChapters(string courseId)
         {
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found" });
+
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            bool canManage = VideoAuthorizationHelper.CanManageCourse(course, User);
+            bool isEnrolled = !string.IsNullOrWhiteSpace(userId) &&
+                              await _progressService.GetStudentProgressAsync(userId, courseId) != null;
+
+            if (course.Status != CourseStatus.Published && !canManage && !isEnrolled)
+                return NotFound(new { message = "Course not found" });
+
             var chapters = await _courseService.GetChaptersByCourseAsync(courseId);
             return Ok(chapters);
         }
@@ -108,6 +148,10 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CreateChapter(string courseId, [FromBody] Chapter chapter)
         {
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found" });
+            if (!VideoAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+
             chapter.CourseId = courseId;
             var created = await _courseService.CreateChapterAsync(chapter);
             return Ok(new { message = "Chapter created", chapter = created });
@@ -117,6 +161,13 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateChapter(string chapterId, [FromBody] Chapter chapter)
         {
+            var existing = await _courseService.GetChapterByIdAsync(chapterId);
+            if (existing == null) return NotFound(new { message = "Chapter not found" });
+
+            var course = await _courseService.GetCourseByIdAsync(existing.CourseId);
+            if (course == null || !VideoAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+
+            chapter.CourseId = existing.CourseId;
             var success = await _courseService.UpdateChapterAsync(chapterId, chapter);
             return success ? Ok(new { message = "Chapter updated" }) : NotFound(new { message = "Chapter not found" });
         }
@@ -125,6 +176,12 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteChapter(string chapterId)
         {
+            var existing = await _courseService.GetChapterByIdAsync(chapterId);
+            if (existing == null) return NotFound(new { message = "Chapter not found" });
+
+            var course = await _courseService.GetCourseByIdAsync(existing.CourseId);
+            if (course == null || !VideoAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+
             var success = await _courseService.DeleteChapterAsync(chapterId);
             return success ? Ok(new { message = "Chapter deleted" }) : NotFound(new { message = "Chapter not found" });
         }
@@ -132,15 +189,37 @@ namespace VideoClassesService.Controllers
         [HttpGet("chapters/{chapterId}/lessons")]
         public async Task<IActionResult> GetLessonsByChapter(string chapterId)
         {
+            var chapter = await _courseService.GetChapterByIdAsync(chapterId);
+            if (chapter == null) return NotFound(new { message = "Chapter not found" });
+
+            var course = await _courseService.GetCourseByIdAsync(chapter.CourseId);
+            if (course == null) return NotFound(new { message = "Course not found" });
+
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            bool canManage = VideoAuthorizationHelper.CanManageCourse(course, User);
+            bool isEnrolled = !string.IsNullOrWhiteSpace(userId) &&
+                              await _progressService.GetStudentProgressAsync(userId, course.Id) != null;
+
+            if (course.Status != CourseStatus.Published && !canManage && !isEnrolled)
+                return NotFound(new { message = "Course not found" });
+
+            bool hasFullAccess = canManage ||
+                                 isEnrolled ||
+                                 (!string.IsNullOrEmpty(userId) && course.Status == CourseStatus.Published && course.IsFree);
+            bool allowFreePreview = !string.IsNullOrEmpty(userId) && course.Status == CourseStatus.Published;
+
             var lessons = await _courseService.GetLessonsByChapterAsync(chapterId);
-            return Ok(lessons);
+            return Ok(lessons.Select(l => CourseManagementService.RedactLockedLesson(l, hasFullAccess, allowFreePreview)));
         }
 
         [HttpGet("search")]
         public async Task<IActionResult> SearchCourses([FromQuery] string query)
         {
             var courses = await _courseService.SearchCoursesAsync(query);
-            return Ok(courses);
+            var filtered = courses
+                .Where(c => c.Status == CourseStatus.Published || VideoAuthorizationHelper.CanManageCourse(c, User))
+                .ToList();
+            return Ok(filtered);
         }
 
         [HttpGet("health")]
@@ -176,8 +255,22 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CreateLesson([FromBody] Lesson lesson)
         {
-            var created = await _courseService.CreateLessonAsync(lesson);
-            return Ok(new { message = "Lesson created", lesson = created });
+            var chapter = await _courseService.GetChapterByIdAsync(lesson.ChapterId);
+            if (chapter == null) return NotFound(new { message = "Chapter not found" });
+
+            var course = await _courseService.GetCourseByIdAsync(chapter.CourseId);
+            if (course == null) return NotFound(new { message = "Course not found" });
+            if (!VideoAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+
+            try
+            {
+                var created = await _courseService.CreateLessonAsync(lesson);
+                return Ok(new { message = "Lesson created", lesson = created });
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
         }
 
         [HttpGet("{lessonId}")]
@@ -191,11 +284,15 @@ namespace VideoClassesService.Controllers
 
             await _courseService.IncrementViewCountAsync(lessonId);
 
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(lesson.VideoUrl) && _mediaSigner != null)
-                lesson.VideoUrl = _mediaSigner.SignMediaUrl(lesson.VideoUrl, userId);
-            if (!string.IsNullOrWhiteSpace(lesson.RecordingUrl) && _mediaSigner != null)
-                lesson.RecordingUrl = _mediaSigner.SignMediaUrl(lesson.RecordingUrl, userId);
+            var userId = VideoAuthorizationHelper.GetUserId(User) ?? string.Empty;
+            if (_mediaSigner != null)
+            {
+                foreach (var resource in lesson.Resources)
+                {
+                    if (!string.IsNullOrWhiteSpace(resource.Url) && _mediaSigner.IsLocalPlatformMedia(resource.Url))
+                        resource.Url = _mediaSigner.SignMediaUrl(resource.Url, userId);
+                }
+            }
 
             return Ok(lesson);
         }
@@ -216,21 +313,24 @@ namespace VideoClassesService.Controllers
             if (string.IsNullOrWhiteSpace(rawUrl))
                 return NotFound(new { message = "No video is attached to this lesson." });
 
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
-            bool isLocal = _mediaSigner?.IsLocalPlatformMedia(rawUrl)
-                ?? rawUrl.StartsWith("/api/v1/files/download/", StringComparison.OrdinalIgnoreCase);
-            string streamUrl = _mediaSigner != null
-                ? _mediaSigner.SignMediaUrl(rawUrl, userId)
-                : rawUrl;
+            if (!YouTubeUrlHelper.TryBuildEmbedUrl(rawUrl, out var embedUrl))
+            {
+                return BadRequest(new
+                {
+                    message = "Video lessons must use a valid YouTube URL. Direct server video delivery is disabled."
+                });
+            }
 
+            var userId = VideoAuthorizationHelper.GetUserId(User) ?? string.Empty;
             var identityLabel = User.FindFirst(ClaimTypes.Email)?.Value
                 ?? User.FindFirst(ClaimTypes.Name)?.Value
                 ?? userId;
 
             return Ok(new
             {
-                streamUrl,
-                isLocalHosted = isLocal,
+                streamUrl = embedUrl,
+                isLocalHosted = false,
+                provider = "youtube",
                 title = lesson.Title,
                 durationSeconds = lesson.DurationSeconds,
                 watermarkText = $"{identityLabel} · ID:{userId}",
@@ -246,11 +346,13 @@ namespace VideoClassesService.Controllers
             var chapter = await _courseService.GetChapterByIdAsync(lesson.ChapterId);
             var course = chapter != null ? await _courseService.GetCourseByIdAsync(chapter.CourseId) : null;
 
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
-            bool isStaff = User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin") ||
-                           (course != null && course.InstructorId == userId);
+            var userId = VideoAuthorizationHelper.GetUserId(User) ?? string.Empty;
+            bool canManage = course != null && VideoAuthorizationHelper.CanManageCourse(course, User);
+            if (canManage || VideoAuthorizationHelper.IsAdmin(User))
+                return (true, lesson, course, string.Empty);
 
-            if (isStaff || lesson.IsFree || (course != null && course.IsFree))
+            bool isPublished = course == null || course.Status == CourseStatus.Published;
+            if (isPublished && (lesson.IsFree || (course != null && course.IsFree)))
                 return (true, lesson, course, string.Empty);
 
             if (course != null)
@@ -267,14 +369,35 @@ namespace VideoClassesService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> UpdateLesson(string lessonId, [FromBody] Lesson lesson)
         {
-            var success = await _courseService.UpdateLessonAsync(lessonId, lesson);
-            return success ? Ok(new { message = "Lesson updated" }) : NotFound(new { message = "Lesson not found" });
+            var existing = await _courseService.GetLessonByIdAsync(lessonId);
+            if (existing == null) return NotFound(new { message = "Lesson not found" });
+
+            var chapter = await _courseService.GetChapterByIdAsync(existing.ChapterId);
+            var course = chapter != null ? await _courseService.GetCourseByIdAsync(chapter.CourseId) : null;
+            if (course == null || !VideoAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+
+            try
+            {
+                var success = await _courseService.UpdateLessonAsync(lessonId, lesson);
+                return success ? Ok(new { message = "Lesson updated" }) : NotFound(new { message = "Lesson not found" });
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
         }
 
         [HttpDelete("{lessonId}")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteLesson(string lessonId)
         {
+            var existing = await _courseService.GetLessonByIdAsync(lessonId);
+            if (existing == null) return NotFound(new { message = "Lesson not found" });
+
+            var chapter = await _courseService.GetChapterByIdAsync(existing.ChapterId);
+            var course = chapter != null ? await _courseService.GetCourseByIdAsync(chapter.CourseId) : null;
+            if (course == null || !VideoAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+
             var success = await _courseService.DeleteLessonAsync(lessonId);
             return success ? Ok(new { message = "Lesson deleted" }) : NotFound(new { message = "Lesson not found" });
         }
@@ -283,11 +406,12 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> UpdateProgress(string lessonId, [FromBody] ProgressUpdate update)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var success = await _progressService.UpdateLessonProgressAsync(
                 userId, update.CourseId, lessonId, update.WatchedSeconds, update.TotalSeconds);
 
-            if (!success) return BadRequest(new { message = "Failed to update progress" });
+            if (!success) return BadRequest(new { message = "Failed to update progress. Ensure you are enrolled in this course." });
             return Ok(new { message = "Progress updated" });
         }
 
@@ -295,7 +419,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> AddNote(string lessonId, [FromBody] AddNoteRequest request)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var note = new Note { Timestamp = request.Timestamp, Content = request.Content, CreatedAt = DateTime.UtcNow };
             var success = await _progressService.AddNoteAsync(userId, request.CourseId, lessonId, note);
             if (!success) return BadRequest(new { message = "Failed to add note. Ensure enrolled in course." });
@@ -306,7 +431,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> AddBookmark(string lessonId, [FromBody] AddBookmarkRequest request)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var success = await _progressService.AddBookmarkAsync(userId, request.CourseId, lessonId, request.Timestamp);
             if (!success) return BadRequest(new { message = "Failed to add bookmark. Ensure enrolled in course." });
             return Ok(new { message = "Bookmark added" });
@@ -320,7 +446,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> AddComment(string lessonId, [FromBody] AddCommentRequest request)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var userName = User.FindFirst(ClaimTypes.Name)?.Value ?? "Unknown";
 
             var comment = new VideoComment
@@ -345,7 +472,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> LikeComment(string commentId)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var success = await _commentService.LikeCommentAsync(commentId, userId);
             return success ? Ok(new { message = "Comment reaction updated" }) : NotFound(new { message = "Comment not found" });
         }
@@ -354,11 +482,11 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> DeleteComment(string commentId)
         {
-            var userId = User.FindFirst("userId")?.Value;
-            bool isStaff = User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var existing = await _commentService.GetCommentByIdAsync(commentId);
             if (existing == null) return NotFound(new { message = "Comment not found" });
-            if (existing.StudentId != userId && !isStaff)
+            if (existing.StudentId != userId && !VideoAuthorizationHelper.IsAdmin(User))
                 return Forbid();
 
             var deleted = await _commentService.DeleteCommentAsync(commentId);
@@ -382,7 +510,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> GetMyCourses()
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             return Ok(await _progressService.GetStudentCoursesAsync(userId));
         }
 
@@ -390,7 +519,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> GetCourseProgress(string courseId)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var progress = await _progressService.GetStudentProgressAsync(userId, courseId);
             if (progress == null) return NotFound(new { message = "No progress found" });
             return Ok(progress);
@@ -400,7 +530,8 @@ namespace VideoClassesService.Controllers
         [Authorize]
         public async Task<IActionResult> RateCourse(string courseId, [FromBody] RateCourseRequest request)
         {
-            var userId = User.FindFirst("userId")?.Value ?? string.Empty;
+            var userId = VideoAuthorizationHelper.GetUserId(User);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
             var success = await _progressService.RateCourseAsync(userId, courseId, request.Rating, request.Review);
             if (!success) return BadRequest(new { message = "Failed to rate course (rating must be 1-5 and user enrolled)" });
             return Ok(new { message = "Course rated" });
