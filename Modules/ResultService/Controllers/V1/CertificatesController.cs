@@ -19,19 +19,38 @@ namespace ResultService.Controllers
 
         private readonly EvaluationService _evalService;
         private readonly IPlatformCache? _cache;
+        private readonly ICertificateAccessResolver? _accessResolver;
 
-        public CertificatesController(EvaluationService evalService, IPlatformCache? cache = null)
+        public CertificatesController(
+            EvaluationService evalService,
+            IPlatformCache? cache = null,
+            ICertificateAccessResolver? accessResolver = null)
         {
             _evalService = evalService;
             _cache = cache;
+            _accessResolver = accessResolver;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
-        private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin") || User.IsInRole("System");
+        private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin") || User.IsInRole("System");
+        private bool IsStaff() => User.IsInRole("Teacher") || IsAdmin();
 
         [HttpGet]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> GetAll() => Ok(await _evalService.GetAllCertificatesAsync());
+        public async Task<IActionResult> GetAll()
+        {
+            var certs = await _evalService.GetAllCertificatesAsync();
+            if (IsAdmin())
+                return Ok(certs);
+
+            var teacherId = GetUserId();
+            if (string.IsNullOrWhiteSpace(teacherId)) return Unauthorized();
+            if (_accessResolver == null) return Ok(certs);
+
+            var managedExamIds = (await _accessResolver.GetTeacherManagedExamIdsAsync(teacherId))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return Ok(certs.Where(c => managedExamIds.Contains(c.ExamId)).ToList());
+        }
 
         [HttpGet("{certificateId}")]
         [Authorize]
@@ -39,9 +58,18 @@ namespace ResultService.Controllers
         {
             var cert = await _evalService.GetCertificateByIdAsync(certificateId);
             if (cert == null) return NotFound(new { message = "Certificate not found" });
-            if (!IsStaff() && cert.UserId != GetUserId()) return Forbid();
 
-            return Ok(cert);
+            var callerId = GetUserId();
+            if (IsAdmin() || cert.UserId == callerId)
+                return Ok(cert);
+
+            if (User.IsInRole("Teacher") && !string.IsNullOrWhiteSpace(callerId))
+            {
+                if (_accessResolver == null || await _accessResolver.CanTeacherManageExamAsync(callerId, cert.ExamId))
+                    return Ok(cert);
+            }
+
+            return Forbid();
         }
 
         [HttpPost("generate")]
@@ -51,16 +79,23 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByIdAsync(req.ResultId);
             if (result == null) return NotFound(new { message = "Result not found." });
 
+            var callerId = GetUserId();
             if (!IsStaff())
             {
-                if (result.UserId != GetUserId()) return Forbid();
+                if (result.UserId != callerId) return Forbid();
                 if (result.Status != ResultStatus.Published)
                     return BadRequest(new { message = "Certificates are only available after results are published." });
+            }
+            else if (!IsAdmin())
+            {
+                if (string.IsNullOrWhiteSpace(callerId)) return Unauthorized();
+                if (_accessResolver != null && !await _accessResolver.CanTeacherManageExamAsync(callerId, result.ExamId))
+                    return Forbid();
             }
 
             try
             {
-                var cert = await _evalService.GenerateCertificateAsync(req.ResultId);
+                var cert = await _evalService.GenerateCertificateAsync(req.ResultId, allowCalculatedForStaff: IsStaff());
                 return Ok(cert);
             }
             catch (Exception ex)
@@ -75,7 +110,16 @@ namespace ResultService.Controllers
         {
             var cert = await _evalService.GetCertificateByIdAsync(certificateId);
             if (cert == null) return NotFound(new { message = "Certificate not found." });
-            if (!IsStaff() && cert.UserId != GetUserId()) return Forbid();
+
+            var callerId = GetUserId();
+            if (!IsAdmin() && cert.UserId != callerId)
+            {
+                if (!User.IsInRole("Teacher") || string.IsNullOrWhiteSpace(callerId) ||
+                    (_accessResolver != null && !await _accessResolver.CanTeacherManageExamAsync(callerId, cert.ExamId)))
+                {
+                    return Forbid();
+                }
+            }
 
             if (_cache != null)
             {

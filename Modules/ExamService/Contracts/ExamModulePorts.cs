@@ -27,12 +27,29 @@ namespace ExamService.Services
 
         (byte[] Bytes, string ContentType, string FileName) GenerateExamSectionCsvTemplate();
     }
+    public interface IExamAnswerKeyEvaluationPort
+    {
+        Task<ExamAnswerKeyEvaluationSummary> EvaluateExamAttemptsAsync(
+            string examId,
+            bool publishResults = false,
+            CancellationToken cancellationToken = default);
+    }
 }
 
 namespace ExamService.Controllers.V1
 {
+    public sealed record ExamQuestionOptionDetail(string Id, string Text);
+
+    public sealed record ExamQuestionDetailDto(
+        string Id,
+        string QuestionText,
+        string Type,
+        List<ExamQuestionOptionDetail> Options);
+
     public interface IExamQuestionDetailResolver
     {
         Task<List<object>> ResolveQuestionsByIdsAsync(IReadOnlyList<string> questionIds);
+        Task<List<ExamQuestionDetailDto>> ResolveQuestionDetailsAsync(IReadOnlyList<string> questionIds) =>
+            Task.FromResult(new List<ExamQuestionDetailDto>());
     }
 }

@@ -61,12 +61,21 @@ namespace ResultService.Domain
             bool examNegativeMarking,
             double examNegativePct)
         {
+            double marksPerQuestion = q.Marks > 0 ? q.Marks : 1.0;
+            double negativePerQuestion = q.NegativeMarks.HasValue ? Math.Max(0, q.NegativeMarks.Value) : 0.0;
+
             var grade = new QuestionGrade
             {
                 QuestionId = q.QuestionId,
+                SectionId = q.SectionId,
+                SectionTitle = q.SectionTitle,
+                SectionOrderIndex = q.SectionOrderIndex,
+                MarksPerQuestion = marksPerQuestion,
+                NegativeMarksPerQuestion = negativePerQuestion,
                 MaxScore = q.Marks,
                 Score = 0,
                 IsCorrect = false,
+                Attempted = false,
                 NeedsManualGrading = false
             };
 
@@ -79,12 +88,14 @@ namespace ResultService.Domain
                           || !string.IsNullOrWhiteSpace(q.TextAnswer)
                           || !string.IsNullOrWhiteSpace(q.CodeAnswer);
 
+            grade.Attempted = attempted;
             if (!attempted)
             {
                 return grade;
             }
 
             if (qType.Equals("Subjective", StringComparison.OrdinalIgnoreCase)
+                || qType.Equals("LongAnswer", StringComparison.OrdinalIgnoreCase)
                 || qType.Equals("Essay", StringComparison.OrdinalIgnoreCase)
                 || qType.Equals("CodeEvaluation", StringComparison.OrdinalIgnoreCase)
                 || qType.Equals("Code", StringComparison.OrdinalIgnoreCase))
@@ -154,6 +165,56 @@ namespace ResultService.Domain
             }
 
             return grade;
+        }
+
+        public static List<SectionGrade> ComputeSectionBreakdown(IReadOnlyList<QuestionGrade> breakdown)
+        {
+            if (breakdown == null || breakdown.Count == 0)
+                return new List<SectionGrade>();
+
+            return breakdown
+                .GroupBy(b => new
+                {
+                    SectionId = string.IsNullOrWhiteSpace(b.SectionId) ? "general" : b.SectionId,
+                    SectionTitle = string.IsNullOrWhiteSpace(b.SectionTitle) ? "General" : b.SectionTitle,
+                    b.SectionOrderIndex
+                })
+                .OrderBy(g => g.Key.SectionOrderIndex)
+                .ThenBy(g => g.Key.SectionTitle, StringComparer.Ordinal)
+                .Select(g =>
+                {
+                    int totalQs = g.Count();
+                    int attempted = g.Count(x => x.Attempted || x.IsCorrect || x.Score != 0 || x.NeedsManualGrading);
+                    int correct = g.Count(x => x.IsCorrect);
+                    int wrong = g.Count(x => !x.IsCorrect && !x.NeedsManualGrading && (x.Attempted || x.Score < 0));
+                    int unattempted = Math.Max(0, totalQs - attempted);
+                    double positive = Math.Round(g.Where(x => x.Score > 0).Sum(x => x.Score), 2, MidpointRounding.AwayFromZero);
+                    double negative = Math.Round(g.Where(x => x.Score < 0).Sum(x => -x.Score), 2, MidpointRounding.AwayFromZero);
+                    double netScore = Math.Round(g.Sum(x => x.Score), 2, MidpointRounding.AwayFromZero);
+                    double maxScore = Math.Round(g.Sum(x => x.MaxScore), 2, MidpointRounding.AwayFromZero);
+                    double mpq = g.Select(x => x.MarksPerQuestion > 0 ? x.MarksPerQuestion : x.MaxScore).FirstOrDefault();
+                    double nmpq = g.Select(x => x.NegativeMarksPerQuestion).FirstOrDefault();
+
+                    return new SectionGrade
+                    {
+                        SectionId = g.Key.SectionId,
+                        SectionTitle = g.Key.SectionTitle,
+                        OrderIndex = g.Key.SectionOrderIndex,
+                        MarksPerQuestion = Math.Round(mpq, 2, MidpointRounding.AwayFromZero),
+                        NegativeMarksPerQuestion = Math.Round(nmpq, 2, MidpointRounding.AwayFromZero),
+                        TotalQuestions = totalQs,
+                        AttemptedQuestions = attempted,
+                        CorrectCount = correct,
+                        WrongCount = wrong,
+                        UnattemptedCount = unattempted,
+                        PositiveScore = positive,
+                        NegativeDeduction = negative,
+                        TotalScore = netScore,
+                        MaxScore = maxScore,
+                        Percentage = ComputePercentage(Math.Max(0, netScore), maxScore)
+                    };
+                })
+                .ToList();
         }
     }
 }

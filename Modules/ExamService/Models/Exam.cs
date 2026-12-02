@@ -9,6 +9,7 @@ namespace ExamService.Models
     // 1. CORE DATABASE ENTITIES
     // ==========================================
 
+    [BsonIgnoreExtraElements]
     public class Exam : IOwnedResource
     {
         [BsonIgnore]
@@ -24,6 +25,7 @@ namespace ExamService.Models
         public string Title { get; set; } = string.Empty;
 
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
 
         [Required]
         public int DurationMinutes { get; set; }
@@ -42,21 +44,20 @@ namespace ExamService.Models
         public List<string> QuestionIds { get; set; } = new();
         public List<ExamSection> Sections { get; set; } = new();
 
+        // Post-exam Answer Key (uploaded by Teacher/Admin/SuperAdmin after the exam)
+        public List<ExamAnswerKeyItem> AnswerKey { get; set; } = new();
+        public DateTime? AnswerKeyUploadedAt { get; set; }
+        public string? AnswerKeyUploadedBy { get; set; }
+
         // Exam Configuration
         public ExamSettings Settings { get; set; } = new();
         public ExamGrading Grading { get; set; } = new();
         public string? InstructionsHtml { get; set; }
 
-        public int TotalMarks { get; set; }
-        public int PassingMarks { get; set; }
-
-        [Range(0, 1000000)]
-        public decimal Price { get; set; } = 0m;
-        [Range(0, 1000000)]
-        public decimal DiscountPrice { get; set; } = 0m;
-
-        public decimal GetEffectivePrice() =>
-            DiscountPrice > 0 && DiscountPrice < Price ? DiscountPrice : Price;
+        public double DefaultMarksPerQuestion { get; set; } = 1.0;
+        public double DefaultNegativeMarksPerQuestion { get; set; } = 0.0;
+        public double TotalMarks { get; set; }
+        public double PassingMarks { get; set; }
 
         // Access Management
         public List<string> AllowedStudents { get; set; } = new(); // Empty = Public/All
@@ -64,10 +65,11 @@ namespace ExamService.Models
 
         // Version Control
         public string Version { get; set; } = "1.0";
-        public string? ParentExamId { get; set; } 
+        public string? ParentExamId { get; set; }
         public bool IsLatestVersion { get; set; } = true;
     }
 
+    [BsonIgnoreExtraElements]
     public class ExamSection
     {
         [BsonId]
@@ -77,9 +79,22 @@ namespace ExamService.Models
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public int OrderIndex { get; set; } = 0;
+        public double MarksPerQuestion { get; set; } = 1.0;
+        public double NegativeMarksPerQuestion { get; set; } = 0.0;
         public List<string> QuestionIds { get; set; } = new();
     }
 
+    [BsonIgnoreExtraElements]
+    public class ExamAnswerKeyItem
+    {
+        public string QuestionId { get; set; } = string.Empty;
+        public string? CorrectAnswer { get; set; }
+        public List<string> CorrectOptions { get; set; } = new();
+        public string UpdatedBy { get; set; } = string.Empty;
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    [BsonIgnoreExtraElements]
     public class ExamSettings
     {
         public bool RandomizeQuestions { get; set; } = false;
@@ -92,6 +107,7 @@ namespace ExamService.Models
         public int? GracePeriodMinutes { get; set; } = 5;
     }
 
+    [BsonIgnoreExtraElements]
     public class ExamGrading
     {
         public bool EnableNegativeMarking { get; set; } = false;
@@ -129,17 +145,18 @@ namespace ExamService.Models
     public class CreateExamRequest
     {
         public string CourseId { get; set; } = string.Empty;
-        
+
         [Required]
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
 
         [Required]
         [Range(1, 1440)]
         public int DurationMinutes { get; set; } = 60;
         public DateTime? ScheduledStartTime { get; set; }
         public DateTime? ScheduledEndTime { get; set; }
-        
+
         public ExamType Type { get; set; } = ExamType.MCQ;
         public ExamStatus? Status { get; set; }
 
@@ -148,16 +165,33 @@ namespace ExamService.Models
         public ExamSettings Settings { get; set; } = new();
         public ExamGrading Grading { get; set; } = new();
 
-        public int TotalMarks { get; set; }
-        public int PassingMarks { get; set; }
-        [Range(0, 1000000)]
-        public decimal Price { get; set; } = 0m;
-        [Range(0, 1000000)]
-        public decimal DiscountPrice { get; set; } = 0m;
+        public double DefaultMarksPerQuestion { get; set; } = 1.0;
+        public double DefaultNegativeMarksPerQuestion { get; set; } = 0.0;
+        public double TotalMarks { get; set; }
+        public double PassingMarks { get; set; }
 
         public List<string> AllowedStudents { get; set; } = new();
         public List<string> BlockedStudents { get; set; } = new();
         public string? InstructionsHtml { get; set; }
+    }
+
+    public class ExamAnswerKeyEntryRequest
+    {
+        [Required] public string QuestionId { get; set; } = string.Empty;
+        public string? CorrectAnswer { get; set; }
+        public List<string> CorrectOptions { get; set; } = new();
+    }
+
+    public class SaveExamAnswerKeyRequest
+    {
+        [Required] public List<ExamAnswerKeyEntryRequest> Entries { get; set; } = new();
+        public bool AutoEvaluate { get; set; } = true;
+        public bool PublishResults { get; set; } = false;
+    }
+
+    public class EvaluateExamWithAnswerKeyRequest
+    {
+        public bool PublishResults { get; set; } = false;
     }
 
     public class UpdateInstructionsRequest
@@ -174,9 +208,13 @@ namespace ExamService.Models
     {
         [Required] public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        [Range(0.01, 1000)]
+        public double MarksPerQuestion { get; set; } = 1.0;
+        [Range(0, 1000)]
+        public double NegativeMarksPerQuestion { get; set; } = 0.0;
     }
 
-    public class UpdateSectionRequest : CreateSectionRequest 
+    public class UpdateSectionRequest : CreateSectionRequest
     {
         public List<string> QuestionIds { get; set; } = new();
     }
@@ -204,6 +242,7 @@ namespace ExamService.Models
         public string CourseId { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
         public int DurationMinutes { get; set; }
         public DateTime? ScheduledStartTime { get; set; }
         public DateTime? ScheduledEndTime { get; set; }
@@ -214,10 +253,12 @@ namespace ExamService.Models
         public string Version { get; set; } = "1.0";
         public int QuestionCount { get; set; }
         public int SectionCount { get; set; }
-        public int TotalMarks { get; set; }
-        public int PassingMarks { get; set; }
-        public decimal Price { get; set; }
-        public decimal DiscountPrice { get; set; }
+        public double DefaultMarksPerQuestion { get; set; } = 1.0;
+        public double DefaultNegativeMarksPerQuestion { get; set; } = 0.0;
+        public double TotalMarks { get; set; }
+        public double PassingMarks { get; set; }
+        public bool HasAnswerKey { get; set; }
+        public DateTime? AnswerKeyUploadedAt { get; set; }
         public ExamSettings Settings { get; set; } = new();
         public ExamGrading Grading { get; set; } = new();
     }
@@ -228,7 +269,32 @@ namespace ExamService.Models
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public int OrderIndex { get; set; }
+        public double MarksPerQuestion { get; set; }
+        public double NegativeMarksPerQuestion { get; set; }
         public int QuestionCount { get; set; }
+        public double TotalMarks { get; set; }
+    }
+
+    public class ExamAnswerKeyEvaluationSummary
+    {
+        public string ExamId { get; set; } = string.Empty;
+        public int AttemptsFound { get; set; }
+        public int EvaluatedCount { get; set; }
+        public int PublishedCount { get; set; }
+        public int AwaitingManualCount { get; set; }
+        public int AnswerKeyCount { get; set; }
+        public string Message { get; set; } = string.Empty;
+    }
+
+    public class ExamAnswerKeyCsvImportResult
+    {
+        public string Message { get; set; } = string.Empty;
+        public int TotalRows { get; set; }
+        public int MatchedCount { get; set; }
+        public int FailedCount { get; set; }
+        public List<ExamCsvErrorDto> Errors { get; set; } = new();
+        public List<ExamAnswerKeyItem> SavedEntries { get; set; } = new();
+        public ExamAnswerKeyEvaluationSummary? Evaluation { get; set; }
     }
 
     public class ExamVersionDto
@@ -299,6 +365,10 @@ namespace ExamService.Models
         public int? QuestionType { get; set; }
         [Range(1, 500)]
         public int Count { get; set; } = 5;
+        [Range(0.01, 1000)]
+        public double MarksPerQuestion { get; set; } = 1.0;
+        [Range(0, 1000)]
+        public double NegativeMarksPerQuestion { get; set; } = 0.0;
     }
 
     public class AutoGenerateExamQuestionsRequest
@@ -315,15 +385,14 @@ namespace ExamService.Models
         [Required]
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
         [Range(1, 1440)]
         public int DurationMinutes { get; set; } = 60;
         public ExamType Type { get; set; } = ExamType.MCQ;
         public ExamStatus Status { get; set; } = ExamStatus.Draft;
-        public int? PassingMarks { get; set; }
-        [Range(0, 1000000)]
-        public decimal Price { get; set; } = 0m;
-        [Range(0, 1000000)]
-        public decimal DiscountPrice { get; set; } = 0m;
+        public double? PassingMarks { get; set; }
+        public double DefaultMarksPerQuestion { get; set; } = 1.0;
+        public double DefaultNegativeMarksPerQuestion { get; set; } = 0.0;
         public ExamSettings Settings { get; set; } = new();
         public ExamGrading Grading { get; set; } = new();
         public string? InstructionsHtml { get; set; }
@@ -334,6 +403,8 @@ namespace ExamService.Models
         public string SectionTitle { get; set; } = string.Empty;
         public int RequestedCount { get; set; }
         public int SelectedCount { get; set; }
+        public double MarksPerQuestion { get; set; } = 1.0;
+        public double NegativeMarksPerQuestion { get; set; } = 0.0;
         public double TotalMarks { get; set; }
         public List<string> QuestionIds { get; set; } = new();
         public List<object> Questions { get; set; } = new();

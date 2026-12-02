@@ -241,10 +241,17 @@ public class Phase9OwaspSecurityTests : IClassFixture<ExamApiFactory>
         Assert.Equal(HttpStatusCode.Forbidden, (await student2Client.PostAsync($"/api/v1/notifications/{notifId}/read", null)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await student2Client.DeleteAsync($"/api/v1/notifications/{notifId}")).StatusCode);
 
-        // Answer and submit Student 1's exam (ShowResultsImmediately=false -> Calculated, NOT Published)
+        // Answer and submit Student 1's exam (upload Answer Key with ShowResultsImmediately=false -> Calculated, NOT Published)
         (await student1Client.PutAsJsonAsync($"/api/v1/attempts/{attemptId}/responses/{qId}", new { selectedOption = "o1", revision = 1, clientRequestId = "p9-s1-r1" }))
             .EnsureSuccessStatusCode();
         (await student1Client.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        (await teacherAClient.PutAsJsonAsync($"/api/v1/exams/{freeExamId}/answer-key", new
+        {
+            entries = new[] { new { questionId = qId, correctAnswer = "o1", correctOptions = new[] { "o1" } } },
+            autoEvaluate = false,
+            publishResults = false
+        })).EnsureSuccessStatusCode();
 
         var evalResp = await teacherAClient.PostAsync($"/api/v1/results/evaluate/{attemptId}", null);
         evalResp.EnsureSuccessStatusCode();
@@ -337,9 +344,8 @@ public class Phase9OwaspSecurityTests : IClassFixture<ExamApiFactory>
         {
             questionText = "=cmd|'/C calc'!A0",
             type = 0,
-            options = new[] { new { id = "+1+1", text = "Opt" }, new { id = "o2", text = "Alt" } },
-            correctAnswer = "+1+1",
-            marks = 2.0,
+            options = new[] { new { id = "o1", text = "Opt" }, new { id = "o2", text = "Alt" } },
+            tags = new[] { "+1+1" },
             difficultyId = "easy"
         });
         formulaQ1.EnsureSuccessStatusCode();
@@ -349,11 +355,27 @@ public class Phase9OwaspSecurityTests : IClassFixture<ExamApiFactory>
             questionText = "@SUM(1,2)",
             type = 0,
             options = new[] { new { id = "o1", text = "A" }, new { id = "o2", text = "B" } },
-            correctAnswer = "-2+3",
-            marks = 2.0,
             difficultyId = "easy"
         });
         formulaQ2.EnsureSuccessStatusCode();
+
+        var formulaQ3 = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "-2+3",
+            type = 0,
+            options = new[] { new { id = "o1", text = "A" }, new { id = "o2", text = "B" } },
+            difficultyId = "easy"
+        });
+        formulaQ3.EnsureSuccessStatusCode();
+
+        var formulaQ4 = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "+1+1",
+            type = 0,
+            options = new[] { new { id = "o1", text = "A" }, new { id = "o2", text = "B" } },
+            difficultyId = "easy"
+        });
+        formulaQ4.EnsureSuccessStatusCode();
 
         var exportResp = await teacherClient.PostAsJsonAsync("/api/v1/questions/export", new { format = "csv" });
         exportResp.EnsureSuccessStatusCode();

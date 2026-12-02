@@ -114,6 +114,7 @@ namespace CourseService.Models.V1
         [Required] 
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
         public CourseLevel Level { get; set; } = CourseLevel.Beginner;
         
         [Range(0, 1000000, ErrorMessage = "Price cannot be negative.")]

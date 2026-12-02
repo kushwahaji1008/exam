@@ -457,21 +457,21 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             questionText = "What is 2 + 2?",
             type = 0, // MCQ
             options = new[] { new { id = "opt1", text = "4" }, new { id = "opt2", text = "5" } },
-            correctAnswer = "opt1",
-            marks = 5.0,
-            negativeMarks = 1.0,
             difficultyId = "easy"
         });
         q1Resp.EnsureSuccessStatusCode();
-        var q1Id = (await q1Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
+        var q1Obj = (await q1Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question");
+        var q1Id = q1Obj.GetProperty("id").GetString()!;
+        Assert.False(q1Obj.TryGetProperty("correctAnswer", out _));
+        Assert.False(q1Obj.TryGetProperty("marks", out _));
+        Assert.False(q1Obj.TryGetProperty("negativeMarks", out _));
+        Assert.False(q1Obj.TryGetProperty("explanation", out _));
 
         var q2Resp = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
         {
             questionText = "Select prime numbers",
             type = 1, // MultipleCorrect
             options = new[] { new { id = "p2", text = "2" }, new { id = "p3", text = "3" }, new { id = "p4", text = "4" } },
-            correctOptions = new[] { "p2", "p3" },
-            marks = 5.0,
             difficultyId = "medium"
         });
         q2Resp.EnsureSuccessStatusCode();
@@ -484,7 +484,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var studentBulkQ = await studentAClient.PostAsJsonAsync("/api/v1/questions/bulk", new[] { q1Id, q2Id });
         Assert.Equal(HttpStatusCode.Forbidden, studentBulkQ.StatusCode);
 
-        // 2. Create Exam with ShowResultsImmediately = true, TotalMarks = 10, PassingMarks = 6
+        // 2. Create Exam with section-based marks (5 marks per question), TotalMarks = 10, PassingMarks = 6
         var examResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
             courseId = "CRS-100",
@@ -492,7 +492,12 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             description = "Automated scoring test",
             durationMinutes = 45,
             type = 0,
-            questionIds = new[] { q1Id, q2Id },
+            questionIds = Array.Empty<string>(),
+            sections = new[]
+            {
+                new { title = "Core Section", description = "Part 1", orderIndex = 0, marksPerQuestion = 5.0, negativeMarksPerQuestion = 1.0, questionIds = new[] { q1Id, q2Id } }
+            },
+            defaultMarksPerQuestion = 5.0,
             totalMarks = 10,
             passingMarks = 6,
             settings = new { showResultsImmediately = true, requireProctoring = true, enableAutoSubmit = true },
@@ -546,14 +551,35 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.True(sessionAfter.GetProperty("riskScore").GetDouble() >= 22.0);
         Assert.Equal(HttpStatusCode.Forbidden, (await studentBClient.GetAsync($"/api/v1/proctoring/session/{sessionId}")).StatusCode);
 
-        // 5. Student A submits attempt -> Auto-evaluation creates 10/10 result + sends Notification!
+        // 5. Student A submits attempt -> PendingCalculation awaiting Answer Key -> Teacher uploads Answer Key -> Auto-matches to 10/10 + Notification!
         var submitResp = await studentAClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null);
         submitResp.EnsureSuccessStatusCode();
+
+        // Single-attempt enforcement: Student A cannot start a second attempt once submitted
+        var reexamResp = await studentAClient.PostAsJsonAsync("/api/v1/attempts", new { examId });
+        Assert.Equal(HttpStatusCode.BadRequest, reexamResp.StatusCode);
+
+        var pendingResults = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/exams/{examId}/results");
+        Assert.Equal(0, pendingResults[0].GetProperty("status").GetInt32()); // PendingCalculation
+        Assert.True(pendingResults[0].GetProperty("isAwaitingAnswerKey").GetBoolean());
+
+        var saveKeyResp = await teacherClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new object[]
+            {
+                new { questionId = q1Id, correctAnswer = "opt1", correctOptions = new[] { "opt1" } },
+                new { questionId = q2Id, correctOptions = new[] { "p2", "p3" } }
+            },
+            autoEvaluate = true,
+            publishResults = true
+        });
+        saveKeyResp.EnsureSuccessStatusCode();
 
         var resultResp = await studentAClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
         var resultId = resultResp.GetProperty("id").GetString()!;
         Assert.Equal(10.0, resultResp.GetProperty("totalScore").GetDouble());
         Assert.True(resultResp.GetProperty("isPassed").GetBoolean());
+        Assert.Single(resultResp.GetProperty("sectionBreakdown").EnumerateArray());
 
         // Student B cannot read Student A's result or report
         Assert.Equal(HttpStatusCode.Forbidden, (await studentBClient.GetAsync($"/api/v1/results/{resultId}")).StatusCode);
@@ -660,7 +686,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         {
             questions = new[]
             {
-                new { questionText = "Imported Q1", type = 0, correctAnswer = "A", marks = 2.0, difficultyId = "easy" }
+                new { questionText = "Imported Q1", type = 0, difficultyId = "easy" }
             }
         });
         importResp.EnsureSuccessStatusCode();
@@ -765,11 +791,11 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         }
 
         var mixedCsv = string.Join("\n",
-            "QuestionText,Type,OptionA,OptionB,OptionC,OptionD,CorrectAnswer,CorrectOptions,Marks,NegativeMarks,Difficulty,Category,Subject,Topic,Explanation",
-            "\"What is 2 + 2, reliably?\",MCQ,3,4,5,6,B,,2,0.5,Easy,Arithmetic,Elementary Math,Addition,Two plus two equals four",
-            "Select all prime numbers,MultipleCorrect,2,4,5,9,,A|C,4,0,Medium,Arithmetic,Number Theory,Primes,2 and 5 are prime",
-            "Earth orbits the Sun.,TrueFalse,,,,,True,,1,0,Easy,Astronomy,Planetary Science,Solar System,Simple astronomy fact",
-            "Invalid broken MCQ without options,MCQ,,,,,A,,2,0,Easy,Arithmetic,Elementary Math,Addition,Missing options row");
+            "QuestionText,Type,OptionA,OptionB,OptionC,OptionD,Difficulty,Category,Subject,Topic",
+            "\"What is 2 + 2, reliably?\",MCQ,3,4,5,6,Easy,Arithmetic,Elementary Math,Addition",
+            "Select all prime numbers,MultipleCorrect,2,4,5,9,Medium,Arithmetic,Number Theory,Primes",
+            "Earth orbits the Sun.,TrueFalse,,,,,Easy,Astronomy,Planetary Science,Solar System",
+            "Invalid broken MCQ without options,MCQ,,,,,Easy,Arithmetic,Elementary Math,Addition");
 
         // 4. Dry-run validates and reports both valid rows and exact error row without persisting
         using (var dryForm = new MultipartFormDataContent())
@@ -845,14 +871,13 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Single(filteredQuestions!);
         Assert.Equal(mcqId, filteredQuestions![0].GetProperty("id").GetString());
 
-        // 7. End-to-End compatibility check: create exam with CSV-imported questions and verify student attempt auto-grades to 100%
+        // 7. End-to-End compatibility check: create exam with CSV-imported questions + section marks, upload answer key post-exam -> verify 100%
         var mcqDetail = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/questions/{mcqId}");
         var multiDetail = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/questions/{multiId}");
         var tfDetail = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/questions/{tfId}");
 
+        Assert.False(mcqDetail.TryGetProperty("correctAnswer", out _));
         var mcqOptBId = mcqDetail.GetProperty("options")[1].GetProperty("id").GetString()!;
-        Assert.Equal(mcqOptBId, mcqDetail.GetProperty("correctAnswer").GetString());
-
         var multiOptAId = multiDetail.GetProperty("options")[0].GetProperty("id").GetString()!;
         var multiOptCId = multiDetail.GetProperty("options")[2].GetProperty("id").GetString()!;
         var tfOptTrueId = tfDetail.GetProperty("options")[0].GetProperty("id").GetString()!;
@@ -861,7 +886,13 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         {
             title = "CSV Imported Question Exam",
             durationMinutes = 30,
-            questionIds = new[] { mcqId, multiId, tfId },
+            questionIds = Array.Empty<string>(),
+            sections = new[]
+            {
+                new { title = "Section 1", orderIndex = 0, marksPerQuestion = 2.0, negativeMarksPerQuestion = 0.5, questionIds = new[] { mcqId } },
+                new { title = "Section 2", orderIndex = 1, marksPerQuestion = 4.0, negativeMarksPerQuestion = 0.0, questionIds = new[] { multiId } },
+                new { title = "Section 3", orderIndex = 2, marksPerQuestion = 1.0, negativeMarksPerQuestion = 0.0, questionIds = new[] { tfId } }
+            },
             settings = new { showResultsImmediately = true }
         });
         examCreateResp.EnsureSuccessStatusCode();
@@ -891,11 +922,24 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         (await studentClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
 
+        (await teacherClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new object[]
+            {
+                new { questionId = mcqId, correctAnswer = mcqOptBId, correctOptions = new[] { mcqOptBId } },
+                new { questionId = multiId, correctOptions = new[] { multiOptAId, multiOptCId } },
+                new { questionId = tfId, correctAnswer = tfOptTrueId, correctOptions = new[] { tfOptTrueId } }
+            },
+            autoEvaluate = true,
+            publishResults = true
+        })).EnsureSuccessStatusCode();
+
         var resultDoc = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
         Assert.Equal(7.0, resultDoc.GetProperty("totalScore").GetDouble()); // 2 + 4 + 1 = 7
         Assert.Equal(7.0, resultDoc.GetProperty("maxScore").GetDouble());
         Assert.Equal(100.0, resultDoc.GetProperty("percentage").GetDouble());
         Assert.True(resultDoc.GetProperty("isPassed").GetBoolean());
+        Assert.Equal(3, resultDoc.GetProperty("sectionBreakdown").GetArrayLength());
 
         // Prevent unused warning on studentId
         Assert.False(string.IsNullOrEmpty(studentId));
@@ -1152,9 +1196,9 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var secAText = $"ExamOnly Capital Q {uniqueSuffix}";
         var secBText = $"ExamOnly Primes Q {uniqueSuffix}";
         var examCsv = string.Join("\n",
-            "Section,QuestionText,Type,OptionA,OptionB,OptionC,OptionD,CorrectAnswer,CorrectOptions,Marks,NegativeMarks,Difficulty,Explanation",
-            $"\"Section A - Core\",\"{secAText}\",\"MCQ\",\"Paris\",\"Berlin\",\"Rome\",\"Madrid\",\"A\",\"\",2,0,\"Easy\",\"Capital of France\"",
-            $"\"Section B - Logic\",\"{secBText}\",\"MultipleCorrect\",\"2\",\"4\",\"3\",\"6\",\"\",\"A|C\",4,0,\"Medium\",\"2 and 3 are prime\""
+            "Section,QuestionText,Type,OptionA,OptionB,OptionC,OptionD,Difficulty",
+            $"\"Section A - Core\",\"{secAText}\",\"MCQ\",\"Paris\",\"Berlin\",\"Rome\",\"Madrid\",\"Easy\"",
+            $"\"Section B - Logic\",\"{secBText}\",\"MultipleCorrect\",\"2\",\"4\",\"3\",\"6\",\"Medium\""
         );
 
         using (var dryForm = new MultipartFormDataContent())
@@ -1186,7 +1230,6 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             var sec0 = sectionsArr[0];
             Assert.Equal("Section A - Core", sec0.GetProperty("sectionTitle").GetString());
             Assert.Equal(1, sec0.GetProperty("questionCount").GetInt32());
-            Assert.Equal(2.0, sec0.GetProperty("totalMarks").GetDouble());
             var sec0Q = sec0.GetProperty("questions")[0];
             q1Id = sec0Q.GetProperty("id").GetString()!;
             Assert.True(sec0Q.GetProperty("isExamExclusive").GetBoolean());
@@ -1195,7 +1238,6 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             var sec1 = sectionsArr[1];
             Assert.Equal("Section B - Logic", sec1.GetProperty("sectionTitle").GetString());
             Assert.Equal(1, sec1.GetProperty("questionCount").GetInt32());
-            Assert.Equal(4.0, sec1.GetProperty("totalMarks").GetDouble());
             var sec1Q = sec1.GetProperty("questions")[0];
             q2Id = sec1Q.GetProperty("id").GetString()!;
             Assert.True(sec1Q.GetProperty("isExamExclusive").GetBoolean());
@@ -1203,7 +1245,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             q2CorrectOptCId = sec1Q.GetProperty("options")[2].GetProperty("id").GetString()!;
         }
 
-        // Create Exam using section structure only (no global questionIds) and verify isolation from Question Bank
+        // Create Exam using section structure only (no global questionIds) with section-level scoring and verify isolation from Question Bank
         var examCreateResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
             title = $"Exclusive CSV Sections Exam {uniqueSuffix}",
@@ -1211,8 +1253,8 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             questionIds = Array.Empty<string>(),
             sections = new[]
             {
-                new { title = "Section A - Core", description = "Part A", orderIndex = 0, questionIds = new[] { q1Id } },
-                new { title = "Section B - Logic", description = "Part B", orderIndex = 1, questionIds = new[] { q2Id } }
+                new { title = "Section A - Core", description = "Part A", orderIndex = 0, marksPerQuestion = 2.0, negativeMarksPerQuestion = 0.0, questionIds = new[] { q1Id } },
+                new { title = "Section B - Logic", description = "Part B", orderIndex = 1, marksPerQuestion = 4.0, negativeMarksPerQuestion = 0.0, questionIds = new[] { q2Id } }
             },
             totalMarks = 6,
             passingMarks = 3,
@@ -1259,6 +1301,23 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         })).EnsureSuccessStatusCode();
 
         (await studentClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        // Upload Answer Key via CSV template/import after exam & auto-match
+        var akTplResp = await teacherClient.GetAsync($"/api/v1/exams/{examId}/answer-key/template");
+        akTplResp.EnsureSuccessStatusCode();
+        var akCsv = string.Join("\n",
+            "Section,QuestionId,QuestionText,Type,Options,CorrectAnswer,CorrectOptions",
+            $"Section A - Core,{q1Id},\"{secAText}\",MCQ,\"\",A,",
+            $"Section B - Logic,{q2Id},\"{secBText}\",MultipleCorrect,\"\",,A|C");
+        using (var akForm = new MultipartFormDataContent())
+        {
+            akForm.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(akCsv)), "file", "ak.csv");
+            var akResp = await teacherClient.PostAsync($"/api/v1/exams/{examId}/answer-key/import-csv?autoEvaluate=true&publishResults=true", akForm);
+            akResp.EnsureSuccessStatusCode();
+            var akDoc = await akResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(2, akDoc.GetProperty("matchedCount").GetInt32());
+        }
+
         var attemptResult = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
         Assert.Equal(6.0, attemptResult.GetProperty("totalScore").GetDouble());
         Assert.Equal(6.0, attemptResult.GetProperty("maxScore").GetDouble());
@@ -1270,14 +1329,14 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var topicOptics = $"Optics_{uniqueSuffix}";
         var topicThermo = $"Thermo_{uniqueSuffix}";
         var bankCsv = string.Join("\n",
-            "QuestionText,Type,OptionA,OptionB,OptionC,OptionD,CorrectAnswer,Marks,Difficulty,Category,Subject,Topic",
-            $"\"Optics Q1 {uniqueSuffix}\",\"MCQ\",\"Refraction\",\"Diffraction\",\"Reflection\",\"Dispersion\",\"A\",2,\"Easy\",\"Science\",\"{subName}\",\"{topicOptics}\"",
-            $"\"Optics Q2 {uniqueSuffix}\",\"MCQ\",\"Concave\",\"Convex\",\"Plane\",\"Cylindrical\",\"B\",2,\"Easy\",\"Science\",\"{subName}\",\"{topicOptics}\"",
-            $"\"Optics Q3 {uniqueSuffix}\",\"MCQ\",\"3e8\",\"3e6\",\"3e5\",\"3e4\",\"A\",2,\"Medium\",\"Science\",\"{subName}\",\"{topicOptics}\"",
-            $"\"Optics Q4 {uniqueSuffix}\",\"MCQ\",\"Virtual\",\"Real\",\"Inverted\",\"None\",\"A\",2,\"Medium\",\"Science\",\"{subName}\",\"{topicOptics}\"",
-            $"\"Thermo Q1 {uniqueSuffix}\",\"MCQ\",\"Energy conservation\",\"Entropy\",\"Zero Kelvin\",\"Pressure\",\"A\",3,\"Medium\",\"Science\",\"{subName}\",\"{topicThermo}\"",
-            $"\"Thermo Q2 {uniqueSuffix}\",\"MCQ\",\"Entropy increases\",\"Force equals ma\",\"Constant volume\",\"Ideal gas\",\"A\",3,\"Medium\",\"Science\",\"{subName}\",\"{topicThermo}\"",
-            $"\"Thermo Q3 {uniqueSuffix}\",\"MCQ\",\"Isochoric\",\"Adiabatic\",\"Isobaric\",\"Isothermal\",\"B\",3,\"Hard\",\"Science\",\"{subName}\",\"{topicThermo}\""
+            "QuestionText,Type,OptionA,OptionB,OptionC,OptionD,Difficulty,Category,Subject,Topic",
+            $"\"Optics Q1 {uniqueSuffix}\",\"MCQ\",\"Refraction\",\"Diffraction\",\"Reflection\",\"Dispersion\",\"Easy\",\"Science\",\"{subName}\",\"{topicOptics}\"",
+            $"\"Optics Q2 {uniqueSuffix}\",\"MCQ\",\"Concave\",\"Convex\",\"Plane\",\"Cylindrical\",\"Easy\",\"Science\",\"{subName}\",\"{topicOptics}\"",
+            $"\"Optics Q3 {uniqueSuffix}\",\"MCQ\",\"3e8\",\"3e6\",\"3e5\",\"3e4\",\"Medium\",\"Science\",\"{subName}\",\"{topicOptics}\"",
+            $"\"Optics Q4 {uniqueSuffix}\",\"MCQ\",\"Virtual\",\"Real\",\"Inverted\",\"None\",\"Medium\",\"Science\",\"{subName}\",\"{topicOptics}\"",
+            $"\"Thermo Q1 {uniqueSuffix}\",\"MCQ\",\"Energy conservation\",\"Entropy\",\"Zero Kelvin\",\"Pressure\",\"Medium\",\"Science\",\"{subName}\",\"{topicThermo}\"",
+            $"\"Thermo Q2 {uniqueSuffix}\",\"MCQ\",\"Entropy increases\",\"Force equals ma\",\"Constant volume\",\"Ideal gas\",\"Medium\",\"Science\",\"{subName}\",\"{topicThermo}\"",
+            $"\"Thermo Q3 {uniqueSuffix}\",\"MCQ\",\"Isochoric\",\"Adiabatic\",\"Isobaric\",\"Isothermal\",\"Hard\",\"Science\",\"{subName}\",\"{topicThermo}\""
         );
 
         using (var bankForm = new MultipartFormDataContent())
@@ -1289,15 +1348,15 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             Assert.Equal(7, seedDoc.GetProperty("importedCount").GetInt32());
         }
 
-        // Auto-generate sections randomly by Subject and Topic
+        // Auto-generate sections randomly by Subject and Topic with per-section marks
         var autoGenResp = await teacherClient.PostAsJsonAsync("/api/v1/exams/auto-generate-questions", new
         {
             onlyPublished = true,
             allowPartial = false,
             rules = new object[]
             {
-                new { sectionTitle = "Optics Section", subject = subName, topic = topicOptics, count = 2 },
-                new { sectionTitle = "Thermo Section", subject = subName, topic = topicThermo, count = 2 }
+                new { sectionTitle = "Optics Section", subject = subName, topic = topicOptics, count = 2, marksPerQuestion = 2.0 },
+                new { sectionTitle = "Thermo Section", subject = subName, topic = topicThermo, count = 2, marksPerQuestion = 3.0 }
             }
         });
         autoGenResp.EnsureSuccessStatusCode();
@@ -1484,11 +1543,9 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         var qResp = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
         {
-            questionText = "Paid exam Q1?",
+            questionText = "Paid series/course exam Q1?",
             type = 0,
             options = new[] { new { id = "optA", text = "42" }, new { id = "optB", text = "99" } },
-            correctAnswer = "optA",
-            marks = 5.0,
             difficultyId = "easy"
         });
         qResp.EnsureSuccessStatusCode();
@@ -1507,13 +1564,11 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         var ex1Resp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
-            title = "Paid Mock Test 1",
+            title = "Series Mock Test 1",
             durationMinutes = 30,
             questionIds = new[] { qId },
             totalMarks = 5,
-            passingMarks = 2,
-            price = 120m,
-            discountPrice = 60m
+            passingMarks = 2
         });
         ex1Resp.EnsureSuccessStatusCode();
         var exam1Id = (await ex1Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
@@ -1521,40 +1576,44 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         var ex2Resp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
-            title = "Series Mock Test 2",
+            title = "Course Included Exam 2",
+            courseId,
             durationMinutes = 30,
             questionIds = new[] { qId },
             totalMarks = 5,
-            passingMarks = 2,
-            price = 90m
+            passingMarks = 2
         });
         ex2Resp.EnsureSuccessStatusCode();
         var exam2Id = (await ex2Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
         (await teacherClient.PostAsync($"/api/v1/exams/{exam2Id}/activate", null)).EnsureSuccessStatusCode();
 
+        // Series priced 120 with 60 discount (effective 60 coins) containing exam1Id
         var serResp = await teacherClient.PostAsJsonAsync("/api/v1/exam-series", new
         {
             title = "Pro Exam Series",
             description = "Unlocks bundled exams",
-            price = 100m,
-            discountPrice = 0m
+            price = 120m,
+            discountPrice = 60m,
+            isPublished = true
         });
         serResp.EnsureSuccessStatusCode();
         var seriesId = (await serResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
-        (await teacherClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/add-exam", new { examId = exam2Id })).EnsureSuccessStatusCode();
+        (await teacherClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/add-exam", new { examId = exam1Id })).EnsureSuccessStatusCode();
 
-        // 6. Paid Exam Gating + Purchase with Referral Coins (Student B: 100 coins -> buys 60-coin exam -> 40 coins left)
+        // 6. Direct buy-exam is disabled; exam bundled in paid ExamSeries requires buying the series (60 coins -> 40 coins left)
+        Assert.Equal(HttpStatusCode.BadRequest, (await clientB.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = exam1Id })).StatusCode);
+
         var unpurchasedStart = await clientB.PostAsJsonAsync("/api/v1/attempts", new { examId = exam1Id });
         Assert.Equal(HttpStatusCode.BadRequest, unpurchasedStart.StatusCode);
 
         var accessBefore = await clientB.GetFromJsonAsync<JsonElement>($"/api/v1/Enrollment/check-exam-access/{exam1Id}");
         Assert.False(accessBefore.GetProperty("hasAccess").GetBoolean());
-        Assert.Equal(60m, accessBefore.GetProperty("effectivePrice").GetDecimal());
+        Assert.True(accessBefore.GetProperty("requiresCourseOrSeries").GetBoolean());
 
-        (await clientB.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = exam1Id })).EnsureSuccessStatusCode();
+        (await clientB.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId })).EnsureSuccessStatusCode();
 
-        // Re-buying same exam returns BadRequest without double-debiting
-        Assert.Equal(HttpStatusCode.BadRequest, (await clientB.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = exam1Id })).StatusCode);
+        // Re-buying same series returns BadRequest without double-debiting
+        Assert.Equal(HttpStatusCode.BadRequest, (await clientB.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId })).StatusCode);
 
         var balB2 = await clientB.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
         Assert.Equal(40m, balB2.GetProperty("balance").GetDecimal());
@@ -1566,15 +1625,29 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var poorBuyCourse = await clientB.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId });
         Assert.Equal(HttpStatusCode.BadRequest, poorBuyCourse.StatusCode);
 
-        // 7. Student C (100 coins) buys 80-coin Course -> balance drops to 20 coins
+        // 7. Student C (100 coins) buys 80-coin Course -> balance drops to 20 coins and exam2Id inside Course unlocks automatically
         (await clientC.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId })).EnsureSuccessStatusCode();
         var balC2 = await clientC.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
         Assert.Equal(20m, balC2.GetProperty("balance").GetDecimal());
         var crsAccessC = await clientC.GetFromJsonAsync<JsonElement>($"/api/v1/Enrollment/check-access/{courseId}");
         Assert.True(crsAccessC.GetProperty("hasAccess").GetBoolean());
+        var courseExamStartC = await clientC.PostAsJsonAsync("/api/v1/attempts", new { examId = exam2Id });
+        courseExamStartC.EnsureSuccessStatusCode();
 
-        // 8. Student A (200 coins) buys 100-coin Exam Series -> balance 100 coins, exam2 inside series unlocked & startable
-        (await clientA.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId })).EnsureSuccessStatusCode();
+        // 8. Student A (200 coins) buys a 100-coin Exam Series -> balance 100 coins, exam2 inside series unlocked & startable
+        var ser2Resp = await teacherClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Master Exam Series",
+            description = "100-coin bundle containing exam2",
+            price = 100m,
+            discountPrice = 0m,
+            isPublished = true
+        });
+        ser2Resp.EnsureSuccessStatusCode();
+        var series2Id = (await ser2Resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
+        (await teacherClient.PostAsJsonAsync($"/api/v1/exam-series/{series2Id}/add-exam", new { examId = exam2Id })).EnsureSuccessStatusCode();
+
+        (await clientA.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId = series2Id })).EnsureSuccessStatusCode();
         var balA3 = await clientA.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
         Assert.Equal(100m, balA3.GetProperty("balance").GetDecimal());
 
@@ -1600,7 +1673,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         using var teacherClient = _factory.CreateClient();
         teacherClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherToken);
 
-        // 1. Validation rejections (end < start, passing > total, discount > price)
+        // 1. Validation rejections (end < start, passing > total, negativeMarks > marks)
         var now = DateTime.UtcNow;
         Assert.Equal(HttpStatusCode.BadRequest, (await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
@@ -1622,15 +1695,15 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         Assert.Equal(HttpStatusCode.BadRequest, (await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
-            title = "Invalid Discount",
+            title = "Invalid Negative Marks",
             durationMinutes = 30,
             totalMarks = 20,
             passingMarks = 10,
-            price = 50m,
-            discountPrice = 90m
+            defaultMarksPerQuestion = 2.0,
+            defaultNegativeMarksPerQuestion = 5.0
         })).StatusCode);
 
-        // 2. Single atomic POST /api/v1/exams persists status (Active), blockedStudents, blank-title section normalization & price
+        // 2. Single atomic POST /api/v1/exams persists status (Active), blockedStudents, blank-title section normalization & section scoring (no exam price)
         var createResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
             courseId = "",
@@ -1644,13 +1717,13 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             questionIds = Array.Empty<string>(),
             sections = new[]
             {
-                new { title = "", description = "", orderIndex = 0, questionIds = Array.Empty<string>() },
-                new { title = "Part B", description = "Second", orderIndex = 1, questionIds = Array.Empty<string>() }
+                new { title = "", description = "", orderIndex = 0, marksPerQuestion = 4.0, negativeMarksPerQuestion = 1.0, questionIds = Array.Empty<string>() },
+                new { title = "Part B", description = "Second", orderIndex = 1, marksPerQuestion = 2.0, negativeMarksPerQuestion = 0.5, questionIds = Array.Empty<string>() }
             },
+            defaultMarksPerQuestion = 2.5,
+            defaultNegativeMarksPerQuestion = 0.5,
             totalMarks = 50,
             passingMarks = 20,
-            price = 40m,
-            discountPrice = 25m,
             allowedStudents = Array.Empty<string>(),
             blockedStudents = new[] { studentId }
         });
@@ -1659,10 +1732,12 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var examId = createdDto.GetProperty("examId").GetString()!;
         Assert.Equal(3, createdDto.GetProperty("status").GetInt32()); // ExamStatus.Active directly on create!
         Assert.Equal(2, createdDto.GetProperty("sectionCount").GetInt32());
-        Assert.Equal(25m, createdDto.GetProperty("discountPrice").GetDecimal());
+        Assert.False(createdDto.TryGetProperty("price", out _));
+        Assert.Equal(2.5, createdDto.GetProperty("defaultMarksPerQuestion").GetDouble());
 
         var fetchedExam = await teacherClient.GetFromJsonAsync<JsonElement>($"/api/v1/exams/{examId}");
         Assert.Equal("Section 1", fetchedExam.GetProperty("sections")[0].GetProperty("title").GetString());
+        Assert.Equal(4.0, fetchedExam.GetProperty("sections")[0].GetProperty("marksPerQuestion").GetDouble());
         Assert.Equal(studentId, fetchedExam.GetProperty("blockedStudents")[0].GetString());
 
         // 3. PUT update tolerates empty section titles & omitted createdBy cleanly
@@ -1678,12 +1753,10 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             questionIds = Array.Empty<string>(),
             sections = new[]
             {
-                new { title = "", description = "", orderIndex = 0, questionIds = Array.Empty<string>() }
+                new { title = "", description = "", orderIndex = 0, marksPerQuestion = 3.0, negativeMarksPerQuestion = 0.5, questionIds = Array.Empty<string>() }
             },
             totalMarks = 100,
             passingMarks = 40,
-            price = 0m,
-            discountPrice = 0m,
             allowedStudents = Array.Empty<string>(),
             blockedStudents = Array.Empty<string>()
         });
@@ -1870,6 +1943,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             type = 0,
             status = 3, // Active
             questionIds = new[] { q1Id },
+            defaultMarksPerQuestion = 4.0,
             totalMarks = 4,
             passingMarks = 2,
             settings = new { showResultsImmediately = true, enableAutoSubmit = true }
@@ -1956,13 +2030,25 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.True(timer.TryGetProperty("expiresAt", out _));
         Assert.True(timer.GetProperty("timeRemainingSeconds").GetInt32() > 1000);
 
-        // 6. Idempotent submission evaluates opt2 (4/4) and marks outbox Processed
+        // 6. Idempotent submission waits for post-exam Answer Key, then uploading key evaluates opt2 (4/4) and marks outbox Processed
         var submit1 = await studentAClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null);
         submit1.EnsureSuccessStatusCode();
         var submit2 = await studentAClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null);
         submit2.EnsureSuccessStatusCode();
         var submit2Json = await submit2.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(submit2Json.GetProperty("alreadySubmitted").GetBoolean());
+
+        // Single attempt enforcement: cannot retake once submitted
+        var retakeResp = await studentAClient.PostAsJsonAsync("/api/v1/attempts", new { examId });
+        Assert.Equal(HttpStatusCode.BadRequest, retakeResp.StatusCode);
+
+        // Teacher uploads Answer Key post-exam -> evaluates Student A's submitted attempt to 4.0/4.0
+        (await teacherClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new[] { new { questionId = q1Id, correctAnswer = "opt2", correctOptions = new[] { "opt2" } } },
+            autoEvaluate = true,
+            publishResults = true
+        })).EnsureSuccessStatusCode();
 
         var result = await studentAClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
         Assert.Equal(4.0, result.GetProperty("totalScore").GetDouble());
@@ -2018,15 +2104,12 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         using var studentBClient = _factory.CreateClient();
         studentBClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentBToken);
 
-        // 1. Create MCQ (2m) + two Subjective questions (4m each) => total 10 marks, ShowResultsImmediately = false
+        // 1. Create MCQ (2m in Sec 1) + two Subjective questions (4m each in Sec 2) => total 10 marks, ShowResultsImmediately = false
         var qMcq = await (await teacherClient.PostAsJsonAsync("/api/v1/questions", new
         {
             questionText = "Phase 4 MCQ",
             type = 0,
             options = new[] { new { id = "a", text = "No" }, new { id = "b", text = "Yes" } },
-            correctAnswer = "b",
-            correctOptions = new[] { "b" },
-            marks = 2.0,
             difficultyId = "easy"
         })).Content.ReadFromJsonAsync<JsonElement>();
         var qMcqId = qMcq.GetProperty("question").GetProperty("id").GetString()!;
@@ -2035,7 +2118,6 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         {
             questionText = "Explain CAP theorem",
             type = 3, // Subjective
-            marks = 4.0,
             difficultyId = "medium"
         })).Content.ReadFromJsonAsync<JsonElement>();
         var qSub1Id = qSub1.GetProperty("question").GetProperty("id").GetString()!;
@@ -2044,7 +2126,6 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         {
             questionText = "Explain Consistent Hashing",
             type = 3, // Subjective
-            marks = 4.0,
             difficultyId = "medium"
         })).Content.ReadFromJsonAsync<JsonElement>();
         var qSub2Id = qSub2.GetProperty("question").GetProperty("id").GetString()!;
@@ -2054,9 +2135,14 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             courseId = "CRS-P4",
             title = "Phase 4 Proctored Subjective Exam",
             durationMinutes = 45,
-            type = 0,
+            type = 2, // Mixed
             status = 3, // Active
-            questionIds = new[] { qMcqId, qSub1Id, qSub2Id },
+            questionIds = Array.Empty<string>(),
+            sections = new[]
+            {
+                new { title = "Objective Part", orderIndex = 0, marksPerQuestion = 2.0, negativeMarksPerQuestion = 0.0, questionIds = new[] { qMcqId } },
+                new { title = "Subjective Part", orderIndex = 1, marksPerQuestion = 4.0, negativeMarksPerQuestion = 0.0, questionIds = new[] { qSub1Id, qSub2Id } }
+            },
             totalMarks = 10,
             passingMarks = 4,
             settings = new { showResultsImmediately = false, requireProctoring = true, enableAutoSubmit = true }
@@ -2114,6 +2200,14 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         (await studentAClient.PutAsJsonAsync($"/api/v1/attempts/{attemptId}/responses/{qSub1Id}", new { textAnswer = "Consistency, Availability, Partition tolerance", revision = 1, clientRequestId = "p4-q2" })).EnsureSuccessStatusCode();
         (await studentAClient.PutAsJsonAsync($"/api/v1/attempts/{attemptId}/responses/{qSub2Id}", new { textAnswer = "Hash ring with virtual nodes", revision = 1, clientRequestId = "p4-q3" })).EnsureSuccessStatusCode();
         (await studentAClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        // Teacher uploads post-exam answer key for MCQ -> auto-matches MCQ while subjective stays AwaitingManualGrading
+        (await teacherClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new[] { new { questionId = qMcqId, correctAnswer = "b", correctOptions = new[] { "b" } } },
+            autoEvaluate = true,
+            publishResults = false
+        })).EnsureSuccessStatusCode();
 
         // Student cannot view unpublished / awaiting-manual result or leaderboard
         Assert.Equal(HttpStatusCode.Forbidden, (await studentAClient.GetAsync($"/api/v1/queries/attempts/{attemptId}/result")).StatusCode);
@@ -2344,29 +2438,37 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             questionText = "Concurrent Exam Q",
             type = 0,
             options = new[] { new { id = "o1", text = "A" }, new { id = "o2", text = "B" } },
-            correctAnswer = "o1",
-            marks = 2.0,
             difficultyId = "easy"
         });
         qResp.EnsureSuccessStatusCode();
         var qId = (await qResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
 
-        var paidExamResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
+        var seriesExamResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
-            title = "Concurrent 60-Coin Exam",
+            title = "Concurrent Series Exam",
             durationMinutes = 30,
             status = 3, // Active
             questionIds = new[] { qId },
             totalMarks = 2,
-            passingMarks = 1,
-            price = 60m
+            passingMarks = 1
         });
-        paidExamResp.EnsureSuccessStatusCode();
-        var paidExamId = (await paidExamResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+        seriesExamResp.EnsureSuccessStatusCode();
+        var seriesExamId = (await seriesExamResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        var paidSeriesResp = await teacherClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Concurrent 60-Coin Series",
+            description = "Race test",
+            price = 60m,
+            isPublished = true,
+            examIds = new[] { seriesExamId }
+        });
+        paidSeriesResp.EnsureSuccessStatusCode();
+        var paidSeriesId = (await paidSeriesResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
 
         var raceTasks = Enumerable.Range(0, 50)
             .Select(i => i % 2 == 0
-                ? studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = paidExamId })
+                ? studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId = paidSeriesId })
                 : studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId = paidCourseId }))
             .ToArray();
 
@@ -2399,9 +2501,9 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             }
             else
             {
-                await enrollDb.ExamEnrollments.UpdateOneAsync(
-                    e => e.UserId == studentId && e.ExamId == paidExamId,
-                    Builders<EnrollmentService.Models.ExamEnrollment>.Update.Set(e => e.Status, EnrollmentService.Models.EnrollmentStatus.Expired));
+                await enrollDb.ExamSeriesEnrollments.UpdateOneAsync(
+                    e => e.UserId == studentId && e.SeriesId == paidSeriesId,
+                    Builders<EnrollmentService.Models.ExamSeriesEnrollment>.Update.Set(e => e.Status, EnrollmentService.Models.EnrollmentStatus.Expired));
             }
 
             var walletManager = scope.ServiceProvider.GetRequiredService<WalletService.Services.WalletManager>();
@@ -2413,7 +2515,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         if (courseWonRace)
             (await studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId = paidCourseId })).EnsureSuccessStatusCode();
         else
-            (await studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId = paidExamId })).EnsureSuccessStatusCode();
+            (await studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId = paidSeriesId })).EnsureSuccessStatusCode();
 
         var balAfterRenewal = await studentClient.GetFromJsonAsync<JsonElement>("/api/v1/Wallet/balance");
         Assert.Equal(80m, balAfterRenewal.GetProperty("balance").GetDecimal());
@@ -2429,7 +2531,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             }
             else
             {
-                var refreshed = await enrollDb.ExamEnrollments.Find(e => e.UserId == studentId && e.ExamId == paidExamId).FirstAsync();
+                var refreshed = await enrollDb.ExamSeriesEnrollments.Find(e => e.UserId == studentId && e.SeriesId == paidSeriesId).FirstAsync();
                 Assert.Equal(2, refreshed.PurchaseCount);
                 Assert.Equal(EnrollmentService.Models.EnrollmentStatus.Active, refreshed.Status);
             }
@@ -2598,6 +2700,223 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         (await adminClient.GetAsync("/api/v1/analytics/revenue")).EnsureSuccessStatusCode();
         (await studentAClient.GetAsync($"/api/v1/analytics/users/{studentAId}/overview")).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.Forbidden, (await studentBClient.GetAsync($"/api/v1/analytics/users/{studentAId}/overview")).StatusCode);
+    }
+
+    [Fact]
+    public async Task EndToEnd_TenPlatformRequirements_AllWorkflowsAndSecurityWork()
+    {
+        var (_, adminToken, _) = await SeedAndLoginUserAsync($"admin_10_{Guid.NewGuid():N}@example.com", UserRole.Admin);
+        var (_, superAdminToken, _) = await SeedAndLoginUserAsync($"super_10_{Guid.NewGuid():N}@example.com", UserRole.SuperAdmin);
+        var (_, teacherAToken, _) = await SeedAndLoginUserAsync($"teachA10_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, teacherBToken, _) = await SeedAndLoginUserAsync($"teachB10_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (student1Id, student1Token, _) = await SeedAndLoginUserAsync($"stud1_10_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (_, student2Token, _) = await SeedAndLoginUserAsync($"stud2_10_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var adminClient = _factory.CreateClient();
+        adminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+        using var superAdminClient = _factory.CreateClient();
+        superAdminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", superAdminToken);
+        using var teacherAClient = _factory.CreateClient();
+        teacherAClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherAToken);
+        using var teacherBClient = _factory.CreateClient();
+        teacherBClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherBToken);
+        using var student1Client = _factory.CreateClient();
+        student1Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", student1Token);
+        using var student2Client = _factory.CreateClient();
+        student2Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", student2Token);
+
+        // Req 8: Real profile image upload persists directly on User.ProfilePicture & serves with CORP header
+        var pngHeader = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00 };
+        using (var avatarForm = new MultipartFormDataContent())
+        {
+            var imgContent = new ByteArrayContent(pngHeader);
+            imgContent.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            avatarForm.Add(imgContent, "file", "avatar.png");
+            var upAvatar = await student1Client.PostAsync("/api/v1/Files/upload-profile-image", avatarForm);
+            upAvatar.EnsureSuccessStatusCode();
+            var avatarUrl = (await upAvatar.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
+
+            var meAfter = await student1Client.GetFromJsonAsync<JsonElement>("/api/v1/auth/me");
+            Assert.Equal(avatarUrl, meAfter.GetProperty("profilePicture").GetString());
+
+            var imgFetch = await _factory.CreateClient().GetAsync(avatarUrl);
+            imgFetch.EnsureSuccessStatusCode();
+            Assert.True(imgFetch.Headers.TryGetValues("Cross-Origin-Resource-Policy", out var corpVals) && corpVals.Contains("cross-origin"));
+        }
+
+        // Req 4: Thumbnail upload endpoint (staff only) + CORP header & Course thumbnail
+        using (var studThumbForm = new MultipartFormDataContent())
+        {
+            var c = new ByteArrayContent(pngHeader);
+            c.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            studThumbForm.Add(c, "file", "thumb.png");
+            Assert.Equal(HttpStatusCode.Forbidden, (await student1Client.PostAsync("/api/v1/Files/upload-thumbnail", studThumbForm)).StatusCode);
+        }
+
+        string uploadedThumbUrl;
+        using (var thumbForm = new MultipartFormDataContent())
+        {
+            var c = new ByteArrayContent(pngHeader);
+            c.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            thumbForm.Add(c, "file", "course-thumb.png");
+            var upThumb = await teacherAClient.PostAsync("/api/v1/Files/upload-thumbnail", thumbForm);
+            upThumb.EnsureSuccessStatusCode();
+            uploadedThumbUrl = (await upThumb.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
+        }
+
+        // Req 9: Admin & SuperAdmin can give coins to any user; Teacher/Student are 403 Forbidden; unknown user is 404
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherAClient.PostAsJsonAsync("/api/v1/Wallet/admin/credit", new { userId = student1Id, amount = 50m, reason = "Nope" })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await adminClient.PostAsJsonAsync("/api/v1/Wallet/admin/credit", new { userId = "MISSING-USER-999", amount = 50m, reason = "Nope" })).StatusCode);
+
+        var grant1 = await adminClient.PostAsJsonAsync("/api/v1/Wallet/admin/credit", new { userId = student1Id, amount = 150m, reason = "Scholarship grant" });
+        grant1.EnsureSuccessStatusCode();
+        var grant2 = await superAdminClient.PostAsJsonAsync("/api/v1/Wallet/admin/credit", new { userId = student1Id, amount = 50m, reason = "SuperAdmin bonus" });
+        grant2.EnsureSuccessStatusCode();
+
+        var stuWallet = await adminClient.GetFromJsonAsync<JsonElement>($"/api/v1/Wallet/admin/user/{student1Id}");
+        Assert.Equal(200m, stuWallet.GetProperty("balance").GetDecimal());
+
+        // Req 10: Teacher can broadcast notifications like Admin
+        var teacherBroadcast = await teacherAClient.PostAsJsonAsync("/api/v1/notifications/bulk", new
+        {
+            role = "Student",
+            title = "Teacher Announcement",
+            message = "Answer key will be uploaded shortly after the exam."
+        });
+        teacherBroadcast.EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Forbidden, (await student1Client.PostAsJsonAsync("/api/v1/notifications/bulk", new { role = "Student", title = "Spam", message = "Denied" })).StatusCode);
+
+        var stuNotifs = await student1Client.GetFromJsonAsync<JsonElement>("/api/v1/notifications/my-notifications");
+        Assert.Contains("Teacher Announcement", stuNotifs.GetRawText());
+
+        // Req 2: Create Questions (no marks/neg/correct/explanation) + Exam with 2 weighted Sections
+        var qaResp = await teacherAClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Section A Right Q",
+            type = 0,
+            options = new[] { new { id = "a1", text = "Correct" }, new { id = "a2", text = "Wrong" } },
+            difficultyId = "easy"
+        });
+        qaResp.EnsureSuccessStatusCode();
+        var qaId = (await qaResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
+
+        var qbResp = await teacherAClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Section B Negative Q",
+            type = 0,
+            options = new[] { new { id = "b1", text = "TrueOpt" }, new { id = "b2", text = "FalseOpt" } },
+            difficultyId = "medium"
+        });
+        qbResp.EnsureSuccessStatusCode();
+        var qbId = (await qbResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
+
+        var courseResp = await teacherAClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = "Gated Course Bundle",
+            description = "Unlocks included exams",
+            thumbnailUrl = uploadedThumbUrl,
+            level = 0,
+            coursePrice = 120m
+        });
+        courseResp.EnsureSuccessStatusCode();
+        var courseId = (await courseResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+        Assert.Equal(uploadedThumbUrl, (await teacherAClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{courseId}")).GetProperty("thumbnailUrl").GetString());
+        (await teacherAClient.PostAsync($"/api/v1/courses/{courseId}/publish", null)).EnsureSuccessStatusCode();
+
+        // Exam inside Paid Course (+4 / -1 in Sec 1; +2 / -0.5 in Sec 2 -> TotalMarks = 6)
+        var examResp = await teacherAClient.PostAsJsonAsync("/api/v1/exams", new
+        {
+            courseId,
+            title = "Section Weighted Exam",
+            thumbnailUrl = uploadedThumbUrl,
+            durationMinutes = 30,
+            type = 0,
+            status = 3, // Active
+            questionIds = Array.Empty<string>(),
+            sections = new[]
+            {
+                new { id = "sec-1", title = "Section Alpha", orderIndex = 0, marksPerQuestion = 4.0, negativeMarksPerQuestion = 1.0, questionIds = new[] { qaId } },
+                new { id = "sec-2", title = "Section Beta", orderIndex = 1, marksPerQuestion = 2.0, negativeMarksPerQuestion = 0.5, questionIds = new[] { qbId } }
+            },
+            passingMarks = 2.5
+        });
+        examResp.EnsureSuccessStatusCode();
+        var examDto = (await examResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam");
+        var examId = examDto.GetProperty("examId").GetString()!;
+        Assert.Equal(6.0, examDto.GetProperty("totalMarks").GetDouble());
+        Assert.Equal(uploadedThumbUrl, examDto.GetProperty("thumbnailUrl").GetString());
+        Assert.False(examDto.TryGetProperty("price", out _));
+
+        // Req 5: Full ExamSeries management (Create, Update, Publish/Unpublish, Add/Remove Exam, Delete; owner-scoped)
+        var serCreate = await teacherAClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Manageable Series",
+            description = "Initial desc",
+            thumbnailUrl = uploadedThumbUrl,
+            price = 90m,
+            discountPrice = 0m,
+            isPublished = false,
+            examIds = new[] { examId }
+        });
+        serCreate.EnsureSuccessStatusCode();
+        var seriesId = (await serCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PutAsJsonAsync($"/api/v1/exam-series/{seriesId}", new { title = "Hack", price = 1m })).StatusCode);
+        (await teacherAClient.PutAsJsonAsync($"/api/v1/exam-series/{seriesId}", new { title = "Updated Series Title", description = "Updated", thumbnailUrl = uploadedThumbUrl, price = 95m, discountPrice = 0m, isPublished = true, examIds = new[] { examId } })).EnsureSuccessStatusCode();
+        (await teacherAClient.PostAsync($"/api/v1/exam-series/{seriesId}/unpublish", null)).EnsureSuccessStatusCode();
+        (await teacherAClient.PostAsync($"/api/v1/exam-series/{seriesId}/publish", null)).EnsureSuccessStatusCode();
+        (await teacherAClient.DeleteAsync($"/api/v1/exam-series/{seriesId}/exams/{examId}")).EnsureSuccessStatusCode();
+        var updatedSeries = await teacherAClient.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series/{seriesId}");
+        Assert.Equal(0, updatedSeries.GetProperty("examIds").GetArrayLength());
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.DeleteAsync($"/api/v1/exam-series/{seriesId}")).StatusCode);
+        (await teacherAClient.DeleteAsync($"/api/v1/exam-series/{seriesId}")).EnsureSuccessStatusCode();
+
+        // Req 6: Exam attached to Course blocks un-enrolled Student1 until Course is bought
+        Assert.Equal(HttpStatusCode.BadRequest, (await student1Client.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await student1Client.PostAsJsonAsync("/api/v1/attempts", new { examId })).StatusCode);
+
+        (await student1Client.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId })).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.BadRequest, (await student2Client.PostAsJsonAsync("/api/v1/attempts", new { examId })).StatusCode);
+
+        // Req 1 & 2: Student1 takes exam (answers Sec A right [+4] and Sec B wrong [-0.5] = 3.5 / 6), submits, cannot retake
+        var startResp = await student1Client.PostAsJsonAsync("/api/v1/attempts", new { examId });
+        startResp.EnsureSuccessStatusCode();
+        var attemptId = (await startResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt").GetProperty("id").GetString()!;
+
+        (await student1Client.PostAsJsonAsync($"/api/v1/attempts/{attemptId}/questions/{qaId}/answer", new { selectedOption = "a1" })).EnsureSuccessStatusCode();
+        (await student1Client.PostAsJsonAsync($"/api/v1/attempts/{attemptId}/questions/{qbId}/answer", new { selectedOption = "b2" })).EnsureSuccessStatusCode();
+        (await student1Client.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await student1Client.PostAsJsonAsync("/api/v1/attempts", new { examId })).StatusCode);
+
+        // Post-exam Answer Key uploaded -> computes 4.0 + (-0.5) = 3.5 section-by-section
+        (await teacherAClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new[]
+            {
+                new { questionId = qaId, correctAnswer = "a1", correctOptions = new[] { "a1" } },
+                new { questionId = qbId, correctAnswer = "b1", correctOptions = new[] { "b1" } }
+            },
+            autoEvaluate = true,
+            publishResults = true
+        })).EnsureSuccessStatusCode();
+
+        var resultDoc = await student1Client.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
+        var resultId = resultDoc.GetProperty("id").GetString()!;
+        Assert.Equal(3.5, resultDoc.GetProperty("totalScore").GetDouble());
+        Assert.Equal(6.0, resultDoc.GetProperty("maxScore").GetDouble());
+        Assert.True(resultDoc.GetProperty("isPassed").GetBoolean());
+        var secBreakdown = resultDoc.GetProperty("sectionBreakdown").EnumerateArray().ToList();
+        Assert.Equal(2, secBreakdown.Count);
+        Assert.Equal(4.0, secBreakdown[0].GetProperty("totalScore").GetDouble());
+        Assert.Equal(-0.5, secBreakdown[1].GetProperty("totalScore").GetDouble());
+
+        // Req 3: Scoped Teacher certificate issuing (unrelated TeacherB -> 403; owner TeacherA -> 200 OK)
+        Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.PostAsJsonAsync("/api/v1/certificates/generate", new { resultId })).StatusCode);
+        var teacherCertResp = await teacherAClient.PostAsJsonAsync("/api/v1/certificates/generate", new { resultId });
+        teacherCertResp.EnsureSuccessStatusCode();
+        var certJson = await teacherCertResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(string.IsNullOrEmpty(certJson.GetProperty("verificationCode").GetString()));
     }
 
     private HubConnection BuildHubConnection(string hubPath, string? token) =>

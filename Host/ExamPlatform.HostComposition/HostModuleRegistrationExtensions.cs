@@ -36,6 +36,7 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<ExamService.Services.IExamAnalyticsProvider, ExamAnalyticsProviderAdapter>();
         services.AddScoped<ExamService.Controllers.V1.IExamQuestionDetailResolver, ExamQuestionDetailResolver>();
         services.AddScoped<ExamService.Services.IExamQuestionAutomation, ExamQuestionAutomationAdapter>();
+        services.AddScoped<ExamService.Services.IExamAnswerKeyEvaluationPort, ExamAnswerKeyEvaluationAdapter>();
         services.AddScoped<ExamService.Services.ExamManagementService>();
         services.AddScoped<ExamService.Services.ExamSeriesManagementService>();
 
@@ -43,6 +44,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<ResultService.Services.MongoDbService>();
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<ResultService.Services.MongoDbService>());
         services.AddScoped<ResultService.Services.IAttemptEvaluationSource, AttemptEvaluationSourceAdapter>();
+        services.AddScoped<ResultService.Services.ICertificateAccessResolver, CertificateAccessResolverAdapter>();
         services.AddScoped<ResultService.Services.EvaluationService>();
 
         // --- ExamAttemptService ---
@@ -107,6 +109,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<WalletService.Services.MongoDbService>();
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<WalletService.Services.MongoDbService>());
         services.AddScoped<WalletService.Services.IWalletReferralService, WalletReferralServiceAdapter>();
+        services.AddScoped<WalletService.Services.IWalletUserDirectory, WalletUserDirectoryAdapter>();
         services.AddScoped<WalletService.Services.WalletManager>();
 
         // --- StorageService ---
@@ -115,6 +118,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<StorageService.Services.MediaTicketService>();
         services.AddSingleton<StorageService.Services.LocalStorageService>();
         services.AddScoped<StorageService.Services.GoogleDriveStorageService>();
+        services.AddScoped<StorageService.Services.IProfileAvatarSyncPort, ProfileAvatarSyncAdapter>();
         services.AddScoped<StorageService.Services.IStorageService, StorageService.Services.SmartStorageService>();
         services.AddScoped<CourseService.Services.ICourseMediaSigner, PlatformMediaSignerAdapter>();
         services.AddScoped<VideoClassesService.Services.IVideoMediaSigner, PlatformMediaSignerAdapter>();

@@ -5,6 +5,7 @@ using ExamPlatform.BuildingBlocks.Security;
 
 namespace ExamService.Models
 {
+    [BsonIgnoreExtraElements]
     public class ExamSeries : IOwnedResource
     {
         [BsonIgnore]
@@ -43,17 +44,22 @@ namespace ExamService.Models
     {
         [Required] public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
         [Range(0, 1000000)] public decimal Price { get; set; }
         [Range(0, 1000000)] public decimal DiscountPrice { get; set; }
+        public bool? IsPublished { get; set; }
+        public List<string>? ExamIds { get; set; }
     }
 
     public class UpdateExamSeriesRequest
     {
         [Required] public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public string ThumbnailUrl { get; set; } = string.Empty;
         [Range(0, 1000000)] public decimal Price { get; set; }
         [Range(0, 1000000)] public decimal DiscountPrice { get; set; }
         public bool IsPublished { get; set; }
+        public List<string>? ExamIds { get; set; }
     }
 
     public class AddExamToSeriesRequest

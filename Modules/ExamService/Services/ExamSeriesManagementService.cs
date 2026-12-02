@@ -31,10 +31,13 @@ namespace ExamService.Services
             var series = new ExamSeries
             {
                 SeriesId = seriesId,
-                Title = request.Title,
-                Description = request.Description,
+                Title = request.Title.Trim(),
+                Description = request.Description ?? string.Empty,
+                ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
                 Price = request.Price,
                 DiscountPrice = request.DiscountPrice,
+                IsPublished = request.IsPublished ?? false,
+                ExamIds = (request.ExamIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList(),
                 CreatedBy = userId,
                 CreatedAt = DateTime.UtcNow
             };
@@ -65,15 +68,39 @@ namespace ExamService.Services
         public async Task<bool> UpdateSeriesAsync(string seriesId, UpdateExamSeriesRequest request)
         {
             var update = Builders<ExamSeries>.Update
-                .Set(s => s.Title, request.Title)
-                .Set(s => s.Description, request.Description)
+                .Set(s => s.Title, request.Title.Trim())
+                .Set(s => s.Description, request.Description ?? string.Empty)
+                .Set(s => s.ThumbnailUrl, request.ThumbnailUrl?.Trim() ?? string.Empty)
                 .Set(s => s.Price, request.Price)
                 .Set(s => s.DiscountPrice, request.DiscountPrice)
                 .Set(s => s.IsPublished, request.IsPublished)
                 .Set(s => s.UpdatedAt, DateTime.UtcNow);
 
+            if (request.ExamIds != null)
+            {
+                var cleanExamIds = request.ExamIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
+                update = update.Set(s => s.ExamIds, cleanExamIds);
+            }
+
             var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);
             return result.MatchedCount > 0;
+        }
+
+        public async Task<bool> SetPublishedStatusAsync(string seriesId, bool isPublished)
+        {
+            var update = Builders<ExamSeries>.Update
+                .Set(s => s.IsPublished, isPublished)
+                .Set(s => s.UpdatedAt, DateTime.UtcNow);
+            var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);
+            return result.MatchedCount > 0;
+        }
+
+        public async Task<List<ExamSeries>> GetContainingSeriesAsync(string examId)
+        {
+            if (string.IsNullOrWhiteSpace(examId)) return new List<ExamSeries>();
+            return await _mongoDb.ExamSeries
+                .Find(Builders<ExamSeries>.Filter.AnyEq(s => s.ExamIds, examId))
+                .ToListAsync();
         }
 
         public async Task<bool> DeleteSeriesAsync(string seriesId)

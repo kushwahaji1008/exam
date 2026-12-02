@@ -12,11 +12,16 @@ namespace WalletService.Controllers.V1
     {
         private readonly WalletManager _walletManager;
         private readonly IWalletReferralService? _referralService;
+        private readonly IWalletUserDirectory? _userDirectory;
 
-        public WalletController(WalletManager walletManager, IWalletReferralService? referralService = null)
+        public WalletController(
+            WalletManager walletManager,
+            IWalletReferralService? referralService = null,
+            IWalletUserDirectory? userDirectory = null)
         {
             _walletManager = walletManager;
             _referralService = referralService;
+            _userDirectory = userDirectory;
         }
 
         [HttpGet("balance")]
@@ -111,11 +116,97 @@ namespace WalletService.Controllers.V1
                 balance = wallet.Balance
             });
         }
+
+        [HttpGet("admin/user/{userId}")]
+        [Authorize(Roles = "Admin,SuperAdmin")]
+        public async Task<IActionResult> AdminGetUserWallet(string userId, [FromQuery] int page = 1, [FromQuery] int pageSize = 20)
+        {
+            if (string.IsNullOrWhiteSpace(userId))
+                return BadRequest(new { message = "User ID is required." });
+
+            if (_userDirectory != null && !await _userDirectory.UserExistsAsync(userId))
+                return NotFound(new { message = "Target user not found." });
+
+            var wallet = await _walletManager.GetBalanceAsync(userId);
+            var (items, total) = await _walletManager.GetTransactionsAsync(userId, page, pageSize);
+            return Ok(new
+            {
+                userId,
+                balance = wallet.Balance,
+                updatedAt = wallet.UpdatedAt,
+                totalTransactions = total,
+                transactions = items
+            });
+        }
+
+        [HttpPost("admin/credit")]
+        [Authorize(Roles = "Admin,SuperAdmin")]
+        public async Task<IActionResult> AdminCreditCoins([FromBody] AdminCreditCoinsRequest request, CancellationToken cancellationToken = default)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+
+            var adminUserId = User.FindFirst("userId")?.Value ?? "ADMIN";
+            var targetUserId = request.UserId.Trim();
+
+            if (_userDirectory != null && !await _userDirectory.UserExistsAsync(targetUserId, cancellationToken))
+                return NotFound(new { message = $"User '{targetUserId}' not found." });
+
+            var idempotencyKey = !string.IsNullOrWhiteSpace(request.IdempotencyKey)
+                ? request.IdempotencyKey.Trim()
+                : $"ADMIN_GRANT_{adminUserId}_{targetUserId}_{Guid.NewGuid():N}";
+            var reason = string.IsNullOrWhiteSpace(request.Reason)
+                ? $"Credited by administrator ({adminUserId})"
+                : request.Reason.Trim();
+
+            var (success, message) = await _walletManager.CreditAsync(
+                targetUserId,
+                request.Amount,
+                idempotencyKey,
+                adminUserId,
+                reason,
+                "AdminGrant");
+
+            if (!success)
+                return BadRequest(new { message });
+
+            if (_userDirectory != null)
+            {
+                try
+                {
+                    await _userDirectory.NotifyCoinsGrantedAsync(targetUserId, request.Amount, adminUserId, reason, cancellationToken);
+                }
+                catch
+                {
+                    // Non-blocking notification failure must not roll back committed wallet credit
+                }
+            }
+
+            var wallet = await _walletManager.GetBalanceAsync(targetUserId);
+            return Ok(new
+            {
+                message,
+                userId = targetUserId,
+                creditedAmount = request.Amount,
+                balance = wallet.Balance
+            });
+        }
     }
 
     public class ApplyReferralRequest
     {
         [Required]
         public string ReferralCode { get; set; } = string.Empty;
+    }
+
+    public class AdminCreditCoinsRequest
+    {
+        [Required]
+        public string UserId { get; set; } = string.Empty;
+
+        [Range(1, 1000000)]
+        public decimal Amount { get; set; }
+
+        public string Reason { get; set; } = string.Empty;
+        public string? IdempotencyKey { get; set; }
     }
 }

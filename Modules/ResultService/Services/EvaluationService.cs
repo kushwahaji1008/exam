@@ -22,12 +22,16 @@ namespace ResultService.Services
         public bool EnableNegativeMarking { get; set; }
         public double NegativeMarkingPercentage { get; set; }
         public bool ShowResultsImmediately { get; set; }
+        public bool IsAnswerKeyUploaded { get; set; }
         public List<EvaluationQuestionInput> Questions { get; set; } = new();
     }
 
     public class EvaluationQuestionInput
     {
         public string QuestionId { get; set; } = string.Empty;
+        public string SectionId { get; set; } = string.Empty;
+        public string SectionTitle { get; set; } = "General";
+        public int SectionOrderIndex { get; set; }
         public string QuestionType { get; set; } = "MCQ";
         public double Marks { get; set; } = 1.0;
         public double? NegativeMarks { get; set; }
@@ -95,41 +99,66 @@ namespace ResultService.Services
             var input = await _evaluationSource.LoadEvaluationDataAsync(attemptId);
             if (input == null) return null;
 
+            bool hasObjectiveQuestions = input.Questions.Any(q =>
+            {
+                var qt = q.QuestionType?.Trim() ?? string.Empty;
+                return !(qt.Equals("Subjective", StringComparison.OrdinalIgnoreCase)
+                      || qt.Equals("LongAnswer", StringComparison.OrdinalIgnoreCase)
+                      || qt.Equals("Essay", StringComparison.OrdinalIgnoreCase)
+                      || qt.Equals("CodeEvaluation", StringComparison.OrdinalIgnoreCase)
+                      || qt.Equals("Code", StringComparison.OrdinalIgnoreCase));
+            });
+            bool hasAnyKey = input.IsAnswerKeyUploaded || input.Questions.Any(q =>
+                !string.IsNullOrWhiteSpace(q.CorrectAnswer) || (q.CorrectOptions?.Count ?? 0) > 0);
+            bool awaitingAnswerKey = hasObjectiveQuestions && !hasAnyKey;
+
             var breakdown = new List<QuestionGrade>(input.Questions.Count);
             bool anyNeedsManual = false;
 
             foreach (var q in input.Questions)
             {
                 var grade = EvaluateQuestion(q, input.EnableNegativeMarking, input.NegativeMarkingPercentage);
+                if (awaitingAnswerKey)
+                {
+                    grade.Score = 0;
+                    grade.IsCorrect = false;
+                }
                 if (grade.NeedsManualGrading) anyNeedsManual = true;
                 breakdown.Add(grade);
             }
 
-            double totalScore = Math.Round(Math.Max(0, breakdown.Sum(b => b.Score)), 2, MidpointRounding.AwayFromZero);
+            var sectionBreakdown = ResultDomainRules.ComputeSectionBreakdown(breakdown);
+            double totalScore = awaitingAnswerKey
+                ? 0
+                : Math.Round(Math.Max(0, breakdown.Sum(b => b.Score)), 2, MidpointRounding.AwayFromZero);
             double maxScore = Math.Round(input.TotalMarks > 0 ? input.TotalMarks : breakdown.Sum(b => b.MaxScore), 2, MidpointRounding.AwayFromZero);
             double passingScore = Math.Round(
                 ResultDomainRules.ResolvePassingScore(maxScore, input.PassingMarks, input.HasExplicitPassingMarks),
                 2,
                 MidpointRounding.AwayFromZero);
-            double percentage = ResultDomainRules.ComputePercentage(totalScore, maxScore);
-            bool passed = !anyNeedsManual && totalScore >= passingScore;
+            double percentage = awaitingAnswerKey ? 0 : ResultDomainRules.ComputePercentage(totalScore, maxScore);
+            bool passed = !awaitingAnswerKey && !anyNeedsManual && totalScore >= passingScore;
 
-            var status = anyNeedsManual
-                ? ResultStatus.AwaitingManualGrading
-                : (input.ShowResultsImmediately ? ResultStatus.Published : ResultStatus.Calculated);
+            var status = awaitingAnswerKey
+                ? ResultStatus.PendingCalculation
+                : (anyNeedsManual
+                    ? ResultStatus.AwaitingManualGrading
+                    : (input.ShowResultsImmediately ? ResultStatus.Published : ResultStatus.Calculated));
 
             var now = DateTime.UtcNow;
 
             if (existing != null)
             {
                 existing.Breakdown = breakdown;
+                existing.SectionBreakdown = sectionBreakdown;
+                existing.IsAwaitingAnswerKey = awaitingAnswerKey;
                 existing.TotalScore = totalScore;
                 existing.MaxScore = maxScore;
                 existing.PassingScore = passingScore;
                 existing.Percentage = percentage;
                 existing.IsPassed = passed;
                 existing.Status = status;
-                existing.CalculatedAt = now;
+                existing.CalculatedAt = awaitingAnswerKey ? null : now;
                 existing.FinalizedAt = null;
                 existing.PublishedAt = status == ResultStatus.Published ? now : null;
                 existing.Version++;
@@ -144,13 +173,15 @@ namespace ResultService.Services
                     ExamId = input.ExamId,
                     UserId = input.UserId,
                     Breakdown = breakdown,
+                    SectionBreakdown = sectionBreakdown,
+                    IsAwaitingAnswerKey = awaitingAnswerKey,
                     TotalScore = totalScore,
                     MaxScore = maxScore,
                     PassingScore = passingScore,
                     Percentage = percentage,
                     IsPassed = passed,
                     Status = status,
-                    CalculatedAt = now,
+                    CalculatedAt = awaitingAnswerKey ? null : now,
                     PublishedAt = status == ResultStatus.Published ? now : null
                 };
 
@@ -166,30 +197,67 @@ namespace ResultService.Services
                 }
             }
 
-            await _evaluationSource.UpdateEvaluatedAttemptAsync(
-                attemptId,
-                existing.TotalScore,
-                existing.Percentage,
-                existing.IsPassed,
-                breakdown);
-
-            if (status == ResultStatus.Published)
+            if (!awaitingAnswerKey)
             {
-                await _evaluationSource.NotifyResultPublishedAsync(
-                    input.UserId,
-                    input.ExamId,
+                await _evaluationSource.UpdateEvaluatedAttemptAsync(
+                    attemptId,
                     existing.TotalScore,
-                    existing.MaxScore,
-                    existing.IsPassed);
+                    existing.Percentage,
+                    existing.IsPassed,
+                    breakdown);
+
+                if (status == ResultStatus.Published)
+                {
+                    await _evaluationSource.NotifyResultPublishedAsync(
+                        input.UserId,
+                        input.ExamId,
+                        existing.TotalScore,
+                        existing.MaxScore,
+                        existing.IsPassed);
+                }
+
+                await EnqueuePostEvaluationJobsAsync(
+                    input.ExamId,
+                    existing.Id,
+                    attemptId,
+                    status == ResultStatus.Published && existing.IsPassed);
             }
 
-            await EnqueuePostEvaluationJobsAsync(
-                input.ExamId,
-                existing.Id,
-                attemptId,
-                status == ResultStatus.Published && existing.IsPassed);
-
             return existing;
+        }
+
+        public async Task<(int AttemptsFound, int EvaluatedCount, int PublishedCount, int AwaitingManualCount)> EvaluateExamAttemptsAsync(
+            string examId,
+            bool publishResults = false,
+            CancellationToken cancellationToken = default)
+        {
+            if (_evaluationSource == null)
+                return (0, 0, 0, 0);
+
+            var attemptIds = await _evaluationSource.GetEvaluableAttemptIdsForExamAsync(examId, cancellationToken);
+            int evaluated = 0;
+            int published = 0;
+            int awaitingManual = 0;
+
+            foreach (var attemptId in attemptIds)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var res = await EvaluateAttemptAsync(attemptId, recalculate: true);
+                if (res == null) continue;
+                evaluated++;
+
+                if (res.Status == ResultStatus.AwaitingManualGrading)
+                    awaitingManual++;
+                else if (res.Status == ResultStatus.Published)
+                    published++;
+                else if (publishResults && res.Status is ResultStatus.Calculated or ResultStatus.Finalized)
+                {
+                    if (await ChangeStatusAsync(res.Id, ResultStatus.Published))
+                        published++;
+                }
+            }
+
+            return (attemptIds.Count, evaluated, published, awaitingManual);
         }
 
         public async Task<bool> InvalidateResultByAttemptAsync(string attemptId)
@@ -362,6 +430,7 @@ namespace ResultService.Services
 
                 double totalScore = Math.Round(Math.Max(0, latest.Breakdown.Sum(x => x.Score)), 2, MidpointRounding.AwayFromZero);
                 double percentage = ResultDomainRules.ComputePercentage(totalScore, latest.MaxScore);
+                var updatedSections = ResultDomainRules.ComputeSectionBreakdown(latest.Breakdown);
                 bool hasPendingManual = latest.Breakdown.Any(b => b.NeedsManualGrading);
                 bool isPassed = !hasPendingManual && totalScore >= latest.PassingScore;
 
@@ -369,6 +438,7 @@ namespace ResultService.Services
                     .Set(r => r.TotalScore, totalScore)
                     .Set(r => r.Percentage, percentage)
                     .Set(r => r.IsPassed, isPassed)
+                    .Set(r => r.SectionBreakdown, updatedSections)
                     .Inc(r => r.Version, 1);
 
                 if (!hasPendingManual && latest.Status == ResultStatus.AwaitingManualGrading)
@@ -412,12 +482,14 @@ namespace ResultService.Services
 
                 double totalScore = Math.Round(Math.Max(0, result.Breakdown.Sum(x => x.Score)), 2, MidpointRounding.AwayFromZero);
                 double percentage = ResultDomainRules.ComputePercentage(totalScore, result.MaxScore);
+                var updatedSections = ResultDomainRules.ComputeSectionBreakdown(result.Breakdown);
                 bool isPassed = totalScore >= result.PassingScore;
 
                 var update = Builders<ExamResult>.Update
                     .Set(r => r.TotalScore, totalScore)
                     .Set(r => r.Percentage, percentage)
                     .Set(r => r.IsPassed, isPassed)
+                    .Set(r => r.SectionBreakdown, updatedSections)
                     .Set(r => r.Status, ResultStatus.Finalized)
                     .Set(r => r.FinalizedAt, DateTime.UtcNow)
                     .Inc(r => r.Version, 1);
@@ -615,14 +687,17 @@ namespace ResultService.Services
         // ==========================================
         // 5. CERTIFICATES
         // ==========================================
-        public async Task<Certificate> GenerateCertificateAsync(string resultId)
+        public async Task<Certificate> GenerateCertificateAsync(string resultId, bool allowCalculatedForStaff = false)
         {
             var existing = await _mongoDb.Certificates.Find(c => c.ResultId == resultId).FirstOrDefaultAsync();
             if (existing != null) return existing;
 
             var result = await GetResultByIdAsync(resultId);
-            if (result == null || !result.IsPassed || result.Status is not (ResultStatus.Finalized or ResultStatus.Published))
-                throw new InvalidOperationException("Result not found, not finalized/published, or exam not passed.");
+            bool validStatus = result != null &&
+                (result.Status is ResultStatus.Finalized or ResultStatus.Published ||
+                 (allowCalculatedForStaff && result.Status == ResultStatus.Calculated));
+            if (result == null || !result.IsPassed || !validStatus)
+                throw new InvalidOperationException("Result not found, not eligible/published, or exam not passed.");
 
             var cert = new Certificate
             {

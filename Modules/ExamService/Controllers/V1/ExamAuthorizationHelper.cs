@@ -50,7 +50,10 @@ namespace ExamService.Controllers.V1
             section.Title,
             section.Description,
             section.OrderIndex,
+            section.MarksPerQuestion,
+            section.NegativeMarksPerQuestion,
             questionCount = section.QuestionIds.Count,
+            totalMarks = Math.Round(section.QuestionIds.Count * (section.MarksPerQuestion > 0 ? section.MarksPerQuestion : 1.0), 2, MidpointRounding.AwayFromZero),
             questionIds = Array.Empty<string>()
         };
 
@@ -61,6 +64,7 @@ namespace ExamService.Controllers.V1
             exam.CourseId,
             exam.Title,
             exam.Description,
+            exam.ThumbnailUrl,
             exam.DurationMinutes,
             exam.ScheduledStartTime,
             exam.ScheduledEndTime,
@@ -74,10 +78,12 @@ namespace ExamService.Controllers.V1
             exam.Settings,
             exam.Grading,
             exam.InstructionsHtml,
+            exam.DefaultMarksPerQuestion,
+            exam.DefaultNegativeMarksPerQuestion,
             exam.TotalMarks,
             exam.PassingMarks,
-            exam.Price,
-            exam.DiscountPrice,
+            hasAnswerKey = exam.AnswerKey.Count > 0,
+            exam.AnswerKeyUploadedAt,
             exam.Version
         };
     }

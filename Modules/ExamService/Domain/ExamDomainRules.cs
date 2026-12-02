@@ -28,13 +28,14 @@ public static partial class ExamDomainRules
         return sanitized;
     }
 
-    public static (bool Valid, string? Error) ValidateScheduleAndPricing(
+    public static (bool Valid, string? Error) ValidateScheduleAndScoring(
         DateTime? start,
         DateTime? end,
-        int totalMarks,
-        int passingMarks,
-        decimal price,
-        decimal discountPrice)
+        double totalMarks,
+        double passingMarks,
+        IEnumerable<ExamSection>? sections = null,
+        double defaultMarksPerQuestion = 1.0,
+        double defaultNegativeMarksPerQuestion = 0.0)
     {
         if (start.HasValue && end.HasValue && end.Value < start.Value)
             return (false, "Scheduled end time must be after scheduled start time.");
@@ -42,10 +43,50 @@ public static partial class ExamDomainRules
         if (totalMarks > 0 && passingMarks > totalMarks)
             return (false, "Passing marks cannot exceed total marks.");
 
-        if (discountPrice > 0 && discountPrice > price)
-            return (false, "Discount price cannot exceed regular price.");
+        if (defaultMarksPerQuestion <= 0 || defaultMarksPerQuestion > 1000)
+            return (false, "Default marks per question must be between 0.01 and 1000.");
+
+        if (defaultNegativeMarksPerQuestion < 0 || defaultNegativeMarksPerQuestion > defaultMarksPerQuestion)
+            return (false, "Default negative marks cannot be negative or exceed marks per question.");
+
+        if (sections != null)
+        {
+            foreach (var sec in sections)
+            {
+                if (sec.MarksPerQuestion <= 0 || sec.MarksPerQuestion > 1000)
+                    return (false, $"Section '{sec.Title}': marks per question must be greater than 0 and at most 1000.");
+                if (sec.NegativeMarksPerQuestion < 0 || sec.NegativeMarksPerQuestion > sec.MarksPerQuestion)
+                    return (false, $"Section '{sec.Title}': negative marks cannot be negative or exceed section marks per question.");
+            }
+        }
 
         return (true, null);
+    }
+
+    public static double ComputeExamTotalMarks(Exam exam)
+    {
+        double total = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        double defaultMarks = exam.DefaultMarksPerQuestion > 0 ? exam.DefaultMarksPerQuestion : 1.0;
+
+        foreach (var sec in exam.Sections ?? Enumerable.Empty<ExamSection>())
+        {
+            double mpq = sec.MarksPerQuestion > 0 ? sec.MarksPerQuestion : defaultMarks;
+            int qCount = (sec.QuestionIds ?? new List<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                .Count();
+            total += qCount * mpq;
+        }
+
+        int unsectionedCount = (exam.QuestionIds ?? new List<string>())
+            .Where(id => !string.IsNullOrWhiteSpace(id) && seen.Add(id))
+            .Count();
+        if (unsectionedCount > 0)
+        {
+            total += unsectionedCount * defaultMarks;
+        }
+
+        return Math.Round(total, 2, MidpointRounding.AwayFromZero);
     }
 
     public static bool CanTransition(ExamStatus current, ExamStatus next)

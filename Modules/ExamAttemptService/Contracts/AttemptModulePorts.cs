@@ -7,6 +7,8 @@ namespace ExamAttemptService.Services
     {
         Task<AttemptExamMetadata?> GetExamMetadataAsync(string examId);
         Task<List<AttemptQuestionDto>> GetSanitizedQuestionsAsync(IReadOnlyList<string> questionIds);
+        Task<List<AttemptQuestionDto>> GetSanitizedQuestionsForExamAsync(string examId, IReadOnlyList<string> questionIds) =>
+            GetSanitizedQuestionsAsync(questionIds);
         Task<bool> HasExamPurchaseAccessAsync(string examId, string studentId) => Task.FromResult(true);
     }
 

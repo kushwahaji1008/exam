@@ -299,17 +299,14 @@ public class UnitTests
     {
         Assert.Equal(100m, WalletManager.ReferralRewardCoins);
 
-        var freeExam = new Exam { Price = 0m, DiscountPrice = 0m };
-        Assert.Equal(0m, freeExam.GetEffectivePrice());
-
-        var discountedExam = new Exam { Price = 150m, DiscountPrice = 90m };
-        Assert.Equal(90m, discountedExam.GetEffectivePrice());
-
-        var invalidHigherDiscount = new Exam { Price = 80m, DiscountPrice = 120m };
-        Assert.Equal(80m, invalidHigherDiscount.GetEffectivePrice());
+        var freeSeries = new PurchaseableSeriesInfo { Price = 0m, DiscountPrice = 0m };
+        Assert.Equal(0m, freeSeries.EffectivePrice);
 
         var seriesInfo = new PurchaseableSeriesInfo { Price = 200m, DiscountPrice = 140m };
         Assert.Equal(140m, seriesInfo.EffectivePrice);
+
+        var invalidHigherDiscount = new PurchaseableSeriesInfo { Price = 80m, DiscountPrice = 120m };
+        Assert.Equal(80m, invalidHigherDiscount.EffectivePrice);
     }
 
     [Fact]
@@ -348,8 +345,10 @@ public class UnitTests
         Assert.Contains("<p>Read carefully</p>", cleaned!);
 
         Assert.Equal("1.10", ExamDomainRules.ComputeNextMinorVersion(new[] { "1.0", "1.9" }, "1.9"));
-        Assert.False(ExamDomainRules.ValidateScheduleAndPricing(DateTime.UtcNow.AddHours(2), DateTime.UtcNow, 100, 40, 100m, 50m).Valid);
-        Assert.False(ExamDomainRules.ValidateScheduleAndPricing(null, null, 100, 40, 50m, 75m).Valid);
+        Assert.False(ExamDomainRules.ValidateScheduleAndScoring(DateTime.UtcNow.AddHours(2), DateTime.UtcNow, 100, 40).Valid);
+        Assert.False(ExamDomainRules.ValidateScheduleAndScoring(null, null, 100, 120).Valid);
+        Assert.False(ExamDomainRules.ValidateScheduleAndScoring(null, null, 100, 40, new[] { new ExamSection { Title = "S1", MarksPerQuestion = 2, NegativeMarksPerQuestion = 3 } }).Valid);
+        Assert.True(ExamDomainRules.ValidateScheduleAndScoring(null, null, 100, 40, new[] { new ExamSection { Title = "S1", MarksPerQuestion = 4, NegativeMarksPerQuestion = 1 } }).Valid);
 
         Assert.False(QuestionDomainRules.ValidateMarks(10, 15).Valid);
         Assert.True(QuestionDomainRules.ValidateMarks(10, 2.5).Valid);
@@ -492,5 +491,61 @@ public class UnitTests
         var discountedCourse = new PurchaseableCourseInfo { CoursePrice = 100m, DiscountCoursePrice = 75m };
         Assert.True(discountedCourse.HasValidPricing);
         Assert.Equal(75m, discountedCourse.EffectivePrice);
+    }
+
+    [Fact]
+    public void ExamAndResultDomainRules_ComputeSectionTotalsAndSectionBreakdownAccurately()
+    {
+        var exam = new ExamService.Models.Exam
+        {
+            DefaultMarksPerQuestion = 1.0,
+            Sections = new List<ExamService.Models.ExamSection>
+            {
+                new()
+                {
+                    Id = "s1",
+                    Title = "Physics",
+                    OrderIndex = 0,
+                    MarksPerQuestion = 4.0,
+                    NegativeMarksPerQuestion = 1.0,
+                    QuestionIds = new List<string> { "q1", "q2" }
+                },
+                new()
+                {
+                    Id = "s2",
+                    Title = "Math",
+                    OrderIndex = 1,
+                    MarksPerQuestion = 2.5,
+                    NegativeMarksPerQuestion = 0.5,
+                    QuestionIds = new List<string> { "q3", "q4" }
+                }
+            }
+        };
+
+        Assert.Equal(13.0, ExamService.Domain.ExamDomainRules.ComputeExamTotalMarks(exam));
+
+        var grades = new List<QuestionGrade>
+        {
+            new() { QuestionId = "q1", SectionId = "s1", SectionTitle = "Physics", SectionOrderIndex = 0, MarksPerQuestion = 4.0, NegativeMarksPerQuestion = 1.0, MaxScore = 4.0, Score = 4.0, IsCorrect = true, Attempted = true },
+            new() { QuestionId = "q2", SectionId = "s1", SectionTitle = "Physics", SectionOrderIndex = 0, MarksPerQuestion = 4.0, NegativeMarksPerQuestion = 1.0, MaxScore = 4.0, Score = -1.0, IsCorrect = false, Attempted = true },
+            new() { QuestionId = "q3", SectionId = "s2", SectionTitle = "Math", SectionOrderIndex = 1, MarksPerQuestion = 2.5, NegativeMarksPerQuestion = 0.5, MaxScore = 2.5, Score = 0.0, IsCorrect = false, Attempted = false },
+            new() { QuestionId = "q4", SectionId = "s2", SectionTitle = "Math", SectionOrderIndex = 1, MarksPerQuestion = 2.5, NegativeMarksPerQuestion = 0.5, MaxScore = 2.5, Score = 2.5, IsCorrect = true, Attempted = true }
+        };
+
+        var breakdown = ResultDomainRules.ComputeSectionBreakdown(grades);
+        Assert.Equal(2, breakdown.Count);
+
+        Assert.Equal("Physics", breakdown[0].SectionTitle);
+        Assert.Equal(3.0, breakdown[0].TotalScore);
+        Assert.Equal(8.0, breakdown[0].MaxScore);
+        Assert.Equal(1, breakdown[0].CorrectCount);
+        Assert.Equal(1, breakdown[0].WrongCount);
+        Assert.Equal(1.0, breakdown[0].NegativeDeduction);
+
+        Assert.Equal("Math", breakdown[1].SectionTitle);
+        Assert.Equal(2.5, breakdown[1].TotalScore);
+        Assert.Equal(5.0, breakdown[1].MaxScore);
+        Assert.Equal(1, breakdown[1].UnattemptedCount);
+        Assert.Equal(50.0, breakdown[1].Percentage);
     }
 }

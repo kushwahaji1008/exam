@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ExamService.Domain;
 using ExamService.Models;
 using ExamService.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -50,19 +51,15 @@ namespace ExamService.Controllers.V1
         public async Task<IActionResult> CreateExam([FromBody] CreateExamRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            if (request.ScheduledStartTime.HasValue && request.ScheduledEndTime.HasValue &&
-                request.ScheduledEndTime.Value < request.ScheduledStartTime.Value)
-            {
-                return BadRequest(new { message = "Scheduled end time must be after scheduled start time." });
-            }
-            if (request.TotalMarks > 0 && request.PassingMarks > request.TotalMarks)
-            {
-                return BadRequest(new { message = "Passing marks cannot exceed total marks." });
-            }
-            if (request.DiscountPrice > 0 && request.DiscountPrice > request.Price)
-            {
-                return BadRequest(new { message = "Discount price cannot exceed regular price." });
-            }
+            var (valid, err) = ExamDomainRules.ValidateScheduleAndScoring(
+                request.ScheduledStartTime,
+                request.ScheduledEndTime,
+                request.TotalMarks,
+                request.PassingMarks,
+                request.Sections,
+                request.DefaultMarksPerQuestion,
+                request.DefaultNegativeMarksPerQuestion);
+            if (!valid) return BadRequest(new { message = err });
 
             var exam = await _examService.CreateExamAsync(request, GetCurrentUserId() ?? "SYSTEM");
             return Ok(new { message = "Exam created", exam = ExamManagementService.ToExamDto(exam) });
@@ -80,7 +77,7 @@ namespace ExamService.Controllers.V1
                 if (!ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId()))
                     return Forbid();
 
-                // Strip candidate PII and questionIds arrays for non-staff callers
+                // Strip candidate PII, AnswerKey, and questionIds arrays for non-staff callers
                 return Ok(ExamAuthorizationHelper.ToStudentSafeExam(exam));
             }
 
@@ -98,19 +95,15 @@ namespace ExamService.Controllers.V1
             var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
             if (authError != null) return authError;
 
-            if (updatedExam.ScheduledStartTime.HasValue && updatedExam.ScheduledEndTime.HasValue &&
-                updatedExam.ScheduledEndTime.Value < updatedExam.ScheduledStartTime.Value)
-            {
-                return BadRequest(new { message = "Scheduled end time must be after scheduled start time." });
-            }
-            if (updatedExam.TotalMarks > 0 && updatedExam.PassingMarks > updatedExam.TotalMarks)
-            {
-                return BadRequest(new { message = "Passing marks cannot exceed total marks." });
-            }
-            if (updatedExam.DiscountPrice > 0 && updatedExam.DiscountPrice > updatedExam.Price)
-            {
-                return BadRequest(new { message = "Discount price cannot exceed regular price." });
-            }
+            var (valid, err) = ExamDomainRules.ValidateScheduleAndScoring(
+                updatedExam.ScheduledStartTime,
+                updatedExam.ScheduledEndTime,
+                updatedExam.TotalMarks,
+                updatedExam.PassingMarks,
+                updatedExam.Sections,
+                updatedExam.DefaultMarksPerQuestion,
+                updatedExam.DefaultNegativeMarksPerQuestion);
+            if (!valid) return BadRequest(new { message = err });
 
             var success = await _examService.UpdateExamAsync(examId, updatedExam);
             return success ? Ok(new { message = "Exam updated" }) : NotFound(new { message = "Exam not found" });
@@ -470,6 +463,103 @@ namespace ExamService.Controllers.V1
                 exam = ExamManagementService.ToExamDto(exam),
                 generation
             });
+        }
+
+        // ==========================================
+        // POST-EXAM ANSWER KEY UPLOAD & AUTO-MATCHING
+        // ==========================================
+
+        [HttpGet("{examId}/answer-key")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetAnswerKeyWorkspace(string examId)
+        {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
+            var workspace = await _examService.GetAnswerKeyWorkspaceAsync(examId);
+            return workspace != null ? Ok(workspace) : NotFound(new { message = "Exam not found." });
+        }
+
+        [HttpPut("{examId}/answer-key")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> SaveAnswerKey(
+            string examId,
+            [FromBody] SaveExamAnswerKeyRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
+            var (success, message, savedEntries, evaluation) = await _examService.SaveAnswerKeyAsync(
+                examId, request, GetCurrentUserId() ?? "SYSTEM", cancellationToken);
+            if (!success) return BadRequest(new { message });
+
+            return Ok(new { message, savedEntries, evaluation });
+        }
+
+        [HttpGet("{examId}/answer-key/template")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> DownloadAnswerKeyCsvTemplate(string examId)
+        {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
+            var file = await _examService.GenerateAnswerKeyCsvTemplateAsync(examId);
+            if (file == null) return NotFound(new { message = "Exam not found." });
+            return File(file.Value.Bytes, file.Value.ContentType, file.Value.FileName);
+        }
+
+        [HttpPost("{examId}/answer-key/import-csv")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(MaxExamCsvBytes)]
+        public async Task<IActionResult> ImportAnswerKeyCsv(
+            string examId,
+            IFormFile? file,
+            [FromQuery] bool autoEvaluate = true,
+            [FromQuery] bool publishResults = false,
+            CancellationToken cancellationToken = default)
+        {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
+            if (file == null || file.Length == 0)
+                return BadRequest(new { message = "Please upload a non-empty CSV file." });
+            if (!string.Equals(Path.GetExtension(file.FileName), ".csv", StringComparison.OrdinalIgnoreCase))
+                return BadRequest(new { message = "Only .csv files are supported." });
+
+            string csvContent;
+            using (var stream = file.OpenReadStream())
+            using (var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+            {
+                csvContent = await reader.ReadToEndAsync(cancellationToken);
+            }
+
+            if (csvContent.Contains('\0'))
+                return BadRequest(new { message = "Invalid CSV file: binary content detected." });
+
+            var result = await _examService.ImportAnswerKeyCsvAsync(
+                examId, csvContent, GetCurrentUserId() ?? "SYSTEM", autoEvaluate, publishResults, cancellationToken);
+            if (result.MatchedCount == 0 && result.FailedCount > 0)
+                return BadRequest(result);
+
+            return Ok(result);
+        }
+
+        [HttpPost("{examId}/evaluate-all")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> EvaluateAllAttempts(
+            string examId,
+            [FromBody] EvaluateExamWithAnswerKeyRequest? request = null,
+            CancellationToken cancellationToken = default)
+        {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
+            var summary = await _examService.EvaluateExamWithAnswerKeyAsync(
+                examId, request?.PublishResults ?? false, cancellationToken);
+            return summary != null ? Ok(summary) : NotFound(new { message = "Exam or evaluation port not available." });
         }
     }
 }

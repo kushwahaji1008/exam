@@ -1,7 +1,10 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
+using ExamService.Controllers.V1;
 using ExamService.Domain;
 using ExamService.Models;
 using MongoDB.Driver;
@@ -16,17 +19,23 @@ namespace ExamService.Services
         private readonly IExamAnalyticsProvider? _analyticsProvider;
         private readonly IExamQuestionAutomation? _questionAutomation;
         private readonly IPlatformCache? _cache;
+        private readonly IExamQuestionDetailResolver? _questionResolver;
+        private readonly IExamAnswerKeyEvaluationPort? _answerKeyEvalPort;
 
         public ExamManagementService(
             MongoDbService mongoDb,
             IExamAnalyticsProvider? analyticsProvider = null,
             IExamQuestionAutomation? questionAutomation = null,
-            IPlatformCache? cache = null)
+            IPlatformCache? cache = null,
+            IExamQuestionDetailResolver? questionResolver = null,
+            IExamAnswerKeyEvaluationPort? answerKeyEvalPort = null)
         {
             _mongoDb = mongoDb;
             _analyticsProvider = analyticsProvider;
             _questionAutomation = questionAutomation;
             _cache = cache;
+            _questionResolver = questionResolver;
+            _answerKeyEvalPort = answerKeyEvalPort;
         }
 
         private static string ExamCacheKey(string key) => $"exam:def:{key}";
@@ -75,23 +84,57 @@ namespace ExamService.Services
 
         #region 1. CORE CRUD OPERATIONS
 
-        private static List<ExamSection> NormalizeSections(IEnumerable<ExamSection>? sections)
+        private static List<ExamSection> NormalizeSections(IEnumerable<ExamSection>? sections, double fallbackMarksPerQuestion = 1.0)
         {
+            double defaultMpq = fallbackMarksPerQuestion > 0 ? fallbackMarksPerQuestion : 1.0;
             return (sections ?? Enumerable.Empty<ExamSection>())
-                .Select((s, idx) => new ExamSection
+                .Select((s, idx) =>
                 {
-                    Id = string.IsNullOrWhiteSpace(s.Id) ? Guid.NewGuid().ToString() : s.Id,
-                    Title = string.IsNullOrWhiteSpace(s.Title) ? $"Section {idx + 1}" : s.Title.Trim(),
-                    Description = s.Description ?? string.Empty,
-                    OrderIndex = idx,
-                    QuestionIds = (s.QuestionIds ?? new List<string>()).Where(q => !string.IsNullOrWhiteSpace(q)).Distinct().ToList()
+                    double mpq = s.MarksPerQuestion > 0 ? Math.Round(s.MarksPerQuestion, 2, MidpointRounding.AwayFromZero) : defaultMpq;
+                    double nmpq = Math.Clamp(Math.Round(s.NegativeMarksPerQuestion, 2, MidpointRounding.AwayFromZero), 0, mpq);
+                    return new ExamSection
+                    {
+                        Id = string.IsNullOrWhiteSpace(s.Id) ? Guid.NewGuid().ToString() : s.Id,
+                        Title = string.IsNullOrWhiteSpace(s.Title) ? $"Section {idx + 1}" : s.Title.Trim(),
+                        Description = s.Description ?? string.Empty,
+                        OrderIndex = idx,
+                        MarksPerQuestion = mpq,
+                        NegativeMarksPerQuestion = nmpq,
+                        QuestionIds = (s.QuestionIds ?? new List<string>()).Where(q => !string.IsNullOrWhiteSpace(q)).Distinct().ToList()
+                    };
                 })
                 .ToList();
         }
 
+        private static void SynchronizeScoringFromSections(Exam exam)
+        {
+            exam.DefaultMarksPerQuestion = exam.DefaultMarksPerQuestion > 0
+                ? Math.Round(exam.DefaultMarksPerQuestion, 2, MidpointRounding.AwayFromZero)
+                : 1.0;
+            exam.DefaultNegativeMarksPerQuestion = Math.Clamp(
+                Math.Round(exam.DefaultNegativeMarksPerQuestion, 2, MidpointRounding.AwayFromZero),
+                0,
+                exam.DefaultMarksPerQuestion);
+
+            var computedTotal = ExamDomainRules.ComputeExamTotalMarks(exam);
+            if (computedTotal > 0)
+            {
+                exam.TotalMarks = computedTotal;
+                if (exam.PassingMarks > exam.TotalMarks)
+                    exam.PassingMarks = Math.Round(exam.TotalMarks * 0.4, 2, MidpointRounding.AwayFromZero);
+            }
+
+            if (exam.Sections.Any(s => s.NegativeMarksPerQuestion > 0) || exam.DefaultNegativeMarksPerQuestion > 0)
+            {
+                exam.Grading ??= new ExamGrading();
+                exam.Grading.EnableNegativeMarking = true;
+            }
+        }
+
         public async Task<Exam> CreateExamAsync(CreateExamRequest request, string userId)
         {
-            var normalizedSections = NormalizeSections(request.Sections);
+            double defaultMpq = request.DefaultMarksPerQuestion > 0 ? request.DefaultMarksPerQuestion : 1.0;
+            var normalizedSections = NormalizeSections(request.Sections, defaultMpq);
 
             var exam = new Exam
             {
@@ -99,6 +142,7 @@ namespace ExamService.Services
                 CourseId = request.CourseId ?? string.Empty,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
+                ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
                 DurationMinutes = Math.Max(1, request.DurationMinutes),
                 ScheduledStartTime = request.ScheduledStartTime,
                 ScheduledEndTime = request.ScheduledEndTime,
@@ -107,10 +151,10 @@ namespace ExamService.Services
                 Sections = normalizedSections,
                 Settings = request.Settings ?? new ExamSettings(),
                 Grading = request.Grading ?? new ExamGrading(),
+                DefaultMarksPerQuestion = defaultMpq,
+                DefaultNegativeMarksPerQuestion = Math.Clamp(request.DefaultNegativeMarksPerQuestion, 0, defaultMpq),
                 TotalMarks = Math.Max(0, request.TotalMarks),
                 PassingMarks = Math.Max(0, request.PassingMarks),
-                Price = Math.Max(0m, request.Price),
-                DiscountPrice = Math.Max(0m, request.DiscountPrice),
                 AllowedStudents = (request.AllowedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList(),
                 BlockedStudents = (request.BlockedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList(),
                 InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(request.InstructionsHtml),
@@ -120,6 +164,8 @@ namespace ExamService.Services
                 Version = "1.0",
                 IsLatestVersion = true
             };
+
+            SynchronizeScoringFromSections(exam);
 
             await _mongoDb.Exams.InsertOneAsync(exam);
             await BindExamExclusiveQuestionsAsync(exam);
@@ -184,17 +230,26 @@ namespace ExamService.Services
             updatedExam.CourseId ??= string.Empty;
             updatedExam.Title = string.IsNullOrWhiteSpace(updatedExam.Title) ? existing.Title : updatedExam.Title.Trim();
             updatedExam.Description ??= string.Empty;
+            updatedExam.ThumbnailUrl = updatedExam.ThumbnailUrl?.Trim() ?? string.Empty;
             updatedExam.DurationMinutes = Math.Max(1, updatedExam.DurationMinutes);
             updatedExam.QuestionIds = (updatedExam.QuestionIds ?? new List<string>()).Where(q => !string.IsNullOrWhiteSpace(q)).Distinct().ToList();
-            updatedExam.Sections = NormalizeSections(updatedExam.Sections);
+            updatedExam.DefaultMarksPerQuestion = updatedExam.DefaultMarksPerQuestion > 0 ? updatedExam.DefaultMarksPerQuestion : 1.0;
+            updatedExam.Sections = NormalizeSections(updatedExam.Sections, updatedExam.DefaultMarksPerQuestion);
             updatedExam.AllowedStudents = (updatedExam.AllowedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
             updatedExam.BlockedStudents = (updatedExam.BlockedStudents ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
-            updatedExam.Price = Math.Max(0m, updatedExam.Price);
-            updatedExam.DiscountPrice = Math.Max(0m, updatedExam.DiscountPrice);
             updatedExam.InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(updatedExam.InstructionsHtml);
+            // Preserve existing post-exam answer key unless updated explicitly via answer-key endpoints
+            if (updatedExam.AnswerKey == null || updatedExam.AnswerKey.Count == 0)
+            {
+                updatedExam.AnswerKey = existing.AnswerKey ?? new List<ExamAnswerKeyItem>();
+                updatedExam.AnswerKeyUploadedAt = existing.AnswerKeyUploadedAt;
+                updatedExam.AnswerKeyUploadedBy = existing.AnswerKeyUploadedBy;
+            }
             updatedExam.CreatedBy = existing.CreatedBy;
             updatedExam.CreatedAt = existing.CreatedAt;
             updatedExam.UpdatedAt = DateTime.UtcNow;
+
+            SynchronizeScoringFromSections(updatedExam);
 
             var result = await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == existing.Id, updatedExam);
             if (result.MatchedCount > 0)
@@ -288,9 +343,7 @@ namespace ExamService.Services
                     }
                 }
 
-                if (targetExam.TotalMarks <= 0)
-                    targetExam.TotalMarks = Math.Max(1, (int)Math.Round(result.Sections.Sum(s => s.TotalMarks)));
-
+                SynchronizeScoringFromSections(targetExam);
                 targetExam.UpdatedAt = DateTime.UtcNow;
                 await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == targetExam.Id, targetExam);
                 await BindExamExclusiveQuestionsAsync(targetExam);
@@ -312,26 +365,25 @@ namespace ExamService.Services
             AutoCreateExamRequest request,
             string createdBy)
         {
-            if (request.DiscountPrice > 0 && request.DiscountPrice > request.Price)
-                return (false, "Discount price cannot exceed regular price.", null, new AutoGenerateExamQuestionsResponse());
-
             var generation = await AutoGenerateQuestionsAsync(request);
             if (!generation.Success || generation.TotalQuestions == 0)
                 return (false, generation.Message, null, generation);
 
-            var sections = generation.Sections.Select((sec, idx) => new ExamSection
+            double defaultMpq = request.DefaultMarksPerQuestion > 0 ? request.DefaultMarksPerQuestion : 1.0;
+            var sections = generation.Sections.Select((sec, idx) =>
             {
-                Title = string.IsNullOrWhiteSpace(sec.SectionTitle) ? $"Section {idx + 1}" : sec.SectionTitle,
-                OrderIndex = idx,
-                QuestionIds = sec.QuestionIds.ToList()
+                var matchedRule = idx < request.Rules.Count ? request.Rules[idx] : null;
+                double mpq = matchedRule != null && matchedRule.MarksPerQuestion > 0 ? matchedRule.MarksPerQuestion : (sec.MarksPerQuestion > 0 ? sec.MarksPerQuestion : defaultMpq);
+                double nmpq = matchedRule != null ? Math.Clamp(matchedRule.NegativeMarksPerQuestion, 0, mpq) : Math.Clamp(sec.NegativeMarksPerQuestion, 0, mpq);
+                return new ExamSection
+                {
+                    Title = string.IsNullOrWhiteSpace(sec.SectionTitle) ? $"Section {idx + 1}" : sec.SectionTitle,
+                    OrderIndex = idx,
+                    MarksPerQuestion = mpq,
+                    NegativeMarksPerQuestion = nmpq,
+                    QuestionIds = sec.QuestionIds.ToList()
+                };
             }).ToList();
-
-            int totalMarks = Math.Max(1, (int)Math.Round(generation.TotalMarks));
-            int passingMarks = request.PassingMarks ?? Math.Max(1, (int)Math.Ceiling(totalMarks * 0.4));
-            var (validRules, ruleError) = ExamDomainRules.ValidateScheduleAndPricing(
-                null, null, totalMarks, Math.Max(0, passingMarks), Math.Max(0m, request.Price), Math.Max(0m, request.DiscountPrice));
-            if (!validRules)
-                return (false, ruleError ?? "Invalid exam configuration.", null, generation);
 
             var exam = new Exam
             {
@@ -339,6 +391,7 @@ namespace ExamService.Services
                 CourseId = request.CourseId ?? string.Empty,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
+                ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
                 DurationMinutes = Math.Max(1, request.DurationMinutes),
                 Type = request.Type,
                 Status = request.Status,
@@ -346,16 +399,22 @@ namespace ExamService.Services
                 QuestionIds = new List<string>(),
                 Settings = request.Settings ?? new ExamSettings(),
                 Grading = request.Grading ?? new ExamGrading(),
-                TotalMarks = totalMarks,
-                PassingMarks = Math.Max(0, passingMarks),
-                Price = Math.Max(0m, request.Price),
-                DiscountPrice = Math.Max(0m, request.DiscountPrice),
+                DefaultMarksPerQuestion = defaultMpq,
+                DefaultNegativeMarksPerQuestion = Math.Clamp(request.DefaultNegativeMarksPerQuestion, 0, defaultMpq),
                 InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(request.InstructionsHtml),
                 CreatedBy = createdBy,
                 CreatedAt = DateTime.UtcNow,
                 Version = "1.0",
                 IsLatestVersion = true
             };
+
+            SynchronizeScoringFromSections(exam);
+            exam.PassingMarks = request.PassingMarks ?? Math.Round(exam.TotalMarks * 0.4, 2, MidpointRounding.AwayFromZero);
+
+            var (validRules, ruleError) = ExamDomainRules.ValidateScheduleAndScoring(
+                null, null, exam.TotalMarks, Math.Max(0, exam.PassingMarks), exam.Sections, exam.DefaultMarksPerQuestion, exam.DefaultNegativeMarksPerQuestion);
+            if (!validRules)
+                return (false, ruleError ?? "Invalid exam configuration.", null, generation);
 
             await _mongoDb.Exams.InsertOneAsync(exam);
             return (true, $"Exam '{exam.Title}' created automatically with {generation.TotalQuestions} random question(s).", exam, generation);
@@ -386,23 +445,26 @@ namespace ExamService.Services
                         case "description" when v.ValueKind == JsonValueKind.String:
                             updates.Add(Builders<Exam>.Update.Set(e => e.Description, v.GetString() ?? string.Empty));
                             break;
+                        case "thumbnailurl" when v.ValueKind == JsonValueKind.String:
+                            updates.Add(Builders<Exam>.Update.Set(e => e.ThumbnailUrl, (v.GetString() ?? string.Empty).Trim()));
+                            break;
                         case "courseid" when v.ValueKind == JsonValueKind.String:
                             updates.Add(Builders<Exam>.Update.Set(e => e.CourseId, v.GetString() ?? string.Empty));
                             break;
                         case "durationminutes" when v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var dur) && dur > 0:
                             updates.Add(Builders<Exam>.Update.Set(e => e.DurationMinutes, dur));
                             break;
-                        case "totalmarks" when v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var tm) && tm >= 0:
+                        case "totalmarks" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var tm) && tm >= 0:
                             updates.Add(Builders<Exam>.Update.Set(e => e.TotalMarks, tm));
                             break;
-                        case "passingmarks" when v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var pm) && pm >= 0:
+                        case "passingmarks" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var pm) && pm >= 0:
                             updates.Add(Builders<Exam>.Update.Set(e => e.PassingMarks, pm));
                             break;
-                        case "price" when v.ValueKind == JsonValueKind.Number && v.TryGetDecimal(out var pr) && pr >= 0:
-                            updates.Add(Builders<Exam>.Update.Set(e => e.Price, pr));
+                        case "defaultmarksperquestion" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dmpq) && dmpq > 0:
+                            updates.Add(Builders<Exam>.Update.Set(e => e.DefaultMarksPerQuestion, dmpq));
                             break;
-                        case "discountprice" when v.ValueKind == JsonValueKind.Number && v.TryGetDecimal(out var dp) && dp >= 0:
-                            updates.Add(Builders<Exam>.Update.Set(e => e.DiscountPrice, dp));
+                        case "defaultnegativemarksperquestion" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dnmpq) && dnmpq >= 0:
+                            updates.Add(Builders<Exam>.Update.Set(e => e.DefaultNegativeMarksPerQuestion, dnmpq));
                             break;
                         case "instructionshtml":
                             updates.Add(Builders<Exam>.Update.Set(
@@ -625,15 +687,23 @@ namespace ExamService.Services
             var exam = await GetExamByIdAsync(examId);
             if (exam == null) return null;
 
+            double mpq = request.MarksPerQuestion > 0 ? Math.Round(request.MarksPerQuestion, 2, MidpointRounding.AwayFromZero) : exam.DefaultMarksPerQuestion;
+            double nmpq = Math.Clamp(Math.Round(request.NegativeMarksPerQuestion, 2, MidpointRounding.AwayFromZero), 0, mpq);
+
             var newSection = new ExamSection
             {
                 Title = request.Title,
                 Description = request.Description,
-                OrderIndex = exam.Sections.Count
+                OrderIndex = exam.Sections.Count,
+                MarksPerQuestion = mpq,
+                NegativeMarksPerQuestion = nmpq
             };
 
-            var update = Builders<Exam>.Update.Push(e => e.Sections, newSection).Set(e => e.UpdatedAt, DateTime.UtcNow);
-            await _mongoDb.Exams.UpdateOneAsync(e => e.Id == exam.Id, update);
+            exam.Sections.Add(newSection);
+            SynchronizeScoringFromSections(exam);
+            exam.UpdatedAt = DateTime.UtcNow;
+
+            await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
             await InvalidateExamCacheAsync(examId, exam);
             return newSection.Id;
         }
@@ -646,9 +716,15 @@ namespace ExamService.Services
             var section = exam.Sections.FirstOrDefault(s => s.Id == sectionId);
             if (section == null) return false;
 
+            double mpq = request.MarksPerQuestion > 0 ? Math.Round(request.MarksPerQuestion, 2, MidpointRounding.AwayFromZero) : 1.0;
+            double nmpq = Math.Clamp(Math.Round(request.NegativeMarksPerQuestion, 2, MidpointRounding.AwayFromZero), 0, mpq);
+
             section.Title = request.Title;
             section.Description = request.Description;
+            section.MarksPerQuestion = mpq;
+            section.NegativeMarksPerQuestion = nmpq;
             section.QuestionIds = (request.QuestionIds ?? new List<string>()).Where(q => !string.IsNullOrWhiteSpace(q)).Distinct().ToList();
+            SynchronizeScoringFromSections(exam);
             exam.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Exams.ReplaceOneAsync(e => e.Id == exam.Id, exam);
@@ -921,6 +997,7 @@ namespace ExamService.Services
                 CourseId = exam.CourseId,
                 Title = exam.Title,
                 Description = exam.Description,
+                ThumbnailUrl = exam.ThumbnailUrl ?? string.Empty,
                 DurationMinutes = exam.DurationMinutes,
                 ScheduledStartTime = exam.ScheduledStartTime,
                 ScheduledEndTime = exam.ScheduledEndTime,
@@ -931,10 +1008,12 @@ namespace ExamService.Services
                 Version = exam.Version,
                 QuestionCount = exam.QuestionIds.Count + exam.Sections.Sum(s => s.QuestionIds.Count),
                 SectionCount = exam.Sections.Count,
+                DefaultMarksPerQuestion = exam.DefaultMarksPerQuestion > 0 ? exam.DefaultMarksPerQuestion : 1.0,
+                DefaultNegativeMarksPerQuestion = Math.Max(0, exam.DefaultNegativeMarksPerQuestion),
                 TotalMarks = exam.TotalMarks,
                 PassingMarks = exam.PassingMarks,
-                Price = exam.Price,
-                DiscountPrice = exam.DiscountPrice,
+                HasAnswerKey = exam.AnswerKey != null && exam.AnswerKey.Count > 0,
+                AnswerKeyUploadedAt = exam.AnswerKeyUploadedAt,
                 Settings = exam.Settings,
                 Grading = exam.Grading
             };
@@ -983,5 +1062,522 @@ namespace ExamService.Services
 
             return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
         }
+
+        #region 8. POST-EXAM ANSWER KEY & EVALUATION
+
+        public async Task<object?> GetAnswerKeyWorkspaceAsync(string examId)
+        {
+            var exam = await GetExamByIdAsync(examId);
+            if (exam == null) return null;
+
+            var orderedIds = exam.Sections
+                .OrderBy(s => s.OrderIndex)
+                .SelectMany(s => s.QuestionIds)
+                .Concat(exam.QuestionIds)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var details = _questionResolver != null && orderedIds.Count > 0
+                ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
+                : new List<ExamQuestionDetailDto>();
+            var detailMap = details.ToDictionary(d => d.Id, StringComparer.Ordinal);
+            var keyMap = (exam.AnswerKey ?? new List<ExamAnswerKeyItem>())
+                .ToDictionary(k => k.QuestionId, StringComparer.Ordinal);
+
+            var sectionsPayload = exam.Sections
+                .OrderBy(s => s.OrderIndex)
+                .Select(sec => new
+                {
+                    sec.Id,
+                    sec.Title,
+                    sec.OrderIndex,
+                    sec.MarksPerQuestion,
+                    sec.NegativeMarksPerQuestion,
+                    questions = sec.QuestionIds
+                        .Where(id => !string.IsNullOrWhiteSpace(id))
+                        .Distinct(StringComparer.Ordinal)
+                        .Select(qId => BuildAnswerKeyQuestionRow(qId, detailMap, keyMap))
+                        .ToList()
+                })
+                .ToList();
+
+            var sectionAssigned = exam.Sections.SelectMany(s => s.QuestionIds).ToHashSet(StringComparer.Ordinal);
+            var unsectionedPayload = exam.QuestionIds
+                .Where(id => !string.IsNullOrWhiteSpace(id) && !sectionAssigned.Contains(id))
+                .Distinct(StringComparer.Ordinal)
+                .Select(qId => BuildAnswerKeyQuestionRow(qId, detailMap, keyMap))
+                .ToList();
+
+            return new
+            {
+                examId = exam.ExamId,
+                title = exam.Title,
+                hasAnswerKey = (exam.AnswerKey?.Count ?? 0) > 0,
+                answerKeyUploadedAt = exam.AnswerKeyUploadedAt,
+                answerKeyUploadedBy = exam.AnswerKeyUploadedBy,
+                sections = sectionsPayload,
+                unsectionedQuestions = unsectionedPayload,
+                answerKey = exam.AnswerKey ?? new List<ExamAnswerKeyItem>()
+            };
+        }
+
+        private static object BuildAnswerKeyQuestionRow(
+            string qId,
+            Dictionary<string, ExamQuestionDetailDto> detailMap,
+            Dictionary<string, ExamAnswerKeyItem> keyMap)
+        {
+            detailMap.TryGetValue(qId, out var q);
+            keyMap.TryGetValue(qId, out var ak);
+            return new
+            {
+                questionId = qId,
+                questionText = q?.QuestionText ?? qId,
+                type = q?.Type ?? "MCQ",
+                options = q?.Options.Select((o, idx) => new
+                {
+                    o.Id,
+                    label = idx < 26 ? ((char)('A' + idx)).ToString() : (idx + 1).ToString(CultureInfo.InvariantCulture),
+                    o.Text
+                }).ToList() ?? [],
+                correctAnswer = ak?.CorrectAnswer,
+                correctOptions = ak?.CorrectOptions ?? new List<string>()
+            };
+        }
+
+        public async Task<(bool Success, string Message, List<ExamAnswerKeyItem> SavedEntries, ExamAnswerKeyEvaluationSummary? Evaluation)> SaveAnswerKeyAsync(
+            string examId,
+            SaveExamAnswerKeyRequest request,
+            string updatedBy,
+            CancellationToken cancellationToken = default)
+        {
+            var exam = await GetExamByIdAsync(examId);
+            if (exam == null)
+                return (false, "Exam not found.", new List<ExamAnswerKeyItem>(), null);
+
+            var validQuestionIds = exam.Sections
+                .SelectMany(s => s.QuestionIds)
+                .Concat(exam.QuestionIds)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .ToHashSet(StringComparer.Ordinal);
+
+            var now = DateTime.UtcNow;
+            var merged = (exam.AnswerKey ?? new List<ExamAnswerKeyItem>())
+                .Where(k => validQuestionIds.Contains(k.QuestionId))
+                .ToDictionary(k => k.QuestionId, StringComparer.Ordinal);
+
+            foreach (var entry in request.Entries ?? new List<ExamAnswerKeyEntryRequest>())
+            {
+                var qId = entry.QuestionId?.Trim();
+                if (string.IsNullOrWhiteSpace(qId) || !validQuestionIds.Contains(qId))
+                    continue;
+
+                var cleanOpts = (entry.CorrectOptions ?? new List<string>())
+                    .Where(o => !string.IsNullOrWhiteSpace(o))
+                    .Select(o => o.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var cleanAns = string.IsNullOrWhiteSpace(entry.CorrectAnswer) ? null : entry.CorrectAnswer.Trim();
+
+                if (cleanAns == null && cleanOpts.Count == 1)
+                    cleanAns = cleanOpts[0];
+
+                merged[qId] = new ExamAnswerKeyItem
+                {
+                    QuestionId = qId,
+                    CorrectAnswer = cleanAns,
+                    CorrectOptions = cleanOpts,
+                    UpdatedBy = updatedBy,
+                    UpdatedAt = now
+                };
+            }
+
+            var savedList = validQuestionIds
+                .Where(merged.ContainsKey)
+                .Select(id => merged[id])
+                .ToList();
+
+            var update = Builders<Exam>.Update
+                .Set(e => e.AnswerKey, savedList)
+                .Set(e => e.AnswerKeyUploadedAt, now)
+                .Set(e => e.AnswerKeyUploadedBy, updatedBy)
+                .Set(e => e.UpdatedAt, now);
+
+            await _mongoDb.Exams.UpdateOneAsync(e => e.Id == exam.Id, update, cancellationToken: cancellationToken);
+            await InvalidateExamCacheAsync(examId, exam);
+
+            ExamAnswerKeyEvaluationSummary? summary = null;
+            if (request.AutoEvaluate && _answerKeyEvalPort != null)
+            {
+                summary = await _answerKeyEvalPort.EvaluateExamAttemptsAsync(exam.ExamId, request.PublishResults, cancellationToken);
+            }
+
+            return (true, $"Saved answer key for {savedList.Count} question(s).", savedList, summary);
+        }
+
+        public async Task<(byte[] Bytes, string ContentType, string FileName)?> GenerateAnswerKeyCsvTemplateAsync(string examId)
+        {
+            var exam = await GetExamByIdAsync(examId);
+            if (exam == null) return null;
+
+            var orderedIds = exam.Sections
+                .OrderBy(s => s.OrderIndex)
+                .SelectMany(s => s.QuestionIds)
+                .Concat(exam.QuestionIds)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var details = _questionResolver != null && orderedIds.Count > 0
+                ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
+                : new List<ExamQuestionDetailDto>();
+            var detailMap = details.ToDictionary(d => d.Id, StringComparer.Ordinal);
+            var existingKeys = (exam.AnswerKey ?? new List<ExamAnswerKeyItem>())
+                .ToDictionary(k => k.QuestionId, StringComparer.Ordinal);
+
+            var sb = new StringBuilder();
+            sb.AppendLine("Section,QuestionId,QuestionText,Type,Options,CorrectAnswer,CorrectOptions");
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var sec in exam.Sections.OrderBy(s => s.OrderIndex))
+            {
+                foreach (var qId in sec.QuestionIds)
+                {
+                    if (!seen.Add(qId)) continue;
+                    AppendAnswerKeyTemplateRow(sb, sec.Title, qId, detailMap, existingKeys);
+                }
+            }
+
+            foreach (var qId in exam.QuestionIds)
+            {
+                if (!seen.Add(qId)) continue;
+                AppendAnswerKeyTemplateRow(sb, "General", qId, detailMap, existingKeys);
+            }
+
+            var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
+            return (bytes, "text/csv; charset=utf-8", $"answer_key_{exam.ExamId}.csv");
+        }
+
+        private static void AppendAnswerKeyTemplateRow(
+            StringBuilder sb,
+            string sectionTitle,
+            string qId,
+            Dictionary<string, ExamQuestionDetailDto> detailMap,
+            Dictionary<string, ExamAnswerKeyItem> existingKeys)
+        {
+            detailMap.TryGetValue(qId, out var q);
+            existingKeys.TryGetValue(qId, out var key);
+
+            var optionsHint = q?.Options != null && q.Options.Count > 0
+                ? string.Join(" | ", q.Options.Select((o, i) => $"{(i < 26 ? ((char)('A' + i)).ToString() : (i + 1).ToString(CultureInfo.InvariantCulture))}: {o.Text}"))
+                : string.Empty;
+
+            string ansCell = key?.CorrectAnswer ?? string.Empty;
+            string optsCell = string.Empty;
+            if (q != null && q.Options.Count > 0 && key != null)
+            {
+                var letters = new List<string>();
+                foreach (var optId in key.CorrectOptions)
+                {
+                    int idx = q.Options.FindIndex(o => o.Id == optId);
+                    if (idx >= 0 && idx < 26) letters.Add(((char)('A' + idx)).ToString());
+                }
+                if (letters.Count > 0)
+                {
+                    if (q.Type == "MultipleCorrect") optsCell = string.Join("|", letters);
+                    else ansCell = letters[0];
+                }
+            }
+
+            sb.AppendLine(string.Join(",",
+                CsvSecuritySanitizer.EscapeCell(sectionTitle),
+                CsvSecuritySanitizer.EscapeCell(qId),
+                CsvSecuritySanitizer.EscapeCell(q?.QuestionText ?? string.Empty),
+                CsvSecuritySanitizer.EscapeCell(q?.Type ?? "MCQ"),
+                CsvSecuritySanitizer.EscapeCell(optionsHint),
+                CsvSecuritySanitizer.EscapeCell(ansCell),
+                CsvSecuritySanitizer.EscapeCell(optsCell)));
+        }
+
+        public async Task<ExamAnswerKeyCsvImportResult> ImportAnswerKeyCsvAsync(
+            string examId,
+            string csvContent,
+            string updatedBy,
+            bool autoEvaluate = true,
+            bool publishResults = false,
+            CancellationToken cancellationToken = default)
+        {
+            var result = new ExamAnswerKeyCsvImportResult();
+            var exam = await GetExamByIdAsync(examId);
+            if (exam == null)
+            {
+                result.Message = "Exam not found.";
+                result.FailedCount = 1;
+                result.Errors.Add(new ExamCsvErrorDto { RowNumber = 0, Error = "Exam not found." });
+                return result;
+            }
+
+            var orderedIds = exam.Sections
+                .OrderBy(s => s.OrderIndex)
+                .SelectMany(s => s.QuestionIds)
+                .Concat(exam.QuestionIds)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var details = _questionResolver != null && orderedIds.Count > 0
+                ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
+                : new List<ExamQuestionDetailDto>();
+            var detailById = details.ToDictionary(d => d.Id, StringComparer.Ordinal);
+            var detailsByText = details
+                .GroupBy(d => d.QuestionText.Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            List<List<string>> rows;
+            try
+            {
+                rows = ParseSimpleCsvRecords(csvContent);
+            }
+            catch (InvalidOperationException ex)
+            {
+                result.FailedCount = 1;
+                result.Message = ex.Message;
+                result.Errors.Add(new ExamCsvErrorDto { RowNumber = 1, Error = ex.Message });
+                return result;
+            }
+
+            if (rows.Count < 2)
+            {
+                result.Message = "CSV must contain a header row and at least one answer key row.";
+                return result;
+            }
+
+            var colMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rows[0].Count; i++)
+            {
+                var norm = new string(rows[0][i].Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+                if (!string.IsNullOrEmpty(norm))
+                    colMap.TryAdd(norm, i);
+            }
+
+            string GetCell(List<string> row, params string[] keys)
+            {
+                foreach (var k in keys)
+                {
+                    if (colMap.TryGetValue(k, out int idx) && idx >= 0 && idx < row.Count)
+                        return row[idx].Trim();
+                }
+                return string.Empty;
+            }
+
+            var entries = new List<ExamAnswerKeyEntryRequest>();
+            result.TotalRows = rows.Count - 1;
+
+            for (int r = 1; r < rows.Count; r++)
+            {
+                var row = rows[r];
+                var qIdRaw = GetCell(row, "questionid", "id");
+                var qTextRaw = GetCell(row, "questiontext", "question");
+                ExamQuestionDetailDto? question = null;
+
+                if (!string.IsNullOrEmpty(qIdRaw) && detailById.TryGetValue(qIdRaw, out var qById))
+                    question = qById;
+                else if (!string.IsNullOrEmpty(qTextRaw) && detailsByText.TryGetValue(qTextRaw, out var qByText))
+                    question = qByText;
+
+                if (question == null)
+                {
+                    result.Errors.Add(new ExamCsvErrorDto
+                    {
+                        RowNumber = r + 1,
+                        QuestionPreview = !string.IsNullOrEmpty(qIdRaw) ? qIdRaw : qTextRaw,
+                        Error = "Question not found in this exam."
+                    });
+                    continue;
+                }
+
+                var ansRaw = GetCell(row, "correctanswer", "answer", "correct");
+                var optsRaw = GetCell(row, "correctoptions", "correctoption", "answers");
+
+                if (question.Type is "MCQ" or "TrueFalse")
+                {
+                    var rawToken = !string.IsNullOrEmpty(ansRaw) ? ansRaw : optsRaw;
+                    if (string.IsNullOrWhiteSpace(rawToken))
+                    {
+                        result.Errors.Add(new ExamCsvErrorDto { RowNumber = r + 1, QuestionPreview = question.QuestionText, Error = "Missing CorrectAnswer." });
+                        continue;
+                    }
+                    var matched = ResolveOptionToken(rawToken, question.Options);
+                    if (matched == null)
+                    {
+                        result.Errors.Add(new ExamCsvErrorDto { RowNumber = r + 1, QuestionPreview = question.QuestionText, Error = $"Option '{rawToken}' did not match any option on this question." });
+                        continue;
+                    }
+                    entries.Add(new ExamAnswerKeyEntryRequest
+                    {
+                        QuestionId = question.Id,
+                        CorrectAnswer = matched.Id,
+                        CorrectOptions = new List<string> { matched.Id }
+                    });
+                }
+                else if (question.Type == "MultipleCorrect")
+                {
+                    var rawList = !string.IsNullOrEmpty(optsRaw) ? optsRaw : ansRaw;
+                    var tokens = rawList.Split(new[] { '|', ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    var matchedIds = new List<string>();
+                    string? badTok = null;
+                    foreach (var tok in tokens)
+                    {
+                        var matched = ResolveOptionToken(tok, question.Options);
+                        if (matched == null) { badTok = tok; break; }
+                        if (!matchedIds.Contains(matched.Id)) matchedIds.Add(matched.Id);
+                    }
+                    if (badTok != null || matchedIds.Count == 0)
+                    {
+                        result.Errors.Add(new ExamCsvErrorDto
+                        {
+                            RowNumber = r + 1,
+                            QuestionPreview = question.QuestionText,
+                            Error = badTok != null ? $"Option '{badTok}' did not match question options." : "Missing CorrectOptions."
+                        });
+                        continue;
+                    }
+                    entries.Add(new ExamAnswerKeyEntryRequest
+                    {
+                        QuestionId = question.Id,
+                        CorrectOptions = matchedIds
+                    });
+                }
+                else
+                {
+                    var textAns = !string.IsNullOrEmpty(ansRaw) ? ansRaw : optsRaw;
+                    if (!string.IsNullOrWhiteSpace(textAns))
+                    {
+                        entries.Add(new ExamAnswerKeyEntryRequest
+                        {
+                            QuestionId = question.Id,
+                            CorrectAnswer = textAns
+                        });
+                    }
+                }
+            }
+
+            result.FailedCount = result.Errors.Count;
+            result.MatchedCount = entries.Count;
+
+            if (entries.Count == 0)
+            {
+                result.Message = "No valid answer key entries matched this exam.";
+                return result;
+            }
+
+            var (ok, saveMsg, saved, evalSummary) = await SaveAnswerKeyAsync(
+                examId,
+                new SaveExamAnswerKeyRequest { Entries = entries, AutoEvaluate = autoEvaluate, PublishResults = publishResults },
+                updatedBy,
+                cancellationToken);
+
+            result.SavedEntries = saved;
+            result.Evaluation = evalSummary;
+            result.Message = ok
+                ? (evalSummary != null ? $"{saveMsg} {evalSummary.Message}" : saveMsg)
+                : saveMsg;
+            return result;
+        }
+
+        public async Task<ExamAnswerKeyEvaluationSummary?> EvaluateExamWithAnswerKeyAsync(
+            string examId,
+            bool publishResults = false,
+            CancellationToken cancellationToken = default)
+        {
+            var exam = await GetExamByIdAsync(examId);
+            if (exam == null || _answerKeyEvalPort == null) return null;
+            return await _answerKeyEvalPort.EvaluateExamAttemptsAsync(exam.ExamId, publishResults, cancellationToken);
+        }
+
+        private static ExamQuestionOptionDetail? ResolveOptionToken(string rawToken, List<ExamQuestionOptionDetail> options)
+        {
+            var token = rawToken.Trim();
+            if (string.IsNullOrEmpty(token) || options.Count == 0) return null;
+
+            var byText = options.FirstOrDefault(o => o.Text.Trim().Equals(token, StringComparison.OrdinalIgnoreCase));
+            if (byText != null) return byText;
+
+            var byId = options.FirstOrDefault(o => o.Id.Equals(token, StringComparison.OrdinalIgnoreCase));
+            if (byId != null) return byId;
+
+            var upper = new string(token.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+            if (upper.StartsWith("OPTION", StringComparison.Ordinal))
+                upper = upper[6..];
+
+            if (upper.Length == 1 && upper[0] >= 'A' && upper[0] <= 'Z')
+            {
+                int idx = upper[0] - 'A';
+                if (idx >= 0 && idx < options.Count) return options[idx];
+            }
+
+            if (int.TryParse(upper, NumberStyles.Integer, CultureInfo.InvariantCulture, out int oneBased) &&
+                oneBased >= 1 && oneBased <= options.Count)
+            {
+                return options[oneBased - 1];
+            }
+
+            if (upper is "T" or "YES")
+                return options.FirstOrDefault(o => o.Text.Equals("True", StringComparison.OrdinalIgnoreCase)) ?? options[0];
+            if (upper is "F" or "NO" && options.Count > 1)
+                return options.FirstOrDefault(o => o.Text.Equals("False", StringComparison.OrdinalIgnoreCase)) ?? options[1];
+
+            return null;
+        }
+
+        private static List<List<string>> ParseSimpleCsvRecords(string csvText)
+        {
+            var records = new List<List<string>>();
+            if (string.IsNullOrWhiteSpace(csvText)) return records;
+
+            var text = csvText.TrimStart('\uFEFF');
+            var row = new List<string>();
+            var field = new StringBuilder();
+            bool inQuotes = false;
+            bool fieldStarted = false;
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (inQuotes)
+                {
+                    if (c == '"')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '"') { field.Append('"'); i++; }
+                        else inQuotes = false;
+                    }
+                    else field.Append(c);
+                    continue;
+                }
+
+                if (c == '"' && !fieldStarted) { inQuotes = true; fieldStarted = true; }
+                else if (c == ',') { row.Add(field.ToString()); field.Clear(); fieldStarted = false; }
+                else if (c == '\r' || c == '\n')
+                {
+                    if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                    row.Add(field.ToString());
+                    field.Clear();
+                    fieldStarted = false;
+                    if (row.Any(cell => !string.IsNullOrWhiteSpace(cell))) records.Add(row);
+                    row = new List<string>();
+                }
+                else { field.Append(c); fieldStarted = true; }
+            }
+
+            if (inQuotes) throw new InvalidOperationException("Malformed CSV: unterminated quoted field.");
+            if (field.Length > 0 || row.Count > 0)
+            {
+                row.Add(field.ToString());
+                if (row.Any(cell => !string.IsNullOrWhiteSpace(cell))) records.Add(row);
+            }
+            return records;
+        }
+
+        #endregion
     }
 }

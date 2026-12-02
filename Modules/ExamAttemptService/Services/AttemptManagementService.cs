@@ -74,6 +74,15 @@ namespace ExamAttemptService.Services
                 return (true, "Resuming existing active attempt.", existingActive);
             }
 
+            // Single-attempt policy: a user can take a given exam only once (no re-exam allowed)
+            var existingPrior = await _mongoDb.ExamAttempts
+                .Find(a => a.ExamId == canonicalExamId && a.StudentId == studentId)
+                .FirstOrDefaultAsync();
+            if (existingPrior != null)
+            {
+                return (false, "Re-exam is not allowed. You can take each exam only once.", null);
+            }
+
             if (_examProvider != null)
             {
                 if (exam == null)
@@ -89,11 +98,11 @@ namespace ExamAttemptService.Services
                 if (exam.AllowedStudents.Count > 0 && !exam.AllowedStudents.Contains(studentId))
                     return (false, "You are not registered for this exam.", null);
 
-                if (!skipPurchaseCheck && exam.EffectivePrice > 0)
+                if (!skipPurchaseCheck)
                 {
                     var purchased = await _examProvider.HasExamPurchaseAccessAsync(exam.ExamId, studentId);
                     if (!purchased)
-                        return (false, $"This exam costs {exam.EffectivePrice} coins. Please purchase it with your wallet coins before starting.", null);
+                        return (false, "This exam requires active enrollment in its parent Course or Exam Series before starting.", null);
                 }
 
                 if (exam.ScheduledStartTime.HasValue && utcNow < exam.ScheduledStartTime.Value &&
@@ -472,7 +481,7 @@ namespace ExamAttemptService.Services
             if (questionOrder.Count == 0)
                 return (true, new List<AttemptQuestionDto>());
 
-            var questions = await _examProvider.GetSanitizedQuestionsAsync(questionOrder);
+            var questions = await _examProvider.GetSanitizedQuestionsForExamAsync(attempt.ExamId, questionOrder);
             var byId = questions.ToDictionary(q => q.Id, StringComparer.Ordinal);
             var ordered = questionOrder.Where(byId.ContainsKey).Select(id => byId[id]).ToList();
             return (true, ordered);

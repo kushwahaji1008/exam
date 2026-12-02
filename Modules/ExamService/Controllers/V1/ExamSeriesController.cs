@@ -75,10 +75,38 @@ namespace ExamService.Controllers.V1
             return updated ? Ok(new { message = "Exam series updated." }) : NotFound(new { message = "Exam series not found." });
         }
 
+        [HttpPost("{seriesId}/publish")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> PublishSeries(string seriesId)
+        {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+
+            await _seriesService.SetPublishedStatusAsync(seriesId, true);
+            return Ok(new { message = "Exam series published." });
+        }
+
+        [HttpPost("{seriesId}/unpublish")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> UnpublishSeries(string seriesId)
+        {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+
+            await _seriesService.SetPublishedStatusAsync(seriesId, false);
+            return Ok(new { message = "Exam series unpublished." });
+        }
+
         [HttpDelete("{seriesId}")]
-        [Authorize(Roles = "Admin,SuperAdmin")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteSeries(string seriesId)
         {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+
             var deleted = await _seriesService.DeleteSeriesAsync(seriesId);
             return deleted ? Ok(new { message = "Exam series deleted." }) : NotFound(new { message = "Exam series not found." });
         }

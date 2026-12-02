@@ -16,6 +16,7 @@ namespace StorageService.Controllers.V1
         private readonly MediaTicketService _ticketService;
         private readonly MongoDbService? _mongoDb;
         private readonly IConfiguration? _configuration;
+        private readonly IProfileAvatarSyncPort? _avatarSyncPort;
 
         private static readonly string[] AllowedImageExtensions = { ".jpg", ".jpeg", ".png", ".webp" };
         private static readonly string[] AllowedDocumentExtensions = { ".pdf" };
@@ -28,17 +29,36 @@ namespace StorageService.Controllers.V1
             MediaTicketService ticketService,
             LocalStorageService? localStorage = null,
             MongoDbService? mongoDb = null,
-            IConfiguration? configuration = null)
+            IConfiguration? configuration = null,
+            IProfileAvatarSyncPort? avatarSyncPort = null)
         {
             _storageService = storageService;
             _ticketService = ticketService;
             _localStorage = localStorage;
             _mongoDb = mongoDb;
             _configuration = configuration;
+            _avatarSyncPort = avatarSyncPort;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
         private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+
+        private async Task<(string? Url, IActionResult? Error)> UploadValidatedImageAsync(IFormFile? file, string folder, string ownerUserId)
+        {
+            if (file == null || file.Length == 0) return (null, BadRequest(new { message = "No file uploaded." }));
+            if (file.Length > MaxImageSize) return (null, BadRequest(new { message = "Image size exceeds 5MB limit." }));
+
+            var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+            if (!AllowedImageExtensions.Contains(ext))
+                return (null, BadRequest(new { message = "Only JPG, PNG and WEBP are allowed." }));
+
+            if (!await HasValidImageSignatureAsync(file, ext))
+                return (null, BadRequest(new { message = "File content does not match declared image format." }));
+
+            var url = await _storageService.UploadFileAsync(file, folder);
+            await TrackUploadedAssetAsync(url, folder, file, ownerUserId);
+            return (url, null);
+        }
 
         [HttpPost("upload-profile-image")]
         [RequestSizeLimit(MaxImageSize)]
@@ -46,19 +66,31 @@ namespace StorageService.Controllers.V1
         {
             var userId = GetUserId();
             if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
-            if (file == null || file.Length == 0) return BadRequest(new { message = "No file uploaded." });
-            if (file.Length > MaxImageSize) return BadRequest(new { message = "Image size exceeds 5MB limit." });
 
-            var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
-            if (!AllowedImageExtensions.Contains(ext))
-                return BadRequest(new { message = "Only JPG, PNG and WEBP are allowed." });
+            var (url, error) = await UploadValidatedImageAsync(file, "profiles", userId);
+            if (error != null || url == null) return error ?? BadRequest(new { message = "Upload failed." });
 
-            if (!await HasValidImageSignatureAsync(file, ext))
-                return BadRequest(new { message = "File content does not match declared image format." });
+            bool persistedOnProfile = false;
+            if (_avatarSyncPort != null)
+            {
+                persistedOnProfile = await _avatarSyncPort.UpdateUserProfilePictureAsync(userId, url);
+            }
 
-            var url = await _storageService.UploadFileAsync(file, "profiles");
-            await TrackUploadedAssetAsync(url, "profiles", file, userId);
-            return Ok(new { url, message = "Profile image uploaded successfully." });
+            return Ok(new { url, persistedOnProfile, message = "Profile image uploaded successfully." });
+        }
+
+        [HttpPost("upload-thumbnail")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        [RequestSizeLimit(MaxImageSize)]
+        public async Task<IActionResult> UploadThumbnail(IFormFile file)
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var (url, error) = await UploadValidatedImageAsync(file, "thumbnails", userId);
+            if (error != null || url == null) return error ?? BadRequest(new { message = "Upload failed." });
+
+            return Ok(new { url, message = "Thumbnail uploaded successfully." });
         }
 
         [HttpPost("upload-course-pdf")]
@@ -99,8 +131,10 @@ namespace StorageService.Controllers.V1
         {
             if (_localStorage == null) return NotFound();
 
-            bool isPublicAvatarFolder = string.Equals(folder, "profiles", StringComparison.OrdinalIgnoreCase);
-            if (!isPublicAvatarFolder)
+            bool isPublicImageFolder =
+                string.Equals(folder, "profiles", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(folder, "thumbnails", StringComparison.OrdinalIgnoreCase);
+            if (!isPublicImageFolder)
             {
                 if (!_ticketService.ValidateTicket(ticket, folder, fileName, out var tokenUserId))
                 {
@@ -133,7 +167,12 @@ namespace StorageService.Controllers.V1
             var (found, fullPath, contentType) = _localStorage.ResolveDownloadPath(folder, fileName);
             if (!found) return NotFound(new { message = "File not found." });
 
-            if (!isPublicAvatarFolder)
+            if (isPublicImageFolder)
+            {
+                Response.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+                Response.Headers["Cache-Control"] = "public, max-age=86400";
+            }
+            else
             {
                 Response.Headers["Content-Disposition"] = "inline";
                 Response.Headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate, max-age=0";

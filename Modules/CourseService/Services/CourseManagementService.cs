@@ -55,6 +55,7 @@ namespace CourseService.Services
                 CourseId = courseId,
                 Title = request.Title,
                 Description = request.Description,
+                ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
                 Level = request.Level,
                 CoursePrice = request.CoursePrice,
                 DiscountCoursePrice = request.DiscountCoursePrice,

@@ -308,6 +308,16 @@ namespace ExamAttemptService.Models
         public bool IsVisited { get; set; }
     }
 
+    public class AttemptExamSectionMetadata
+    {
+        public string Id { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public int OrderIndex { get; set; }
+        public double MarksPerQuestion { get; set; } = 1.0;
+        public double NegativeMarksPerQuestion { get; set; } = 0.0;
+        public List<string> QuestionIds { get; set; } = new();
+    }
+
     public class AttemptExamMetadata
     {
         public string ExamId { get; set; } = string.Empty;
@@ -316,6 +326,7 @@ namespace ExamAttemptService.Models
         public DateTime? ScheduledStartTime { get; set; }
         public DateTime? ScheduledEndTime { get; set; }
         public List<string> QuestionIds { get; set; } = new();
+        public List<AttemptExamSectionMetadata> Sections { get; set; } = new();
         public List<string> AllowedStudents { get; set; } = new();
         public List<string> BlockedStudents { get; set; } = new();
         public bool RandomizeQuestions { get; set; }
@@ -330,6 +341,8 @@ namespace ExamAttemptService.Models
         public string QuestionText { get; set; } = string.Empty;
         public string Type { get; set; } = "MCQ";
         public List<AttemptQuestionOptionDto> Options { get; set; } = new();
+        public string? SectionId { get; set; }
+        public string? SectionTitle { get; set; }
         public double Marks { get; set; }
         public double? NegativeMarks { get; set; }
         public string? ImageUrl { get; set; }

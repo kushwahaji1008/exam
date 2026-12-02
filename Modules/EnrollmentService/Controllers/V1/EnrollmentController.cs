@@ -77,9 +77,26 @@ namespace EnrollmentService.Controllers.V1
             var userId = User.FindFirst("userId")?.Value;
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            var (hasAccess, isPurchased, price, discountPrice, effectivePrice) =
-                await _enrollmentManager.CheckExamAccessAsync(userId, examId);
-            return Ok(new { hasAccess, isPurchased, price, discountPrice, effectivePrice });
+            var detail = await _enrollmentManager.GetDetailedExamAccessAsync(userId, examId);
+            return Ok(new
+            {
+                hasAccess = detail.HasAccess,
+                isPurchased = detail.IsPurchased,
+                requiresCourseOrSeries = detail.RequiresCourseOrSeries,
+                courseId = detail.CourseId,
+                containingSeries = detail.ContainingSeries.Select(s => new
+                {
+                    s.SeriesId,
+                    s.Title,
+                    s.Price,
+                    s.DiscountPrice,
+                    s.EffectivePrice,
+                    s.IsPublished
+                }),
+                price = 0m,
+                discountPrice = 0m,
+                effectivePrice = 0m
+            });
         }
 
         [HttpPost("buy-series")]

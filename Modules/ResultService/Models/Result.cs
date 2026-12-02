@@ -24,7 +24,8 @@ namespace ResultService.Models
         string? IOwnedResource.OwnerId => UserId;
 
         public ResultStatus Status { get; set; } = ResultStatus.PendingCalculation;
-        
+        public bool IsAwaitingAnswerKey { get; set; } = false;
+
         public double TotalScore { get; set; }
         public double MaxScore { get; set; }
         public double PassingScore { get; set; }
@@ -33,21 +34,49 @@ namespace ResultService.Models
         public long Version { get; set; } = 1;
 
         public List<QuestionGrade> Breakdown { get; set; } = new();
+        public List<SectionGrade> SectionBreakdown { get; set; } = new();
 
         public DateTime? CalculatedAt { get; set; }
         public DateTime? FinalizedAt { get; set; }
         public DateTime? PublishedAt { get; set; }
     }
 
+    [BsonIgnoreExtraElements]
     public class QuestionGrade
     {
         public string QuestionId { get; set; } = string.Empty;
+        public string SectionId { get; set; } = string.Empty;
+        public string SectionTitle { get; set; } = string.Empty;
+        public int SectionOrderIndex { get; set; }
+        public double MarksPerQuestion { get; set; }
+        public double NegativeMarksPerQuestion { get; set; }
         public double Score { get; set; }
         public double MaxScore { get; set; }
         public bool IsCorrect { get; set; }
+        public bool Attempted { get; set; }
         public bool NeedsManualGrading { get; set; } = false;
         public string? EvaluatorId { get; set; }
         public string? OverrideReason { get; set; }
+    }
+
+    [BsonIgnoreExtraElements]
+    public class SectionGrade
+    {
+        public string SectionId { get; set; } = string.Empty;
+        public string SectionTitle { get; set; } = string.Empty;
+        public int OrderIndex { get; set; }
+        public double MarksPerQuestion { get; set; }
+        public double NegativeMarksPerQuestion { get; set; }
+        public int TotalQuestions { get; set; }
+        public int AttemptedQuestions { get; set; }
+        public int CorrectCount { get; set; }
+        public int WrongCount { get; set; }
+        public int UnattemptedCount { get; set; }
+        public double PositiveScore { get; set; }
+        public double NegativeDeduction { get; set; }
+        public double TotalScore { get; set; }
+        public double MaxScore { get; set; }
+        public double Percentage { get; set; }
     }
 
     [BsonIgnoreExtraElements]

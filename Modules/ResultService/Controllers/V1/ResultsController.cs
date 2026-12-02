@@ -188,6 +188,7 @@ namespace ResultService.Controllers
             {
                 resultId = result.Id,
                 examId = result.ExamId,
+                isAwaitingAnswerKey = result.IsAwaitingAnswerKey,
                 totalQuestions = result.Breakdown.Count,
                 correctCount = result.Breakdown.Count(b => b.IsCorrect),
                 incorrectCount = result.Breakdown.Count(b => !b.IsCorrect && !b.NeedsManualGrading),
@@ -195,6 +196,7 @@ namespace ResultService.Controllers
                 totalScore = result.TotalScore,
                 maxScore = result.MaxScore,
                 percentage = Math.Round(result.Percentage, 2),
+                sections = result.SectionBreakdown,
                 questions = result.Breakdown
             });
         }

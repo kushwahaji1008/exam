@@ -234,17 +234,27 @@ public class Phase9ConcurrencyInvariantTests : IClassFixture<ExamApiFactory>
 
         var examResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
         {
-            title = "Phase 9 80-Coin Exam",
+            title = "Phase 9 80-Coin Series Exam",
             durationMinutes = 30,
             type = 0,
             questionIds = new[] { qId },
             totalMarks = 4,
-            passingMarks = 2,
-            price = 80m
+            passingMarks = 2
         });
         examResp.EnsureSuccessStatusCode();
         var examId = (await examResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
         (await teacherClient.PostAsync($"/api/v1/exams/{examId}/activate", null)).EnsureSuccessStatusCode();
+
+        var seriesResp = await teacherClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Phase 9 80-Coin Series",
+            description = "Double-spend check",
+            price = 80m,
+            isPublished = true,
+            examIds = new[] { examId }
+        });
+        seriesResp.EnsureSuccessStatusCode();
+        var seriesId = (await seriesResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
 
         using (var scope = _factory.Services.CreateScope())
         {
@@ -253,10 +263,10 @@ public class Phase9ConcurrencyInvariantTests : IClassFixture<ExamApiFactory>
             Assert.True(credit.Success);
         }
 
-        // Fire 30 simultaneous checkout attempts across course & exam
+        // Fire 30 simultaneous checkout attempts across course & series
         var raceTasks = Enumerable.Range(0, 30).Select(i => i % 2 == 0
             ? studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId })
-            : studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId }));
+            : studentClient.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId }));
         var raceResponses = await Task.WhenAll(raceTasks);
 
         Assert.Equal(1, raceResponses.Count(r => r.IsSuccessStatusCode));

@@ -208,145 +208,14 @@ namespace EnrollmentService.Services
             return (purchaseSuccess, purchaseMessage);
         }
 
-        public async Task<(bool Success, string Message)> PurchaseExamAsync(
+        public Task<(bool Success, string Message)> PurchaseExamAsync(
             string userId,
             string examId,
             string? clientIdempotencyKey = null)
         {
-            if (string.IsNullOrWhiteSpace(userId))
-                return (false, "Authenticated user is required.");
-            if (string.IsNullOrWhiteSpace(examId))
-                return (false, "Exam ID is required.");
-            if (_examCatalog == null)
-                return (false, "Exam purchase catalog is not configured.");
-
-            var exam = await _examCatalog.GetExamInfoAsync(examId);
-            if (exam == null) return (false, "Exam not found.");
-            if (!exam.IsOpenForPurchase)
-                return (false, "This exam is not currently open for enrollment.");
-            if (!exam.HasValidPricing)
-                return (false, "Exam pricing configuration is invalid.");
-            if (exam.BlockedStudents.Contains(userId))
-                return (false, "You are blocked from purchasing or taking this exam.");
-
-            decimal truePrice = RoundCoins(exam.EffectivePrice);
-
-            var (alreadyHasAccess, _, _, _, _) = await CheckExamAccessAsync(userId, exam.ExamId);
-            if (alreadyHasAccess && truePrice > 0)
-                return (false, "You already own access to this exam.");
-
-            return await ExecuteTransactionalPurchaseAsync(async (session, ct) =>
-            {
-                var existing = session != null
-                    ? await _examEnrollments.Find(session, e => e.UserId == userId && e.ExamId == exam.ExamId).FirstOrDefaultAsync(ct)
-                    : await _examEnrollments.Find(e => e.UserId == userId && e.ExamId == exam.ExamId).FirstOrDefaultAsync(ct);
-
-                if (existing != null && existing.Status == EnrollmentStatus.Active)
-                    return (false, "You already own access to this exam.");
-
-                int cycle = (existing?.PurchaseCount ?? 0) + 1;
-                string idempotencyKey = !string.IsNullOrWhiteSpace(clientIdempotencyKey)
-                    ? clientIdempotencyKey.Trim()
-                    : $"EXM_BUY_{userId}_{exam.ExamId}_v{cycle}";
-
-                if (truePrice > 0)
-                {
-                    var (walletSuccess, walletMessage) = await _walletPort.DebitAsync(
-                        userId,
-                        truePrice,
-                        idempotencyKey,
-                        exam.ExamId,
-                        "ExamPurchase",
-                        $"Purchased exam: {exam.Title} ({exam.ExamId})");
-
-                    if (!walletSuccess)
-                        return (false, walletMessage);
-                }
-
-                var now = DateTime.UtcNow;
-                string txRef = truePrice > 0 ? idempotencyKey : "FREE_EXAM";
-                string enrollmentId;
-
-                if (existing == null)
-                {
-                    var entry = new ExamEnrollment
-                    {
-                        UserId = userId,
-                        ExamId = exam.ExamId,
-                        CoinsPaid = truePrice,
-                        WalletTransactionId = txRef,
-                        Status = EnrollmentStatus.Active,
-                        PurchaseCount = cycle,
-                        EnrolledAt = now,
-                        UpdatedAt = now
-                    };
-                    enrollmentId = entry.EnrollmentId;
-
-                    if (session != null)
-                    {
-                        await _examEnrollments.InsertOneAsync(session, entry, cancellationToken: ct);
-                    }
-                    else
-                    {
-                        try
-                        {
-                            await _examEnrollments.InsertOneAsync(entry, cancellationToken: ct);
-                        }
-                        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
-                        {
-                            if (truePrice > 0)
-                                await _walletPort.CreditRefundAsync(userId, truePrice, $"REFUND_{idempotencyKey}", exam.ExamId, $"Refund duplicate exam purchase {exam.ExamId}");
-                            return (false, "You already own access to this exam.");
-                        }
-                    }
-                }
-                else
-                {
-                    enrollmentId = existing.EnrollmentId;
-                    var renewFilter = Builders<ExamEnrollment>.Filter.And(
-                        Builders<ExamEnrollment>.Filter.Eq(e => e.Id, existing.Id),
-                        Builders<ExamEnrollment>.Filter.Ne(e => e.Status, EnrollmentStatus.Active));
-                    var update = Builders<ExamEnrollment>.Update
-                        .Set(e => e.Status, EnrollmentStatus.Active)
-                        .Set(e => e.CoinsPaid, truePrice)
-                        .Set(e => e.WalletTransactionId, txRef)
-                        .Set(e => e.PurchaseCount, cycle)
-                        .Set(e => e.EnrolledAt, now)
-                        .Set(e => e.UpdatedAt, now);
-
-                    var updRes = session != null
-                        ? await _examEnrollments.UpdateOneAsync(session, renewFilter, update, cancellationToken: ct)
-                        : await _examEnrollments.UpdateOneAsync(renewFilter, update, cancellationToken: ct);
-
-                    if (updRes.ModifiedCount == 0)
-                    {
-                        if (session == null && truePrice > 0)
-                            await _walletPort.CreditRefundAsync(userId, truePrice, $"REFUND_{idempotencyKey}", exam.ExamId, $"Refund duplicate exam renewal {exam.ExamId}");
-                        return (false, "You already own access to this exam.");
-                    }
-                }
-
-                var outboxMsg = new OutboxMessage
-                {
-                    EventType = nameof(EnrollmentActivatedIntegrationEvent),
-                    PayloadJson = JsonSerializer.Serialize(new EnrollmentActivatedIntegrationEvent(
-                        enrollmentId, userId, "Exam", exam.ExamId, truePrice, txRef, now)),
-                    IdempotencyKey = $"EXR_OUTBOX_{txRef}",
-                    Status = OutboxMessageStatus.Pending,
-                    NextAttemptAtUtc = now,
-                    OccurredOnUtc = now
-                };
-
-                if (session != null)
-                    await _outbox.InsertOneAsync(session, outboxMsg, cancellationToken: ct);
-                else
-                    await _outbox.InsertOneAsync(outboxMsg, cancellationToken: ct);
-
-                _wakeupSignal?.Signal("outbox");
-                return (true, truePrice > 0
-                    ? $"Exam purchased for {truePrice} coins! You can start the exam now."
-                    : "Enrolled in exam successfully.");
-            });
+            return Task.FromResult((
+                false,
+                "Direct exam purchase has been removed. Unlock exams via an enrolled Course or Exam Series."));
         }
 
         public async Task<(bool Success, string Message)> PurchaseSeriesAsync(
@@ -539,42 +408,79 @@ namespace EnrollmentService.Services
 
         public async Task<(bool HasAccess, bool IsPurchased, decimal Price, decimal DiscountPrice, decimal EffectivePrice)> CheckExamAccessAsync(string userId, string examId)
         {
-            var direct = await _examEnrollments
-                .Find(e => e.UserId == userId && e.ExamId == examId && e.Status == EnrollmentStatus.Active)
-                .AnyAsync();
+            var detail = await GetDetailedExamAccessAsync(userId, examId);
+            return (detail.HasAccess, detail.IsPurchased, 0m, 0m, 0m);
+        }
 
+        public async Task<(bool HasAccess, bool IsPurchased, bool RequiresCourseOrSeries, string CourseId, List<PurchaseableSeriesSummary> ContainingSeries)> GetDetailedExamAccessAsync(string userId, string examId)
+        {
             var info = _examCatalog != null ? await _examCatalog.GetExamInfoAsync(examId) : null;
-            decimal price = info?.Price ?? 0m;
-            decimal discountPrice = info?.DiscountPrice ?? 0m;
-            decimal effectivePrice = info?.EffectivePrice ?? 0m;
             var canonicalExamId = info?.ExamId ?? examId;
+            var courseId = info?.CourseId ?? string.Empty;
+            var containingSeries = info?.ContainingSeries ?? new List<PurchaseableSeriesSummary>();
 
-            if (!direct && canonicalExamId != examId)
+            // Legacy direct enrollment fallback (if any prior records exist)
+            var directLegacy = await _examEnrollments
+                .Find(e => e.UserId == userId && (e.ExamId == canonicalExamId || e.ExamId == examId) && e.Status == EnrollmentStatus.Active)
+                .AnyAsync();
+            if (directLegacy)
+                return (true, true, false, courseId, containingSeries);
+
+            bool hasCourseAccess = false;
+            bool requiresPaidCourse = false;
+            if (!string.IsNullOrWhiteSpace(courseId))
             {
-                direct = await _examEnrollments
-                    .Find(e => e.UserId == userId && e.ExamId == canonicalExamId && e.Status == EnrollmentStatus.Active)
-                    .AnyAsync();
-            }
-
-            if (direct)
-                return (true, true, price, discountPrice, effectivePrice);
-
-            if (_examCatalog != null)
-            {
-                var mySeriesIds = await _seriesEnrollments
-                    .Find(e => e.UserId == userId && e.Status == EnrollmentStatus.Active)
-                    .Project(e => e.SeriesId)
-                    .ToListAsync();
-                if (mySeriesIds.Count > 0)
+                var course = await _courseCatalog.GetCourseInfoAsync(courseId);
+                if (course != null)
                 {
-                    var unlockedIds = await _examCatalog.GetSeriesExamIdsAsync(mySeriesIds);
-                    if (unlockedIds.Contains(canonicalExamId))
-                        return (true, true, price, discountPrice, effectivePrice);
+                    bool enrolledInCourse = await IsCourseEnrolledAsync(userId, course.CourseId);
+                    if (enrolledInCourse || course.IsInstructor(userId))
+                    {
+                        hasCourseAccess = true;
+                    }
+                    else if (course.IsPublished && course.EffectivePrice <= 0m)
+                    {
+                        hasCourseAccess = true;
+                    }
+                    else if (course.EffectivePrice > 0m)
+                    {
+                        requiresPaidCourse = true;
+                    }
                 }
             }
 
-            bool freeAccess = effectivePrice <= 0;
-            return (freeAccess, false, price, discountPrice, effectivePrice);
+            bool hasSeriesAccess = false;
+            bool requiresPaidSeries = false;
+            if (containingSeries.Count > 0)
+            {
+                var mySeriesIds = (await _seriesEnrollments
+                    .Find(e => e.UserId == userId && e.Status == EnrollmentStatus.Active)
+                    .Project(e => e.SeriesId)
+                    .ToListAsync())
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                if (containingSeries.Any(s => mySeriesIds.Contains(s.SeriesId)))
+                {
+                    hasSeriesAccess = true;
+                }
+                else if (containingSeries.Any(s => s.IsPublished && s.EffectivePrice <= 0m))
+                {
+                    hasSeriesAccess = true;
+                }
+                else if (containingSeries.Any(s => s.EffectivePrice > 0m))
+                {
+                    requiresPaidSeries = true;
+                }
+            }
+
+            if (hasCourseAccess || hasSeriesAccess)
+                return (true, true, false, courseId, containingSeries);
+
+            if (requiresPaidCourse || requiresPaidSeries)
+                return (false, false, true, courseId, containingSeries);
+
+            // Standalone exam (not gated by any paid Course or paid ExamSeries) is Free
+            return (true, false, false, courseId, containingSeries);
         }
 
         public async Task<bool> HasSeriesAccessAsync(string userId, string seriesId)

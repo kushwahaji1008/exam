@@ -21,16 +21,24 @@ namespace EnrollmentService.Services
             (string.Equals(CreatedBy, userId, StringComparison.Ordinal) || InstructorIds.Contains(userId));
     }
 
-    public class PurchaseableExamInfo
+    public class PurchaseableSeriesSummary
     {
-        public string ExamId { get; set; } = string.Empty;
+        public string SeriesId { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public decimal Price { get; set; }
         public decimal DiscountPrice { get; set; }
         public decimal EffectivePrice => DiscountPrice > 0 && DiscountPrice < Price ? DiscountPrice : Price;
-        public bool HasValidPricing => Price >= 0 && DiscountPrice >= 0 && DiscountPrice <= Price;
+        public bool IsPublished { get; set; }
+    }
+
+    public class PurchaseableExamInfo
+    {
+        public string ExamId { get; set; } = string.Empty;
+        public string CourseId { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
         public bool IsOpenForPurchase { get; set; }
         public List<string> BlockedStudents { get; set; } = new();
+        public List<PurchaseableSeriesSummary> ContainingSeries { get; set; } = new();
     }
 
     public class PurchaseableSeriesInfo

@@ -7,6 +7,7 @@ namespace QuestionBankService.Models
 {
     #region 1. Entities (Database Models)
 
+    [BsonIgnoreExtraElements]
     public class Question : IOwnedResource
     {
         [BsonIgnore]
@@ -19,16 +20,8 @@ namespace QuestionBankService.Models
         [Required]
         public string QuestionText { get; set; } = string.Empty;
         public QuestionType Type { get; set; } = QuestionType.MCQ;
-        public List<QuestionOption> Options { get; set; } = new(); 
-        public string? CorrectAnswer { get; set; } 
-        public List<string> CorrectOptions { get; set; } = new(); 
+        public List<QuestionOption> Options { get; set; } = new();
 
-        // Scoring & Evaluation
-        [Required]
-        public double Marks { get; set; } = 1.0;
-        public double? NegativeMarks { get; set; }
-        public string? Explanation { get; set; }
-        
         // Media & Formatting
         public string? ImageUrl { get; set; }
         public string? CodeSnippet { get; set; }
@@ -56,6 +49,7 @@ namespace QuestionBankService.Models
         public bool IsActive { get; set; } = true;
     }
 
+    [BsonIgnoreExtraElements]
     public class QuestionVersion
     {
         [BsonId]
@@ -180,20 +174,13 @@ namespace QuestionBankService.Models
         public string QuestionText { get; set; } = string.Empty;
         public QuestionType Type { get; set; } = QuestionType.MCQ;
         public List<QuestionOption> Options { get; set; } = new();
-        public string? CorrectAnswer { get; set; }
-        public List<string> CorrectOptions { get; set; } = new();
-        
-        [Required]
-        public double Marks { get; set; } = 1.0;
-        public double? NegativeMarks { get; set; }
-        
+
         public string DifficultyId { get; set; } = string.Empty;
         public string? CategoryId { get; set; }
         public string? SubjectId { get; set; }
         public string? TopicId { get; set; }
         public List<string> Tags { get; set; } = new();
-        
-        public string? Explanation { get; set; }
+
         public string? ImageUrl { get; set; }
         public string? CodeSnippet { get; set; }
     }
@@ -202,7 +189,6 @@ namespace QuestionBankService.Models
     {
         [Required]
         public string Text { get; set; } = string.Empty;
-        public bool IsCorrect { get; set; }
         public string? ImageUrl { get; set; }
     }
 
@@ -230,30 +216,21 @@ namespace QuestionBankService.Models
         public string QuestionText { get; set; } = string.Empty;
         public QuestionType Type { get; set; }
         public List<QuestionOption> Options { get; set; } = new();
-        public double Marks { get; set; }
-        
+
         public string DifficultyId { get; set; } = string.Empty;
         public string? CategoryId { get; set; }
         public string? SubjectId { get; set; }
         public string? TopicId { get; set; }
         public List<string> Tags { get; set; } = new();
-        
+
         public string? ImageUrl { get; set; }
         public string? CodeSnippet { get; set; }
-        
+
         public QuestionStatus Status { get; set; }
         public int Version { get; set; }
         public bool IsExamExclusive { get; set; }
         public string? ExclusiveExamId { get; set; }
         public DateTime CreatedAt { get; set; }
-    }
-
-    public class QuestionWithAnswer : QuestionDto
-    {
-        public string? CorrectAnswer { get; set; }
-        public List<string> CorrectOptions { get; set; } = new();
-        public string? Explanation { get; set; }
-        public List<ReviewLog> ReviewHistory { get; set; } = new();
     }
 
     public class CsvImportErrorDto

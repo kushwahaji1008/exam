@@ -61,8 +61,6 @@ namespace QuestionBankService.Controllers.V1
         public async Task<IActionResult> CreateQuestion([FromBody] CreateQuestionRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var (validMarks, marksErr) = QuestionDomainRules.ValidateMarks(request.Marks, request.NegativeMarks ?? 0);
-            if (!validMarks) return BadRequest(new { message = marksErr });
 
             var question = await _questionService.CreateQuestionAsync(request, GetUserId() ?? string.Empty);
             return Ok(new { message = "Question created successfully", question = QuestionService.ToQuestionDto(question) });
@@ -75,10 +73,7 @@ namespace QuestionBankService.Controllers.V1
             var question = await _questionService.GetQuestionByIdAsync(questionId);
             if (question == null) return NotFound(new { message = "Question not found" });
 
-            if (IsOwnerOrAdmin(question))
-                return Ok(QuestionService.ToQuestionWithAnswer(question));
-
-            if (question.IsExamExclusive || question.Status != QuestionStatus.Published)
+            if (!IsOwnerOrAdmin(question) && (question.IsExamExclusive || question.Status != QuestionStatus.Published))
                 return Forbid();
 
             return Ok(QuestionService.ToQuestionDto(question));
@@ -90,9 +85,6 @@ namespace QuestionBankService.Controllers.V1
         {
             var (_, authError) = await LoadOwnedQuestionAsync(questionId);
             if (authError != null) return authError;
-
-            var (validMarks, marksErr) = QuestionDomainRules.ValidateMarks(updatedQuestion.Marks, updatedQuestion.NegativeMarks ?? 0);
-            if (!validMarks) return BadRequest(new { message = marksErr });
 
             var success = await _questionService.UpdateQuestionAsync(questionId, updatedQuestion, GetUserId());
             if (!success) return BadRequest(new { message = "Failed to update question" });
@@ -244,7 +236,7 @@ namespace QuestionBankService.Controllers.V1
         {
             var (question, authError) = await LoadOwnedQuestionAsync(questionId);
             if (authError != null) return authError;
-            return Ok(new { options = question!.Options, correctOptions = question.CorrectOptions });
+            return Ok(new { options = question!.Options });
         }
 
         [HttpPost("{questionId}/options")]
@@ -493,14 +485,12 @@ namespace QuestionBankService.Controllers.V1
 
             var questions = await _questionService.GetQuestionsByIdsAsync(questionIds);
             if (IsAdmin())
-                return Ok(questions.Select(QuestionService.ToQuestionWithAnswer).ToList());
+                return Ok(questions.Select(QuestionService.ToQuestionDto).ToList());
 
             var userId = GetUserId();
             var scoped = questions
                 .Where(q => q.CreatedBy == userId || (!q.IsExamExclusive && q.Status == QuestionStatus.Published))
-                .Select(q => q.CreatedBy == userId
-                    ? (object)QuestionService.ToQuestionWithAnswer(q)
-                    : QuestionService.ToQuestionDto(q))
+                .Select(QuestionService.ToQuestionDto)
                 .ToList();
 
             return Ok(scoped);
@@ -652,9 +642,7 @@ namespace QuestionBankService.Controllers.V1
             var scoped = IsAdmin()
                 ? queue
                 : queue.Where(q => !q.IsExamExclusive || q.CreatedBy == userId).ToList();
-            return Ok(scoped.Select(q => q.CreatedBy == userId || IsAdmin()
-                ? (object)QuestionService.ToQuestionWithAnswer(q)
-                : QuestionService.ToQuestionDto(q)).ToList());
+            return Ok(scoped.Select(QuestionService.ToQuestionDto).ToList());
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/{questionId}/submit-review")]

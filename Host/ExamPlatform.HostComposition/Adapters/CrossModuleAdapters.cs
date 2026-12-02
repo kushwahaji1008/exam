@@ -30,7 +30,23 @@ public sealed class ExamQuestionDetailResolver : IExamQuestionDetailResolver
     public async Task<List<object>> ResolveQuestionsByIdsAsync(IReadOnlyList<string> questionIds)
     {
         var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
-        return questions.Select(q => (object)QuestionService.ToQuestionWithAnswer(q)).ToList();
+        return questions.Select(q => (object)QuestionService.ToQuestionDto(q)).ToList();
+    }
+
+    public async Task<List<ExamQuestionDetailDto>> ResolveQuestionDetailsAsync(IReadOnlyList<string> questionIds)
+    {
+        var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
+        var byId = questions.ToDictionary(q => q.Id, StringComparer.Ordinal);
+        return questionIds
+            .Where(byId.ContainsKey)
+            .Distinct(StringComparer.Ordinal)
+            .Select(id => byId[id])
+            .Select(q => new ExamQuestionDetailDto(
+                q.Id,
+                q.QuestionText,
+                q.Type.ToString(),
+                q.Options.Select(o => new ExamQuestionOptionDetail(o.Id, o.Text)).ToList()))
+            .ToList();
     }
 }
 
@@ -69,12 +85,24 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
             ScheduledStartTime = exam.ScheduledStartTime,
             ScheduledEndTime = exam.ScheduledEndTime,
             QuestionIds = questionIds,
+            Sections = exam.Sections
+                .OrderBy(s => s.OrderIndex)
+                .Select(s => new AttemptExamSectionMetadata
+                {
+                    Id = s.Id,
+                    Title = s.Title,
+                    OrderIndex = s.OrderIndex,
+                    MarksPerQuestion = s.MarksPerQuestion > 0 ? s.MarksPerQuestion : Math.Max(1.0, exam.DefaultMarksPerQuestion),
+                    NegativeMarksPerQuestion = Math.Max(0, s.NegativeMarksPerQuestion),
+                    QuestionIds = s.QuestionIds.ToList()
+                })
+                .ToList(),
             AllowedStudents = exam.AllowedStudents ?? new List<string>(),
             BlockedStudents = exam.BlockedStudents ?? new List<string>(),
             RandomizeQuestions = exam.Settings?.RandomizeQuestions ?? false,
             EnableAutoSubmit = exam.Settings?.EnableAutoSubmit ?? true,
             GracePeriodMinutes = exam.Settings?.GracePeriodMinutes ?? 0,
-            EffectivePrice = exam.GetEffectivePrice()
+            EffectivePrice = 0m
         };
     }
 
@@ -92,8 +120,8 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
             Id = q.Id,
             QuestionText = q.QuestionText,
             Type = q.Type.ToString(),
-            Marks = q.Marks,
-            NegativeMarks = q.NegativeMarks,
+            Marks = 1.0,
+            NegativeMarks = 0.0,
             ImageUrl = q.ImageUrl,
             CodeSnippet = q.CodeSnippet,
             Options = q.Options.Select(o => new AttemptQuestionOptionDto
@@ -102,6 +130,52 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
                 Text = o.Text,
                 ImageUrl = o.ImageUrl
             }).ToList()
+        }).ToList();
+    }
+
+    public async Task<List<AttemptQuestionDto>> GetSanitizedQuestionsForExamAsync(string examId, IReadOnlyList<string> questionIds)
+    {
+        var exam = await _examService.GetExamByIdAsync(examId);
+        var sectionLookup = new Dictionary<string, (string SectionId, string SectionTitle, double Marks, double NegMarks)>(StringComparer.Ordinal);
+        double defaultMarks = exam?.DefaultMarksPerQuestion > 0 ? exam.DefaultMarksPerQuestion : 1.0;
+        double defaultNeg = Math.Max(0, exam?.DefaultNegativeMarksPerQuestion ?? 0.0);
+
+        if (exam != null)
+        {
+            foreach (var sec in exam.Sections.OrderBy(s => s.OrderIndex))
+            {
+                double mpq = sec.MarksPerQuestion > 0 ? sec.MarksPerQuestion : defaultMarks;
+                double nmpq = Math.Max(0, sec.NegativeMarksPerQuestion);
+                foreach (var qId in sec.QuestionIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(qId) && !sectionLookup.ContainsKey(qId))
+                        sectionLookup[qId] = (sec.Id, sec.Title, mpq, nmpq);
+                }
+            }
+        }
+
+        var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
+        return questions.Select(q =>
+        {
+            var hasSec = sectionLookup.TryGetValue(q.Id, out var sec);
+            return new AttemptQuestionDto
+            {
+                Id = q.Id,
+                QuestionText = q.QuestionText,
+                Type = q.Type.ToString(),
+                SectionId = hasSec ? sec.SectionId : "general",
+                SectionTitle = hasSec ? sec.SectionTitle : "General",
+                Marks = hasSec ? sec.Marks : defaultMarks,
+                NegativeMarks = hasSec ? sec.NegMarks : defaultNeg,
+                ImageUrl = q.ImageUrl,
+                CodeSnippet = q.CodeSnippet,
+                Options = q.Options.Select(o => new AttemptQuestionOptionDto
+                {
+                    Id = o.Id,
+                    Text = o.Text,
+                    ImageUrl = o.ImageUrl
+                }).ToList()
+            };
         }).ToList();
     }
 }
@@ -161,6 +235,30 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
             };
         }
 
+        var sectionMap = new Dictionary<string, (string SectionId, string SectionTitle, int OrderIndex, double Marks, double NegativeMarks)>(StringComparer.Ordinal);
+        double defaultMarks = exam?.DefaultMarksPerQuestion > 0 ? exam.DefaultMarksPerQuestion : 1.0;
+        double defaultNeg = Math.Max(0, exam?.DefaultNegativeMarksPerQuestion ?? 0.0);
+
+        if (exam != null)
+        {
+            foreach (var sec in exam.Sections.OrderBy(s => s.OrderIndex))
+            {
+                double mpq = sec.MarksPerQuestion > 0 ? sec.MarksPerQuestion : defaultMarks;
+                double nmpq = Math.Max(0, sec.NegativeMarksPerQuestion);
+                foreach (var qId in sec.QuestionIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(qId) && !sectionMap.ContainsKey(qId))
+                        sectionMap[qId] = (sec.Id, sec.Title, sec.OrderIndex, mpq, nmpq);
+                }
+            }
+        }
+
+        var answerKeyMap = (exam?.AnswerKey ?? new List<ExamAnswerKeyItem>())
+            .ToDictionary(k => k.QuestionId, StringComparer.Ordinal);
+
+        bool anySectionNegative = (exam?.Sections?.Any(s => s.NegativeMarksPerQuestion > 0) ?? false)
+            || defaultNeg > 0;
+
         var input = new EvaluationInputData
         {
             AttemptId = attempt.Id,
@@ -170,23 +268,30 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
             StudentName = attempt.StudentName,
             TotalMarks = exam?.TotalMarks ?? 0,
             PassingMarks = exam?.PassingMarks ?? 0,
-            EnableNegativeMarking = exam?.Grading?.EnableNegativeMarking ?? false,
+            EnableNegativeMarking = (exam?.Grading?.EnableNegativeMarking ?? false) || anySectionNegative,
             NegativeMarkingPercentage = exam?.Grading?.NegativeMarkingPercentage ?? 0,
             ShowResultsImmediately = exam?.Settings?.ShowResultsImmediately ?? false,
+            IsAnswerKeyUploaded = (exam?.AnswerKey?.Count ?? 0) > 0,
             Questions = new List<EvaluationQuestionInput>()
         };
 
         foreach (var q in questions)
         {
             answerMap.TryGetValue(q.Id, out var ans);
+            answerKeyMap.TryGetValue(q.Id, out var keyEntry);
+            bool hasSec = sectionMap.TryGetValue(q.Id, out var sec);
+
             input.Questions.Add(new EvaluationQuestionInput
             {
                 QuestionId = q.Id,
+                SectionId = hasSec ? sec.SectionId : "general",
+                SectionTitle = hasSec ? sec.SectionTitle : "General",
+                SectionOrderIndex = hasSec ? sec.OrderIndex : 999,
                 QuestionType = q.Type.ToString(),
-                Marks = q.Marks,
-                NegativeMarks = q.NegativeMarks,
-                CorrectAnswer = q.CorrectAnswer,
-                CorrectOptions = q.CorrectOptions ?? new List<string>(),
+                Marks = hasSec ? sec.Marks : defaultMarks,
+                NegativeMarks = hasSec ? sec.NegativeMarks : defaultNeg,
+                CorrectAnswer = keyEntry?.CorrectAnswer,
+                CorrectOptions = keyEntry?.CorrectOptions ?? new List<string>(),
                 SelectedOption = ans?.SelectedOption,
                 SelectedOptions = ans?.SelectedOptions ?? new List<string>(),
                 TextAnswer = ans?.TextAnswer,
@@ -195,6 +300,17 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
         }
 
         return input;
+    }
+
+    public async Task<List<string>> GetEvaluableAttemptIdsForExamAsync(string examId, CancellationToken cancellationToken = default)
+    {
+        return await _attemptDb.ExamAttempts
+            .Find(a => a.ExamId == examId &&
+                       (a.Status == AttemptStatus.Submitted ||
+                        a.Status == AttemptStatus.Expired ||
+                        a.Status == AttemptStatus.Evaluated))
+            .Project(a => a.Id)
+            .ToListAsync(cancellationToken);
     }
 
     public async Task UpdateEvaluatedAttemptAsync(
@@ -536,7 +652,7 @@ public sealed class ExamQuestionAutomationAdapter : IExamQuestionAutomation
             {
                 SectionTitle = s.SectionTitle,
                 QuestionCount = s.Questions.Count,
-                TotalMarks = s.Questions.Sum(q => q.Marks),
+                TotalMarks = s.Questions.Count,
                 QuestionIds = s.Questions.Select(q => q.Id).ToList(),
                 Questions = s.Questions.Select(q => (object)QuestionService.ToQuestionDto(q)).ToList()
             }).ToList()
@@ -559,14 +675,22 @@ public sealed class ExamQuestionAutomationAdapter : IExamQuestionAutomation
         var result = await _questionService.SelectRandomBankQuestionsAsync(
             bankRules, request.OnlyPublished, request.AllowPartial);
 
-        var mappedSections = result.Sections.Select(s => new AutoGeneratedSectionDto
+        var mappedSections = result.Sections.Select((s, idx) =>
         {
-            SectionTitle = s.SectionTitle,
-            RequestedCount = s.RequestedCount,
-            SelectedCount = s.Questions.Count,
-            TotalMarks = s.Questions.Sum(q => q.Marks),
-            QuestionIds = s.Questions.Select(q => q.Id).ToList(),
-            Questions = s.Questions.Select(q => (object)QuestionService.ToQuestionDto(q)).ToList()
+            var matchedRule = idx < request.Rules.Count ? request.Rules[idx] : null;
+            double mpq = matchedRule != null && matchedRule.MarksPerQuestion > 0 ? matchedRule.MarksPerQuestion : 1.0;
+            double nmpq = matchedRule != null ? Math.Max(0, matchedRule.NegativeMarksPerQuestion) : 0.0;
+            return new AutoGeneratedSectionDto
+            {
+                SectionTitle = s.SectionTitle,
+                RequestedCount = s.RequestedCount,
+                SelectedCount = s.Questions.Count,
+                MarksPerQuestion = mpq,
+                NegativeMarksPerQuestion = nmpq,
+                TotalMarks = Math.Round(s.Questions.Count * mpq, 2, MidpointRounding.AwayFromZero),
+                QuestionIds = s.Questions.Select(q => q.Id).ToList(),
+                Questions = s.Questions.Select(q => (object)QuestionService.ToQuestionDto(q)).ToList()
+            };
         }).ToList();
 
         return new AutoGenerateExamQuestionsResponse
@@ -639,14 +763,22 @@ public sealed class ExamPurchaseCatalogAdapter : IExamPurchaseCatalog
         var exam = await _examService.GetExamByIdAsync(examId);
         if (exam == null) return null;
 
+        var containing = await _seriesService.GetContainingSeriesAsync(exam.ExamId);
         return new PurchaseableExamInfo
         {
             ExamId = exam.ExamId,
+            CourseId = exam.CourseId ?? string.Empty,
             Title = exam.Title,
-            Price = exam.Price,
-            DiscountPrice = exam.DiscountPrice,
             IsOpenForPurchase = exam.Status is ExamStatus.Published or ExamStatus.Scheduled or ExamStatus.Active,
-            BlockedStudents = exam.BlockedStudents ?? new List<string>()
+            BlockedStudents = exam.BlockedStudents ?? new List<string>(),
+            ContainingSeries = containing.Select(s => new PurchaseableSeriesSummary
+            {
+                SeriesId = s.SeriesId,
+                Title = s.Title,
+                Price = s.Price,
+                DiscountPrice = s.DiscountPrice,
+                IsPublished = s.IsPublished
+            }).ToList()
         };
     }
 
@@ -800,11 +932,22 @@ public sealed class NotificationRecipientDirectoryAdapter : INotificationRecipie
 
     public async Task<IReadOnlyList<NotificationRecipientInfo>> ResolveByRoleAsync(string role, CancellationToken cancellationToken = default)
     {
-        if (!Enum.TryParse<AuthService.Models.UserRole>(role, true, out var parsedRole))
+        FilterDefinition<AuthService.Models.User> filter;
+        if (string.Equals(role?.Trim(), "All", StringComparison.OrdinalIgnoreCase))
+        {
+            filter = Builders<AuthService.Models.User>.Filter.Eq(u => u.IsDeleted, false);
+        }
+        else if (Enum.TryParse<AuthService.Models.UserRole>(role, true, out var parsedRole))
+        {
+            filter = Builders<AuthService.Models.User>.Filter.Where(u => u.Role == parsedRole && !u.IsDeleted);
+        }
+        else
+        {
             return Array.Empty<NotificationRecipientInfo>();
+        }
 
         var users = await _authDb.Users
-            .Find(u => u.Role == parsedRole && !u.IsDeleted)
+            .Find(filter)
             .Project(u => new { u.UserId, u.Id, u.Email, u.Role, u.IsDeleted })
             .ToListAsync(cancellationToken);
 
@@ -816,5 +959,154 @@ public sealed class NotificationRecipientDirectoryAdapter : INotificationRecipie
                 u.IsDeleted))
             .Where(r => !string.IsNullOrWhiteSpace(r.UserId))
             .ToList();
+    }
+}
+
+public sealed class ExamAnswerKeyEvaluationAdapter : IExamAnswerKeyEvaluationPort
+{
+    private readonly IServiceProvider _serviceProvider;
+
+    public ExamAnswerKeyEvaluationAdapter(IServiceProvider serviceProvider)
+    {
+        _serviceProvider = serviceProvider;
+    }
+
+    public async Task<ExamAnswerKeyEvaluationSummary> EvaluateExamAttemptsAsync(
+        string examId,
+        bool publishResults = false,
+        CancellationToken cancellationToken = default)
+    {
+        var evaluationService = _serviceProvider.GetService(typeof(EvaluationService)) as EvaluationService
+            ?? throw new InvalidOperationException("EvaluationService is not registered.");
+        var (attemptsFound, evaluatedCount, publishedCount, awaitingManualCount) =
+            await evaluationService.EvaluateExamAttemptsAsync(examId, publishResults, cancellationToken);
+
+        return new ExamAnswerKeyEvaluationSummary
+        {
+            ExamId = examId,
+            AttemptsFound = attemptsFound,
+            EvaluatedCount = evaluatedCount,
+            PublishedCount = publishedCount,
+            AwaitingManualCount = awaitingManualCount,
+            Message = $"Evaluated {evaluatedCount} attempt(s) ({publishedCount} published, {awaitingManualCount} awaiting manual grading)."
+        };
+    }
+}
+
+public sealed class CertificateAccessResolverAdapter : ICertificateAccessResolver
+{
+    private readonly ExamManagementService _examService;
+    private readonly CourseService.Services.CourseManagementService _courseService;
+
+    public CertificateAccessResolverAdapter(
+        ExamManagementService examService,
+        CourseService.Services.CourseManagementService courseService)
+    {
+        _examService = examService;
+        _courseService = courseService;
+    }
+
+    public async Task<bool> CanTeacherManageExamAsync(string teacherUserId, string examId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(teacherUserId) || string.IsNullOrWhiteSpace(examId))
+            return false;
+
+        var exam = await _examService.GetExamByIdAsync(examId);
+        if (exam == null) return false;
+        if (string.Equals(exam.CreatedBy, teacherUserId, StringComparison.Ordinal))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(exam.CourseId))
+        {
+            var course = await _courseService.GetCourseByIdAsync(exam.CourseId);
+            if (course != null &&
+                (string.Equals(course.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
+                 (course.InstructorIds?.Contains(teacherUserId, StringComparer.Ordinal) ?? false)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public async Task<List<string>> GetTeacherManagedExamIdsAsync(string teacherUserId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(teacherUserId))
+            return new List<string>();
+
+        var allExams = await _examService.GetAllExamsAsync(teacherUserId, "Admin");
+        var courses = await _courseService.GetAllCoursesAsync();
+        var taughtCourseIds = courses
+            .Where(c => string.Equals(c.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
+                        (c.InstructorIds?.Contains(teacherUserId, StringComparer.Ordinal) ?? false))
+            .Select(c => c.CourseId)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return allExams
+            .Where(e => string.Equals(e.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
+                        (!string.IsNullOrWhiteSpace(e.CourseId) && taughtCourseIds.Contains(e.CourseId)))
+            .Select(e => e.ExamId)
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+}
+
+public sealed class WalletUserDirectoryAdapter : IWalletUserDirectory
+{
+    private readonly AuthService.Services.MongoDbService _authDb;
+    private readonly NotificationManagementService _notificationService;
+
+    public WalletUserDirectoryAdapter(
+        AuthService.Services.MongoDbService authDb,
+        NotificationManagementService notificationService)
+    {
+        _authDb = authDb;
+        _notificationService = notificationService;
+    }
+
+    public async Task<bool> UserExistsAsync(string userId, CancellationToken cancellationToken = default)
+    {
+        return await _authDb.Users
+            .Find(u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted)
+            .AnyAsync(cancellationToken);
+    }
+
+    public async Task NotifyCoinsGrantedAsync(string userId, decimal amount, string grantedBy, string reason, CancellationToken cancellationToken = default)
+    {
+        await _notificationService.SendNotificationAsync(new NotificationService.Models.SendNotificationRequest
+        {
+            UserId = userId,
+            Title = "Coins Credited to Your Wallet",
+            Message = $"You received {amount:0.##} coin(s) from administrator {grantedBy}. Reason: {reason}",
+            Type = NotificationService.Models.NotificationType.Success,
+            Category = NotificationService.Models.NotificationCategory.System,
+            Priority = NotificationService.Models.NotificationPriority.Normal,
+            Channels = new List<NotificationService.Models.NotificationChannel> { NotificationService.Models.NotificationChannel.InApp },
+            ActionUrl = "/wallet"
+        });
+    }
+}
+
+public sealed class ProfileAvatarSyncAdapter : IProfileAvatarSyncPort
+{
+    private readonly AuthService.Services.MongoDbService _authDb;
+
+    public ProfileAvatarSyncAdapter(AuthService.Services.MongoDbService authDb)
+    {
+        _authDb = authDb;
+    }
+
+    public async Task<bool> UpdateUserProfilePictureAsync(string userId, string profilePictureUrl, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(profilePictureUrl))
+            return false;
+
+        var res = await _authDb.Users.UpdateOneAsync(
+            u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted,
+            Builders<AuthService.Models.User>.Update.Set(u => u.ProfilePicture, profilePictureUrl),
+            cancellationToken: cancellationToken);
+        return res.MatchedCount > 0;
     }
 }

@@ -284,6 +284,7 @@ public class Phase7IntegrationTests : IClassFixture<ExamApiFactory>
             durationMinutes = 30,
             type = 0,
             questionIds = new[] { qId },
+            defaultMarksPerQuestion = 5.0,
             totalMarks = 5,
             passingMarks = 2,
             settings = new { showResultsImmediately = true, enableAutoSubmit = true }
@@ -308,6 +309,18 @@ public class Phase7IntegrationTests : IClassFixture<ExamApiFactory>
 
         // Must NOT block on the 10,000ms SMTP stall!
         Assert.True(sw.ElapsedMilliseconds < 8500, $"Expected non-blocking submit < 8500ms despite 10000ms SMTP delay, actual: {sw.ElapsedMilliseconds}ms");
+
+        // Publish answer key & results — notification/email dispatch goes via async outbox and MUST NOT block HTTP on the 10s SMTP stall
+        var akSw = Stopwatch.StartNew();
+        var akResp = await teacherClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new[] { new { questionId = qId, correctAnswer = "a1", correctOptions = new[] { "a1" } } },
+            autoEvaluate = true,
+            publishResults = true
+        });
+        akSw.Stop();
+        akResp.EnsureSuccessStatusCode();
+        Assert.True(akSw.ElapsedMilliseconds < 8500, $"Expected non-blocking answer-key evaluation < 8500ms despite 10000ms SMTP delay, actual: {akSw.ElapsedMilliseconds}ms");
 
         using (var scope = factory.Services.CreateScope())
         {
@@ -573,6 +586,13 @@ public class Phase7IntegrationTests : IClassFixture<ExamApiFactory>
         (await studentClient.PostAsync($"/api/v1/proctoring/session/{sessionId}/end", null)).EnsureSuccessStatusCode();
         (await studentClient.PostAsJsonAsync($"/api/v1/attempts/{attemptId}/questions/{qId}/answer", new { selectedOption = "y" })).EnsureSuccessStatusCode();
         (await studentClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        (await teacherClient.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new[] { new { questionId = qId, correctAnswer = "y", correctOptions = new[] { "y" } } },
+            autoEvaluate = true,
+            publishResults = true
+        })).EnsureSuccessStatusCode();
 
         var sweep2 = await worker.RunSweepAsync();
         Assert.True(sweep2.Succeeded >= 3); // ProctoringRiskRollup + AnalyticsProjectExam + CertificatePregenerate

@@ -57,16 +57,11 @@ namespace QuestionBankService.Services
                 QuestionText = request.QuestionText,
                 Type = request.Type,
                 Options = request.Options ?? new List<QuestionOption>(),
-                CorrectAnswer = request.CorrectAnswer,
-                CorrectOptions = request.CorrectOptions ?? new List<string>(),
-                Marks = request.Marks,
-                NegativeMarks = request.NegativeMarks,
                 DifficultyId = request.DifficultyId,
                 CategoryId = request.CategoryId,
                 SubjectId = request.SubjectId,
                 TopicId = request.TopicId,
                 Tags = new List<string>(),
-                Explanation = request.Explanation,
                 ImageUrl = request.ImageUrl,
                 CodeSnippet = request.CodeSnippet,
                 CreatedBy = createdBy,
@@ -181,23 +176,6 @@ namespace QuestionBankService.Services
                             if (!string.IsNullOrWhiteSpace(qt))
                                 updates.Add(Builders<Question>.Update.Set(q => q.QuestionText, qt));
                             break;
-                        case "marks" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var m) && m >= 0:
-                            updates.Add(Builders<Question>.Update.Set(q => q.Marks, m));
-                            break;
-                        case "negativemarks":
-                            if (v.ValueKind == JsonValueKind.Null) updates.Add(Builders<Question>.Update.Set(q => q.NegativeMarks, null));
-                            else if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var nm) && nm >= 0) updates.Add(Builders<Question>.Update.Set(q => q.NegativeMarks, nm));
-                            break;
-                        case "correctanswer":
-                            updates.Add(Builders<Question>.Update.Set(q => q.CorrectAnswer, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
-                            break;
-                        case "correctoptions" when v.ValueKind == JsonValueKind.Array:
-                            updates.Add(Builders<Question>.Update.Set(q => q.CorrectOptions,
-                                v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()));
-                            break;
-                        case "explanation":
-                            updates.Add(Builders<Question>.Update.Set(q => q.Explanation, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
-                            break;
                         case "imageurl":
                             updates.Add(Builders<Question>.Update.Set(q => q.ImageUrl, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
                             break;
@@ -300,19 +278,10 @@ namespace QuestionBankService.Services
             var existing = await GetQuestionByIdAsync(questionId);
             if (existing == null) return null;
 
-            var oldToNewOptionIds = new Dictionary<string, string>();
             foreach (var opt in existing.Options)
             {
-                var newId = Guid.NewGuid().ToString();
-                oldToNewOptionIds[opt.Id] = newId;
-                opt.Id = newId;
+                opt.Id = Guid.NewGuid().ToString();
             }
-
-            existing.CorrectOptions = existing.CorrectOptions
-                .Select(id => oldToNewOptionIds.TryGetValue(id, out var mapped) ? mapped : id)
-                .ToList();
-            if (!string.IsNullOrEmpty(existing.CorrectAnswer) && oldToNewOptionIds.TryGetValue(existing.CorrectAnswer, out var mappedCorrect))
-                existing.CorrectAnswer = mappedCorrect;
 
             existing.Id = Guid.NewGuid().ToString();
             existing.ParentQuestionId = questionId;
@@ -408,15 +377,6 @@ namespace QuestionBankService.Services
                 .Push(q => q.Options, newOption)
                 .Set(q => q.UpdatedAt, DateTime.UtcNow);
 
-            if (optionRequest.IsCorrect)
-            {
-                update = update.AddToSet(q => q.CorrectOptions, newOption.Id);
-                if (question.Type == QuestionType.MCQ && string.IsNullOrEmpty(question.CorrectAnswer))
-                {
-                    update = update.Set(q => q.CorrectAnswer, newOption.Id);
-                }
-            }
-
             var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, update);
             if (result.MatchedCount > 0)
                 await InvalidateQuestionBundleCacheAsync();
@@ -432,25 +392,6 @@ namespace QuestionBankService.Services
 
             opt.Text = optionRequest.Text;
             opt.ImageUrl = optionRequest.ImageUrl;
-            if (optionRequest.IsCorrect)
-            {
-                if (question.Type == QuestionType.MCQ || question.Type == QuestionType.TrueFalse)
-                {
-                    question.CorrectOptions.Clear();
-                    question.CorrectOptions.Add(optionId);
-                    question.CorrectAnswer = optionId;
-                }
-                else if (!question.CorrectOptions.Contains(optionId))
-                {
-                    question.CorrectOptions.Add(optionId);
-                }
-            }
-            else
-            {
-                question.CorrectOptions.Remove(optionId);
-                if (question.CorrectAnswer == optionId)
-                    question.CorrectAnswer = question.CorrectOptions.FirstOrDefault();
-            }
             question.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, question);
@@ -467,8 +408,6 @@ namespace QuestionBankService.Services
             int removed = question.Options.RemoveAll(o => o.Id == optionId);
             if (removed == 0) return false;
 
-            question.CorrectOptions.RemoveAll(id => id == optionId);
-            if (question.CorrectAnswer == optionId) question.CorrectAnswer = null;
             question.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, question);
@@ -685,7 +624,7 @@ namespace QuestionBankService.Services
         public static (byte[] Bytes, string ContentType, string FileName) GenerateCsvTemplate()
         {
             var sb = new StringBuilder();
-            sb.AppendLine("QuestionText,Type,OptionA,OptionB,OptionC,OptionD,OptionE,OptionF,CorrectAnswer,CorrectOptions,Marks,NegativeMarks,Difficulty,Category,Subject,Topic,Explanation,CodeSnippet,Status");
+            sb.AppendLine("QuestionText,Type,OptionA,OptionB,OptionC,OptionD,OptionE,OptionF,Difficulty,Category,Subject,Topic,CodeSnippet,Status");
             sb.AppendLine(string.Join(",",
                 CsvEscape("What is the time complexity of binary search on a sorted array of n elements?"),
                 CsvEscape("MCQ"),
@@ -695,15 +634,10 @@ namespace QuestionBankService.Services
                 CsvEscape("O(1)"),
                 string.Empty,
                 string.Empty,
-                CsvEscape("B"),
-                string.Empty,
-                "2",
-                "0.5",
                 CsvEscape("Easy"),
                 CsvEscape("Computer Science"),
                 CsvEscape("Data Structures & Algorithms"),
                 CsvEscape("Searching"),
-                CsvEscape("Binary search halves the search space on every comparison."),
                 string.Empty,
                 CsvEscape("Draft")));
             sb.AppendLine(string.Join(",",
@@ -715,15 +649,10 @@ namespace QuestionBankService.Services
                 CsvEscape("500 Internal Server Error"),
                 string.Empty,
                 string.Empty,
-                string.Empty,
-                CsvEscape("A|C"),
-                "4",
-                "1",
                 CsvEscape("Medium"),
                 CsvEscape("Web Development"),
                 CsvEscape("Backend Systems"),
                 CsvEscape("HTTP & REST"),
-                CsvEscape("4xx status codes represent client errors; 2xx is success and 5xx is server error."),
                 string.Empty,
                 CsvEscape("Published")));
             sb.AppendLine(string.Join(",",
@@ -735,15 +664,10 @@ namespace QuestionBankService.Services
                 string.Empty,
                 string.Empty,
                 string.Empty,
-                CsvEscape("True"),
-                string.Empty,
-                "1",
-                "0",
                 CsvEscape("Easy"),
                 CsvEscape("Databases"),
                 CsvEscape("NoSQL"),
                 CsvEscape("Indexing"),
-                CsvEscape("Indexes speed up reads but must also be maintained during inserts and updates."),
                 string.Empty,
                 CsvEscape("Published")));
             sb.AppendLine(string.Join(",",
@@ -755,15 +679,10 @@ namespace QuestionBankService.Services
                 string.Empty,
                 string.Empty,
                 string.Empty,
-                CsvEscape("using"),
-                string.Empty,
-                "2",
-                "0",
                 CsvEscape("Easy"),
                 CsvEscape("Programming"),
                 CsvEscape("C#"),
                 CsvEscape("Resource Management"),
-                CsvEscape("The using statement/declaration guarantees Dispose() is called when scope exits."),
                 string.Empty,
                 CsvEscape("Draft")));
             sb.AppendLine(string.Join(",",
@@ -775,15 +694,10 @@ namespace QuestionBankService.Services
                 string.Empty,
                 string.Empty,
                 string.Empty,
-                CsvEscape("O(n)"),
-                string.Empty,
-                "5",
-                "0",
                 CsvEscape("Hard"),
                 CsvEscape("Computer Science"),
                 CsvEscape("Algorithms"),
                 CsvEscape("Complexity Analysis"),
-                CsvEscape("A single pass loop visits each element once."),
                 CsvEscape("int Sum(int[] arr)\n{\n    int total = 0;\n    foreach (var x in arr) total += x;\n    return total;\n}"),
                 CsvEscape("Draft")));
 
@@ -794,7 +708,7 @@ namespace QuestionBankService.Services
         public static (byte[] Bytes, string ContentType, string FileName) GenerateExamSectionCsvTemplate()
         {
             var sb = new StringBuilder();
-            sb.AppendLine("Section,QuestionText,Type,OptionA,OptionB,OptionC,OptionD,OptionE,OptionF,CorrectAnswer,CorrectOptions,Marks,NegativeMarks,Difficulty,Explanation,CodeSnippet");
+            sb.AppendLine("Section,QuestionText,Type,OptionA,OptionB,OptionC,OptionD,OptionE,OptionF,Difficulty,CodeSnippet");
             sb.AppendLine(string.Join(",",
                 CsvEscape("Section A - Core Concepts"),
                 CsvEscape("Which data structure provides O(1) average lookup time by key?"),
@@ -805,12 +719,7 @@ namespace QuestionBankService.Services
                 CsvEscape("Stack"),
                 string.Empty,
                 string.Empty,
-                CsvEscape("B"),
-                string.Empty,
-                "2",
-                "0.5",
                 CsvEscape("Easy"),
-                CsvEscape("Hash tables compute array bucket indices directly from keys."),
                 string.Empty));
             sb.AppendLine(string.Join(",",
                 CsvEscape("Section A - Core Concepts"),
@@ -822,12 +731,7 @@ namespace QuestionBankService.Services
                 CsvEscape("DELETE"),
                 string.Empty,
                 string.Empty,
-                string.Empty,
-                CsvEscape("A|C|D"),
-                "4",
-                "1",
                 CsvEscape("Medium"),
-                CsvEscape("GET, PUT, and DELETE are idempotent in REST semantics; POST is not."),
                 string.Empty));
             sb.AppendLine(string.Join(",",
                 CsvEscape("Section B - Aptitude & Code"),
@@ -839,12 +743,7 @@ namespace QuestionBankService.Services
                 string.Empty,
                 string.Empty,
                 string.Empty,
-                CsvEscape("True"),
-                string.Empty,
-                "1",
-                "0",
                 CsvEscape("Easy"),
-                CsvEscape("Sorted ordering allows discarding half of the elements each step."),
                 string.Empty));
             sb.AppendLine(string.Join(",",
                 CsvEscape("Section B - Aptitude & Code"),
@@ -856,12 +755,7 @@ namespace QuestionBankService.Services
                 string.Empty,
                 string.Empty,
                 string.Empty,
-                CsvEscape("6"),
-                string.Empty,
-                "5",
-                "0",
                 CsvEscape("Medium"),
-                CsvEscape("Sums elements 1 + 2 + 3 = 6."),
                 CsvEscape("int[] a = { 1, 2, 3 };\nConsole.WriteLine(a.Sum());")));
 
             var payloadBytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
@@ -1442,29 +1336,6 @@ namespace QuestionBankService.Services
             if (!TryParseQuestionType(typeRaw, out var questionType))
                 return (null, $"Invalid Question Type '{typeRaw}'. Expected MCQ, MultipleCorrect, TrueFalse, Subjective, LongAnswer, CodeEvaluation, or FillInTheBlanks.", null, null, null);
 
-            var marksRaw = GetCsvField(row, colMap, "marks").Trim();
-            double marks = 1.0;
-            if (!string.IsNullOrEmpty(marksRaw))
-            {
-                if (!double.TryParse(marksRaw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out marks)
-                    || marks <= 0 || marks > 1000)
-                {
-                    return (null, $"Marks '{marksRaw}' must be a positive number up to 1000.", null, null, null);
-                }
-            }
-
-            var negMarksRaw = GetCsvField(row, colMap, "negativemarks").Trim();
-            double? negativeMarks = null;
-            if (!string.IsNullOrEmpty(negMarksRaw))
-            {
-                if (!double.TryParse(negMarksRaw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedNeg)
-                    || parsedNeg < 0 || parsedNeg > 1000)
-                {
-                    return (null, $"NegativeMarks '{negMarksRaw}' must be a non-negative number.", null, null, null);
-                }
-                negativeMarks = parsedNeg;
-            }
-
             var statusRaw = GetCsvField(row, colMap, "status").Trim();
             var status = defaultStatus ?? QuestionStatus.Draft;
             if (!string.IsNullOrEmpty(statusRaw))
@@ -1481,36 +1352,15 @@ namespace QuestionBankService.Services
                 return (null, $"ImageUrl '{imageUrl}' must start with http://, https://, or '/'.", null, null, null);
             }
 
-            // Build option list and letter/index lookup tables.
-            var (options, optionAliasMap) = ExtractOptionsFromRow(row, colMap);
-            var correctAnswerRaw = GetCsvField(row, colMap, "correctanswer").Trim();
-            var correctOptionsRaw = GetCsvField(row, colMap, "correctoptions").Trim();
-
-            string? resolvedCorrectAnswer = null;
-            var resolvedCorrectOptions = new List<string>();
+            var (options, _) = ExtractOptionsFromRow(row, colMap);
 
             switch (questionType)
             {
                 case QuestionType.MCQ:
+                case QuestionType.MultipleCorrect:
                 {
                     if (options.Count < 2)
-                        return (null, "MCQ question requires at least 2 options (OptionA, OptionB, ...).", null, null, null);
-
-                    var rawToken = !string.IsNullOrEmpty(correctAnswerRaw) ? correctAnswerRaw : correctOptionsRaw;
-                    if (string.IsNullOrWhiteSpace(rawToken))
-                        return (null, "MCQ question requires CorrectAnswer (e.g. A, B, 1, or exact option text).", null, null, null);
-
-                    var matched = ResolveSingleOption(rawToken, options, optionAliasMap);
-                    if (matched == null)
-                    {
-                        var tokens = SplitCorrectOptionTokens(rawToken, options);
-                        if (tokens.Count > 1)
-                            return (null, "MCQ supports only one correct answer; use Type=MultipleCorrect for multiple correct options.", null, null, null);
-                        return (null, $"CorrectAnswer '{rawToken}' did not match any provided option.", null, null, null);
-                    }
-
-                    resolvedCorrectOptions.Add(matched.Id);
-                    resolvedCorrectAnswer = matched.Id;
+                        return (null, $"{questionType} question requires at least 2 options (OptionA, OptionB, ...).", null, null, null);
                     break;
                 }
 
@@ -1518,88 +1368,18 @@ namespace QuestionBankService.Services
                 {
                     if (options.Count == 0)
                     {
-                        var trueOpt = new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "True" };
-                        var falseOpt = new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "False" };
-                        options.Add(trueOpt);
-                        options.Add(falseOpt);
-                        optionAliasMap["A"] = trueOpt;
-                        optionAliasMap["OPTIONA"] = trueOpt;
-                        optionAliasMap["1"] = trueOpt;
-                        optionAliasMap["T"] = trueOpt;
-                        optionAliasMap["YES"] = trueOpt;
-                        optionAliasMap["B"] = falseOpt;
-                        optionAliasMap["OPTIONB"] = falseOpt;
-                        optionAliasMap["2"] = falseOpt;
-                        optionAliasMap["F"] = falseOpt;
-                        optionAliasMap["NO"] = falseOpt;
-                        optionAliasMap["0"] = falseOpt;
+                        options.Add(new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "True" });
+                        options.Add(new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "False" });
                     }
                     else if (options.Count < 2)
                     {
                         return (null, "TrueFalse question must provide 2 options or omit options to auto-generate True/False.", null, null, null);
                     }
-
-                    var rawToken = !string.IsNullOrEmpty(correctAnswerRaw) ? correctAnswerRaw : correctOptionsRaw;
-                    if (string.IsNullOrWhiteSpace(rawToken))
-                        return (null, "TrueFalse question requires CorrectAnswer (True or False).", null, null, null);
-
-                    var matched = ResolveSingleOption(rawToken, options, optionAliasMap);
-                    if (matched == null)
-                    {
-                        if (rawToken.Equals("t", StringComparison.OrdinalIgnoreCase) || rawToken.Equals("yes", StringComparison.OrdinalIgnoreCase))
-                            matched = options.FirstOrDefault(o => o.Text.Equals("True", StringComparison.OrdinalIgnoreCase)) ?? options[0];
-                        else if (rawToken.Equals("f", StringComparison.OrdinalIgnoreCase) || rawToken.Equals("no", StringComparison.OrdinalIgnoreCase) || rawToken == "0")
-                            matched = options.FirstOrDefault(o => o.Text.Equals("False", StringComparison.OrdinalIgnoreCase)) ?? options[1];
-                    }
-
-                    if (matched == null)
-                        return (null, $"CorrectAnswer '{rawToken}' did not match True/False options.", null, null, null);
-
-                    resolvedCorrectOptions.Add(matched.Id);
-                    resolvedCorrectAnswer = matched.Id;
-                    break;
-                }
-
-                case QuestionType.MultipleCorrect:
-                {
-                    if (options.Count < 2)
-                        return (null, "MultipleCorrect question requires at least 2 options.", null, null, null);
-
-                    var rawTokensStr = !string.IsNullOrEmpty(correctOptionsRaw) ? correctOptionsRaw : correctAnswerRaw;
-                    if (string.IsNullOrWhiteSpace(rawTokensStr))
-                        return (null, "MultipleCorrect question requires CorrectOptions (e.g. A|C or option texts separated by '|').", null, null, null);
-
-                    var tokens = SplitCorrectOptionTokens(rawTokensStr, options);
-                    if (tokens.Count == 0)
-                        return (null, "MultipleCorrect question requires at least 1 correct option.", null, null, null);
-
-                    foreach (var tok in tokens)
-                    {
-                        var matched = ResolveSingleOption(tok, options, optionAliasMap);
-                        if (matched == null)
-                            return (null, $"CorrectOptions entry '{tok}' did not match any provided option.", null, null, null);
-                        if (!resolvedCorrectOptions.Contains(matched.Id))
-                            resolvedCorrectOptions.Add(matched.Id);
-                    }
-                    break;
-                }
-
-                case QuestionType.FillInTheBlanks:
-                {
-                    var textAnswer = !string.IsNullOrEmpty(correctAnswerRaw) ? correctAnswerRaw : correctOptionsRaw;
-                    if (string.IsNullOrWhiteSpace(textAnswer))
-                        return (null, "FillInTheBlanks question requires CorrectAnswer.", null, null, null);
-                    resolvedCorrectAnswer = textAnswer;
-                    options.Clear();
                     break;
                 }
 
                 default:
                 {
-                    // Subjective, LongAnswer, CodeEvaluation
-                    resolvedCorrectAnswer = !string.IsNullOrEmpty(correctAnswerRaw)
-                        ? correctAnswerRaw
-                        : (!string.IsNullOrEmpty(correctOptionsRaw) ? correctOptionsRaw : null);
                     options.Clear();
                     break;
                 }
@@ -1731,7 +1511,6 @@ namespace QuestionBankService.Services
                 }
             }
 
-            var explanation = NullIfWhiteSpace(GetCsvField(row, colMap, "explanation"));
             var codeSnippet = NullIfWhiteSpace(GetCsvField(row, colMap, "codesnippet"));
 
             var question = new Question
@@ -1739,16 +1518,11 @@ namespace QuestionBankService.Services
                 QuestionText = questionText,
                 Type = questionType,
                 Options = options,
-                CorrectAnswer = resolvedCorrectAnswer,
-                CorrectOptions = resolvedCorrectOptions,
-                Marks = marks,
-                NegativeMarks = negativeMarks,
                 DifficultyId = difficultyId,
                 CategoryId = resolvedCategoryId,
                 SubjectId = resolvedSubjectId,
                 TopicId = resolvedTopicId,
                 Tags = new List<string>(),
-                Explanation = explanation,
                 ImageUrl = imageUrl,
                 CodeSnippet = codeSnippet,
                 CreatedBy = createdBy,
@@ -1926,56 +1700,6 @@ namespace QuestionBankService.Services
             return (options, aliases);
         }
 
-        private static QuestionOption? ResolveSingleOption(
-            string rawToken,
-            List<QuestionOption> options,
-            Dictionary<string, QuestionOption> aliasMap)
-        {
-            var token = rawToken.Trim();
-            if (string.IsNullOrEmpty(token)) return null;
-
-            // 1. Exact option text match (highest priority if option text happens to be e.g. "A" or "1")
-            var exactText = options.FirstOrDefault(o => o.Text.Trim().Equals(token, StringComparison.OrdinalIgnoreCase));
-            if (exactText != null) return exactText;
-
-            // 2. Option ID match
-            var byId = options.FirstOrDefault(o => o.Id.Equals(token, StringComparison.OrdinalIgnoreCase));
-            if (byId != null) return byId;
-
-            // 3. Normalized letter/index alias ("A", "Option A", "OptionA", "1", "Option 1")
-            var compact = NormalizeCsvHeader(token).ToUpperInvariant();
-            if (aliasMap.TryGetValue(compact, out var byAlias))
-                return byAlias;
-
-            return null;
-        }
-
-        private static List<string> SplitCorrectOptionTokens(string raw, List<QuestionOption> options)
-        {
-            var trimmed = raw.Trim();
-            if (string.IsNullOrEmpty(trimmed)) return new List<string>();
-
-            // If entire string matches a single option text literally (e.g. option contains commas/pipes), keep as 1 token
-            if (options.Any(o => o.Text.Trim().Equals(trimmed, StringComparison.OrdinalIgnoreCase)))
-                return new List<string> { trimmed };
-
-            var primary = trimmed.Split(new[] { '|', ';' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(s => s.Trim())
-                .Where(s => !string.IsNullOrEmpty(s))
-                .ToList();
-
-            if (primary.Count == 1 && primary[0].Contains(',') &&
-                !options.Any(o => o.Text.Trim().Equals(primary[0], StringComparison.OrdinalIgnoreCase)))
-            {
-                return primary[0].Split(',', StringSplitOptions.RemoveEmptyEntries)
-                    .Select(s => s.Trim())
-                    .Where(s => !string.IsNullOrEmpty(s))
-                    .ToList();
-            }
-
-            return primary;
-        }
-
         private static bool LooksLikeCsvHeader(List<string> firstRow)
         {
             foreach (var cell in firstRow)
@@ -2042,9 +1766,7 @@ namespace QuestionBankService.Services
         {
             ["questiontext"] = 0,
             ["type"] = 1,
-            ["marks"] = 2,
-            ["correctanswer"] = 3,
-            ["difficultyid"] = 4
+            ["difficultyid"] = 2
         };
 
         private static string GetCsvField(List<string> row, Dictionary<string, int> colMap, string key)
@@ -2178,21 +1900,22 @@ namespace QuestionBankService.Services
                 filters.Add(fb.Eq(q => q.Status, filterRequest.Status.Value));
 
             var questions = await _mongoDb.Questions.Find(fb.And(filters)).ToListAsync();
-            var dtos = questions.Select(ToQuestionWithAnswer).ToList();
+            var dtos = questions.Select(ToQuestionDto).ToList();
 
             if (filterRequest.Format.Equals("csv", StringComparison.OrdinalIgnoreCase))
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("Id,QuestionText,Type,Marks,CorrectAnswer,DifficultyId,Status");
+                sb.AppendLine("Id,QuestionText,Type,DifficultyId,CategoryId,SubjectId,TopicId,Status");
                 foreach (var q in dtos)
                 {
                     sb.AppendLine(string.Join(",",
                         CsvSecuritySanitizer.EscapeCell(q.Id),
                         CsvSecuritySanitizer.EscapeCell(q.QuestionText),
                         CsvSecuritySanitizer.EscapeCell(q.Type.ToString()),
-                        q.Marks.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        CsvSecuritySanitizer.EscapeCell(q.CorrectAnswer ?? string.Join("|", q.CorrectOptions)),
                         CsvSecuritySanitizer.EscapeCell(q.DifficultyId),
+                        CsvSecuritySanitizer.EscapeCell(q.CategoryId),
+                        CsvSecuritySanitizer.EscapeCell(q.SubjectId),
+                        CsvSecuritySanitizer.EscapeCell(q.TopicId),
                         CsvSecuritySanitizer.EscapeCell(q.Status.ToString())));
                 }
                 return (Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", $"questions_export_{DateTime.UtcNow:yyyyMMddHHmmss}.csv");
@@ -2207,16 +1930,11 @@ namespace QuestionBankService.Services
             QuestionText = req.QuestionText,
             Type = req.Type,
             Options = req.Options ?? new List<QuestionOption>(),
-            CorrectAnswer = req.CorrectAnswer,
-            CorrectOptions = req.CorrectOptions ?? new List<string>(),
-            Marks = req.Marks > 0 ? req.Marks : 1.0,
-            NegativeMarks = req.NegativeMarks,
             DifficultyId = req.DifficultyId,
             CategoryId = req.CategoryId,
             SubjectId = req.SubjectId,
             TopicId = req.TopicId,
             Tags = new List<string>(),
-            Explanation = req.Explanation,
             ImageUrl = req.ImageUrl,
             CodeSnippet = req.CodeSnippet,
             CreatedBy = createdBy,
@@ -2345,7 +2063,6 @@ namespace QuestionBankService.Services
                 QuestionText = question.QuestionText,
                 Type = question.Type,
                 Options = question.Options,
-                Marks = question.Marks,
                 DifficultyId = question.DifficultyId,
                 CategoryId = question.CategoryId,
                 SubjectId = question.SubjectId,
@@ -2358,34 +2075,6 @@ namespace QuestionBankService.Services
                 IsExamExclusive = question.IsExamExclusive,
                 ExclusiveExamId = question.ExclusiveExamId,
                 CreatedAt = question.CreatedAt
-            };
-        }
-
-        public static QuestionWithAnswer ToQuestionWithAnswer(Question question)
-        {
-            return new QuestionWithAnswer
-            {
-                Id = question.Id,
-                QuestionText = question.QuestionText,
-                Type = question.Type,
-                Options = question.Options,
-                Marks = question.Marks,
-                DifficultyId = question.DifficultyId,
-                CategoryId = question.CategoryId,
-                SubjectId = question.SubjectId,
-                TopicId = question.TopicId,
-                Tags = question.Tags,
-                ImageUrl = question.ImageUrl,
-                CodeSnippet = question.CodeSnippet,
-                Status = question.Status,
-                Version = question.Version,
-                IsExamExclusive = question.IsExamExclusive,
-                ExclusiveExamId = question.ExclusiveExamId,
-                CreatedAt = question.CreatedAt,
-                CorrectAnswer = question.CorrectAnswer,
-                CorrectOptions = question.CorrectOptions,
-                Explanation = question.Explanation,
-                ReviewHistory = question.ReviewHistory
             };
         }
 

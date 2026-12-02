@@ -8,6 +8,13 @@ namespace WalletService.Services
         Task<(bool Success, string Message, string? AppliedCode)> ApplyReferralCodeAsync(string userId, string referralCode);
     }
 
+    public interface IWalletUserDirectory
+    {
+        Task<bool> UserExistsAsync(string userId, CancellationToken cancellationToken = default);
+        Task NotifyCoinsGrantedAsync(string userId, decimal amount, string grantedBy, string reason, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
     public sealed record WalletDebitedIntegrationEvent(
         string UserId,
         decimal Amount,
