@@ -190,23 +190,23 @@ backend/
 
 ---
 
-### PHASE 9: Load Testing (`k6`), Security Testing & 5,000-Student Production Readiness Sign-Off
+### PHASE 9: Load Testing (`k6`), Security Testing & 5,000-Student Production Readiness Sign-Off (Harness & Security/Concurrency Suites Implemented; Live 5k Cluster Run PENDING Docker/k6 Host)
 - **Maps to Findings:** `S-01..S-10, P-01..P-08`
-- **Core Changes:**
-  1. Build repeatable `Tests/LoadTests/` **`k6`** suite ramping **1,000 -> 3,000 -> 5,000 concurrent virtual exam students**:
+- **Core Changes Implemented:**
+  1. Built repeatable `Tests/LoadTests/` **`k6`** suite ramping **1,000 -> 3,000 -> 5,000 concurrent virtual exam students** ([`full-exam-5k.js`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/scenarios/full-exam-5k.js), [`signalr-hubs-5k.js`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/scenarios/signalr-hubs-5k.js), [`exam-client.js`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/lib/exam-client.js), [`signalr-ws.js`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/lib/signalr-ws.js), [`seed-loadtest.cjs`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/scripts/seed-loadtest.cjs), [`docker-compose.k6.yml`](file:///f:/New_folder/examsln_v2/backend/docker/docker-compose.k6.yml)):
      - Simultaneous login + token refresh
      - Simultaneous exam start (`T=0`) + question fetch
      - Sustained autosave (`PUT /attempts/{id}/responses/{qId}` with revisions & offline retry replay) + question navigation
      - SignalR WebSocket connections (`ProctoringHub` + `NotificationHub`)
      - Simultaneous exam submissions (`T=End`)
-     - **Chaos tests:** Kill 1 API container mid-exam, drop Redis briefly, trigger MongoDB Primary `rs.stepDown()`.
-  2. Run full automated OWASP/security verification suite (IDOR matrix, MFA bypass attempts, concurrent wallet double-spend, media download unauthorized tests, CSV/XSS injection tests).
-- **Mandatory Acceptance Sign-Off Criteria (Never Claim 5k Capacity Until Observed Passing):**
-  - **0** lost acknowledged exam answers
-  - **0** duplicate wallet deductions or free purchases
-  - **0** duplicate final submissions or missed deadline expirations
-  - **0** unauthorized cross-student / cross-teacher data leaks
-  - Measured p95/p99 latency within SLA (`Autosave p95 < 80 ms`, `Exam Start p95 < 300 ms`, `Submit p95 < 150 ms`, `0% 5xx` during normal & rolling restart tests).
+     - **Chaos suite:** [`chaos-exam-5k.js`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/chaos/chaos-exam-5k.js) + [`chaos-kill-api.sh`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/chaos/chaos-kill-api.sh), [`chaos-drop-redis.sh`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/chaos/chaos-drop-redis.sh), [`chaos-mongo-stepdown.sh`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/chaos/chaos-mongo-stepdown.sh), and [`run-phase9-suite.sh`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/run-phase9-suite.sh).
+  2. Implemented & ran automated OWASP/security & concurrency verification suites ([`Phase9OwaspSecurityTests.cs`](file:///f:/New_folder/examsln_v2/backend/Tests/ExamPlatform.Tests/Phase9OwaspSecurityTests.cs), [`Phase9ConcurrencyInvariantTests.cs`](file:///f:/New_folder/examsln_v2/backend/Tests/ExamPlatform.Tests/Phase9ConcurrencyInvariantTests.cs), [`Phase9VerificationTests.cs`](file:///f:/New_folder/examsln_v2/backend/Tests/ArchitectureTests/Phase9VerificationTests.cs)) covering cross-module IDOR & role escalation, MFA bypass attempts, brute-force lockout + JWT invalidation, XSS & CSV formula neutralization, NoSQL metacharacter search handling, unauthorized media/traversal protection, 30x parallel wallet double-spend prevention, parallel out-of-order autosaves/replays, simultaneous submissions, and overdue deadline recovery.
+- **Mandatory Acceptance Sign-Off Status (Never Claim 5k Capacity Until Observed Passing):**
+  - **[Verified in Integration/Concurrency Tests]** **0** lost acknowledged exam answers (parallel out-of-order revisions + idempotent replays)
+  - **[Verified in Concurrency Tests]** **0** duplicate wallet deductions or free purchases (30 parallel debits against 100-coin balance)
+  - **[Verified in Concurrency Tests]** **0** duplicate final submissions or missed deadline expirations (5 parallel submits per attempt -> 1 `ExamResult`; `ProcessExpiredAttemptsAsync` recovery)
+  - **[Verified in OWASP Security Matrix]** **0** unauthorized cross-student / cross-teacher / privilege-escalation / unpublished-result data leaks
+  - **[PENDING — Live Cluster Execution Required]** Measured 1,000 -> 3,000 -> 5,000 VU `k6` p95/p99 latency & chaos SLA sign-off (`Autosave p95 < 80 ms`, `Exam Start p95 < 300 ms`, `Submit p95 < 150 ms`, `0% 5xx` during normal & rolling restart tests) was **NOT executed locally** because `k6` is not installed and the local Docker Desktop daemon was stopped (`npipe:////./pipe/dockerDesktopLinuxEngine` unavailable). Run [`run-phase9-suite.sh`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/run-phase9-suite.sh) against a live Docker/staging cluster and complete [`PRODUCTION_READINESS_SIGNOFF_TEMPLATE.md`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/PRODUCTION_READINESS_SIGNOFF_TEMPLATE.md) before signing off on 5,000-student production capacity.
 
 ---
 

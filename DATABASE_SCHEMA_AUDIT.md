@@ -50,6 +50,11 @@ A single `IMongoClient` singleton is registered in `examsolution\Program.cs:122`
 - **Replica Set Keyfile & Cache Guard:** Added [`mongo-entrypoint.sh`](file:///f:/New_folder/examsln_v2/backend/docker/mongo-init/mongo-entrypoint.sh) writing container-local `0400` keyfile and configurable `--wiredTigerCacheSizeGB` (`MONGO_WIREDTIGER_CACHE_GB`, default `0.5`) so 3 local `mongo:8.0` nodes do not overcommit host RAM.
 - **Full-Cluster Oplog PITR Backup/Restore URI:** [`backup-mongo.sh`](file:///f:/New_folder/examsln_v2/backend/scripts/backup-mongo.sh) and [`restore-mongo.sh`](file:///f:/New_folder/examsln_v2/backend/scripts/restore-mongo.sh) use `/?replicaSet=rs0&authSource=admin` (without `/admin` DB path, which `mongodump --oplog` requires for full-cluster oplog snapshots).
 
+### Phase 9 Load Test Seeding & Concurrency Invariants (2026-12-02)
+- **Isolated API-Driven Load Test Seed Artifact:** [`seed-loadtest.cjs`](file:///f:/New_folder/examsln_v2/backend/Tests/LoadTests/scripts/seed-loadtest.cjs) provisions 10 published MCQ questions (`/api/v1/questions`), a published/activated Free exam (`/api/v1/exams`), and virtual student accounts (`/api/v1/users`) into git-cleanable `Tests/LoadTests/data/seed-data.json` without mutating production schema indexes.
+- **Verified Multi-Document & Atomic Store Invariants Under Concurrency:** [`Phase9ConcurrencyInvariantTests.cs`](file:///f:/New_folder/examsln_v2/backend/Tests/ExamPlatform.Tests/Phase9ConcurrencyInvariantTests.cs) verified across `ExamAttemptService`, `ResultService`, and `WalletService`: out-of-order autosave revisions preserve the highest revision without answer loss, idempotent replays remain duplicate-free, 5 simultaneous submit requests per attempt produce exactly 1 `ExamResult`, overdue attempt recovery cleanly finalizes expired attempts, and 30 concurrent wallet purchases on a 100-coin balance allow 1 purchase with exact `Balance == ComputeLedgerBalance` parity (`20m`).
+- **Load-Test Compose Pool Override:** [`docker-compose.k6.yml`](file:///f:/New_folder/examsln_v2/backend/docker/docker-compose.k6.yml) raises `MongoDb__MaxConnectionPoolSize=1000` only when explicitly layered onto Docker load-test runs.
+
 ---
 
 ## 2. Database, Schema & Query Findings

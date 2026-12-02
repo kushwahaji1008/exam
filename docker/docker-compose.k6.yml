@@ -1,0 +1,27 @@
+# Isolated Load-Test Compose Override (never use in unattended public production)
+# Usage: docker compose --env-file docker/.env -f docker/docker-compose.yml -f docker/docker-compose.k6.yml up -d --wait
+
+services:
+  api-1:
+    environment:
+      RateLimiting__AuthPermitLimit: "100000"
+      MongoDb__MaxConnectionPoolSize: "1000"
+      MongoDb__MinConnectionPoolSize: "50"
+
+  api-2:
+    environment:
+      RateLimiting__AuthPermitLimit: "100000"
+      MongoDb__MaxConnectionPoolSize: "1000"
+      MongoDb__MinConnectionPoolSize: "50"
+
+  k6:
+    image: grafana/k6:0.55.0
+    profiles: ["loadtest"]
+    networks:
+      - exam_app
+    volumes:
+      - ../Tests/LoadTests:/scripts
+    working_dir: /scripts
+    environment:
+      BASE_URL: https://nginx
+      LOADTEST_DATA: /scripts/data/seed-data.json
