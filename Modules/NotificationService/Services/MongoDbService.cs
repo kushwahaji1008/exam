@@ -52,6 +52,18 @@ namespace NotificationService.Services
 
             await MongoOutboxProcessor.EnsureStandardIndexesAsync(
                 _database, "notification_outbox", _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Ascending(s => s.ReferenceCode),
+                new CreateIndexOptions { Unique = true, Name = "idx_support_req_ref_unique" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Ascending(s => s.UserId).Descending(s => s.CreatedAt),
+                new CreateIndexOptions { Name = "idx_support_req_user_ts" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Ascending(s => s.Status).Descending(s => s.CreatedAt),
+                new CreateIndexOptions { Name = "idx_support_req_status_ts" }), _logger, cancellationToken);
         }
 
         public IMongoDatabase Database => _database;
@@ -60,5 +72,6 @@ namespace NotificationService.Services
         public IMongoCollection<UserNotificationPreferences> Preferences => _database.GetCollection<UserNotificationPreferences>("preferences");
         public IMongoCollection<NotificationRecipient> Recipients => _database.GetCollection<NotificationRecipient>("notification_recipients");
         public IMongoCollection<OutboxMessage> NotificationOutbox => _database.GetCollection<OutboxMessage>("notification_outbox");
+        public IMongoCollection<SupportRequest> SupportRequests => _database.GetCollection<SupportRequest>("support_requests");
     }
 }

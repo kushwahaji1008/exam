@@ -45,6 +45,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<ResultService.Services.MongoDbService>());
         services.AddScoped<ResultService.Services.IAttemptEvaluationSource, AttemptEvaluationSourceAdapter>();
         services.AddScoped<ResultService.Services.ICertificateAccessResolver, CertificateAccessResolverAdapter>();
+        services.AddScoped<ResultService.Services.IResultDisplayLookup, ResultDisplayLookupAdapter>();
         services.AddScoped<ResultService.Services.EvaluationService>();
 
         // --- ExamAttemptService ---
@@ -60,6 +61,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<NotificationService.Services.MongoDbService>());
         services.AddScoped<NotificationService.Services.INotificationRecipientDirectory, NotificationRecipientDirectoryAdapter>();
         services.AddScoped<NotificationService.Services.NotificationManagementService>();
+        services.AddScoped<NotificationService.Services.SupportRequestService>();
         services.AddScoped<NotificationService.Services.EmailService>();
 
         // --- QuestionBankService ---

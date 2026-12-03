@@ -34,10 +34,10 @@ namespace ExamService.Controllers.V1
 
         [HttpGet]
         [AllowAnonymous]
-        public async Task<IActionResult> GetAllSeries()
+        public async Task<IActionResult> GetAllSeries([FromQuery] string? search = null)
         {
             var publishedOnly = !ExamAuthorizationHelper.IsStaff(User);
-            var series = await _seriesService.GetAllSeriesAsync(publishedOnly);
+            var series = await _seriesService.GetAllSeriesAsync(publishedOnly, search);
             if (ExamAuthorizationHelper.IsStaff(User) && !ExamAuthorizationHelper.IsAdmin(User))
             {
                 var userId = ExamAuthorizationHelper.GetUserId(User);
@@ -57,6 +57,35 @@ namespace ExamService.Controllers.V1
                 return User.Identity?.IsAuthenticated == true ? Forbid() : Unauthorized();
 
             return Ok(series);
+        }
+
+        [HttpGet("{seriesId}/exams")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetSeriesExams(string seriesId)
+        {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+
+            if (!series.IsPublished && !ExamAuthorizationHelper.CanManage(User, series.CreatedBy))
+                return User.Identity?.IsAuthenticated == true ? Forbid() : Unauthorized();
+
+            var rawExams = await _examService.GetExamsByIdsAsync(series.ExamIds);
+            bool isStaff = ExamAuthorizationHelper.IsStaff(User);
+            var userId = ExamAuthorizationHelper.GetUserId(User);
+
+            IEnumerable<object> examDtos = isStaff
+                ? rawExams
+                    .Where(e => e.Status != ExamStatus.Draft || ExamAuthorizationHelper.CanManage(User, e.CreatedBy))
+                    .Select(ExamManagementService.ToExamDto)
+                : rawExams
+                    .Where(e => ExamAuthorizationHelper.CanStudentView(e, userId))
+                    .Select(ExamAuthorizationHelper.ToStudentSafeExam);
+
+            return Ok(new
+            {
+                series,
+                exams = examDtos.ToList()
+            });
         }
 
         [HttpPut("{seriesId}")]

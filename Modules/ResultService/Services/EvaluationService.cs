@@ -48,15 +48,18 @@ namespace ResultService.Services
         private readonly MongoDbService _mongoDb;
         private readonly IAttemptEvaluationSource? _evaluationSource;
         private readonly IBackgroundJobQueue? _backgroundJobQueue;
+        private readonly IResultDisplayLookup? _displayLookup;
 
         public EvaluationService(
             MongoDbService mongoDb,
             IAttemptEvaluationSource? evaluationSource = null,
-            IBackgroundJobQueue? backgroundJobQueue = null)
+            IBackgroundJobQueue? backgroundJobQueue = null,
+            IResultDisplayLookup? displayLookup = null)
         {
             _mongoDb = mongoDb;
             _evaluationSource = evaluationSource;
             _backgroundJobQueue = backgroundJobQueue;
+            _displayLookup = displayLookup;
         }
 
         private async Task EnqueuePostEvaluationJobsAsync(
@@ -555,30 +558,242 @@ namespace ResultService.Services
             return (rank, (int)total, percentile);
         }
 
-        public async Task<List<object>> GetExamLeaderboardAsync(string examId, int topN = 20, bool includeUnpublished = false)
+        public async Task<List<object>> GetExamLeaderboardAsync(string examId, int topN = 15, bool includeUnpublished = false)
+        {
+            var payload = await GetExamLeaderboardWithMyRankAsync(examId, null, topN, includeUnpublished);
+            return payload.Leaderboard;
+        }
+
+        public async Task<(
+            string ExamId,
+            string ExamTitle,
+            string ExamThumbnailUrl,
+            int TotalParticipants,
+            List<object> Leaderboard,
+            object? MyRank)> GetExamLeaderboardWithMyRankAsync(
+            string examId,
+            string? callerUserId,
+            int topN = 15,
+            bool includeUnpublished = false)
         {
             var filter = includeUnpublished
                 ? Builders<ExamResult>.Filter.Where(r => r.ExamId == examId &&
                     (r.Status == ResultStatus.Published || r.Status == ResultStatus.Finalized || r.Status == ResultStatus.Calculated))
                 : Builders<ExamResult>.Filter.Where(r => r.ExamId == examId && r.Status == ResultStatus.Published);
 
-            var results = await _mongoDb.Results
+            long totalParticipants = await _mongoDb.Results.CountDocumentsAsync(filter);
+
+            var topResults = await _mongoDb.Results
                 .Find(filter)
                 .SortByDescending(r => r.TotalScore)
                 .ThenBy(r => r.CalculatedAt)
                 .Limit(Math.Clamp(topN, 1, 100))
                 .ToListAsync();
 
-            return results.Select((r, idx) => (object)new
+            var userIds = topResults.Select(r => r.UserId).ToList();
+            if (!string.IsNullOrWhiteSpace(callerUserId) && !userIds.Contains(callerUserId))
+                userIds.Add(callerUserId);
+
+            var userMap = _displayLookup != null
+                ? await _displayLookup.GetUsersAsync(userIds)
+                : new Dictionary<string, LeaderboardUserInfo>(StringComparer.Ordinal);
+            var examMap = _displayLookup != null
+                ? await _displayLookup.GetExamsAsync(new[] { examId })
+                : new Dictionary<string, LeaderboardExamInfo>(StringComparer.Ordinal);
+
+            examMap.TryGetValue(examId, out var examInfo);
+
+            // Compute tie-consistent competition rank (1 + count of higher scores)
+            var leaderboard = new List<object>(topResults.Count);
+            double? prevScore = null;
+            int prevRank = 0;
+            for (int i = 0; i < topResults.Count; i++)
             {
-                rank = idx + 1,
-                resultId = r.Id,
-                userId = r.UserId,
-                totalScore = r.TotalScore,
-                maxScore = r.MaxScore,
-                percentage = ResultDomainRules.ComputePercentage(r.TotalScore, r.MaxScore),
-                isPassed = r.IsPassed
-            }).ToList();
+                var r = topResults[i];
+                int rank = (prevScore.HasValue && Math.Abs(r.TotalScore - prevScore.Value) < 1e-6)
+                    ? prevRank
+                    : (i + 1);
+                prevScore = r.TotalScore;
+                prevRank = rank;
+
+                userMap.TryGetValue(r.UserId, out var uInfo);
+                leaderboard.Add(new
+                {
+                    rank,
+                    resultId = r.Id,
+                    userId = r.UserId,
+                    studentName = uInfo?.FullName ?? $"Student {r.UserId}",
+                    profilePicture = uInfo?.ProfilePicture ?? string.Empty,
+                    totalScore = r.TotalScore,
+                    maxScore = r.MaxScore,
+                    percentage = ResultDomainRules.ComputePercentage(r.TotalScore, r.MaxScore),
+                    isPassed = r.IsPassed,
+                    calculatedAt = r.CalculatedAt,
+                    publishedAt = r.PublishedAt
+                });
+            }
+
+            object? myRank = null;
+            if (!string.IsNullOrWhiteSpace(callerUserId))
+            {
+                var myResult = await _mongoDb.Results
+                    .Find(Builders<ExamResult>.Filter.And(filter, Builders<ExamResult>.Filter.Eq(r => r.UserId, callerUserId)))
+                    .FirstOrDefaultAsync();
+
+                if (myResult != null)
+                {
+                    var rankStats = await GetStudentRankAsync(myResult.Id);
+                    userMap.TryGetValue(callerUserId, out var myUser);
+                    myRank = new
+                    {
+                        rank = rankStats?.Rank ?? 1,
+                        totalStudents = rankStats?.TotalStudents ?? (int)totalParticipants,
+                        percentile = rankStats?.Percentile ?? 100.0,
+                        resultId = myResult.Id,
+                        userId = myResult.UserId,
+                        studentName = myUser?.FullName ?? $"Student {myResult.UserId}",
+                        profilePicture = myUser?.ProfilePicture ?? string.Empty,
+                        totalScore = myResult.TotalScore,
+                        maxScore = myResult.MaxScore,
+                        percentage = ResultDomainRules.ComputePercentage(myResult.TotalScore, myResult.MaxScore),
+                        isPassed = myResult.IsPassed,
+                        publishedAt = myResult.PublishedAt
+                    };
+                }
+            }
+
+            return (
+                examId,
+                examInfo?.Title ?? examId,
+                examInfo?.ThumbnailUrl ?? string.Empty,
+                (int)totalParticipants,
+                leaderboard,
+                myRank);
+        }
+
+        public async Task<object> GetMyRanksOverviewAsync(string userId)
+        {
+            var myResults = await _mongoDb.Results
+                .Find(r => r.UserId == userId)
+                .SortByDescending(r => r.PublishedAt)
+                .ThenByDescending(r => r.CalculatedAt)
+                .ToListAsync();
+
+            int awaitingReleaseCount = myResults.Count(r => r.Status != ResultStatus.Published || r.IsAwaitingAnswerKey);
+            var myPublishedResults = myResults
+                .Where(r => r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
+                .ToList();
+
+            var publishedAll = await _mongoDb.Results
+                .Find(r => r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
+                .SortByDescending(r => r.PublishedAt)
+                .Project(r => new
+                {
+                    r.Id,
+                    r.ExamId,
+                    r.UserId,
+                    r.TotalScore,
+                    r.MaxScore,
+                    r.IsPassed,
+                    r.PublishedAt,
+                    r.CalculatedAt
+                })
+                .ToListAsync();
+
+            var groupedByExam = publishedAll
+                .GroupBy(r => r.ExamId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+            var allExamIds = myPublishedResults.Select(r => r.ExamId)
+                .Concat(groupedByExam.Keys)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var examMap = _displayLookup != null
+                ? await _displayLookup.GetExamsAsync(allExamIds)
+                : new Dictionary<string, LeaderboardExamInfo>(StringComparer.Ordinal);
+
+            static (int Rank, int Total, double Percentile) ComputeRankFromPeers(double score, IReadOnlyCollection<double> peerScores)
+            {
+                int total = peerScores.Count;
+                if (total == 0) return (1, 1, 100.0);
+                int higher = peerScores.Count(s => s > score);
+                int belowOrEqual = peerScores.Count(s => s <= score);
+                return (
+                    higher + 1,
+                    total,
+                    Math.Round((belowOrEqual / (double)total) * 100.0, 2, MidpointRounding.AwayFromZero)
+                );
+            }
+
+            var myRanks = new List<object>(myPublishedResults.Count);
+            foreach (var r in myPublishedResults)
+            {
+                var peers = groupedByExam.TryGetValue(r.ExamId, out var list)
+                    ? list.Select(x => x.TotalScore).ToList()
+                    : new List<double> { r.TotalScore };
+                var (rank, totalStudents, percentile) = ComputeRankFromPeers(r.TotalScore, peers);
+                examMap.TryGetValue(r.ExamId, out var info);
+
+                myRanks.Add(new
+                {
+                    resultId = r.Id,
+                    examId = r.ExamId,
+                    examTitle = info?.Title ?? r.ExamId,
+                    examThumbnailUrl = info?.ThumbnailUrl ?? string.Empty,
+                    courseId = info?.CourseId ?? string.Empty,
+                    totalScore = r.TotalScore,
+                    maxScore = r.MaxScore,
+                    percentage = ResultDomainRules.ComputePercentage(r.TotalScore, r.MaxScore),
+                    isPassed = r.IsPassed,
+                    rank,
+                    totalStudents,
+                    percentile,
+                    publishedAt = r.PublishedAt ?? r.CalculatedAt
+                });
+            }
+
+            var releasedExams = groupedByExam
+                .Select(kvp =>
+                {
+                    var examId = kvp.Key;
+                    var entries = kvp.Value;
+                    var peerScores = entries.Select(e => e.TotalScore).ToList();
+                    var mine = entries.FirstOrDefault(e => e.UserId == userId);
+                    var myStats = mine != null ? ComputeRankFromPeers(mine.TotalScore, peerScores) : ((int Rank, int Total, double Percentile)?)null;
+                    var top = entries.OrderByDescending(e => e.TotalScore).First();
+                    examMap.TryGetValue(examId, out var info);
+
+                    return new
+                    {
+                        examId,
+                        examTitle = info?.Title ?? examId,
+                        examThumbnailUrl = info?.ThumbnailUrl ?? string.Empty,
+                        participantCount = entries.Count,
+                        topScore = top.TotalScore,
+                        maxScore = top.MaxScore,
+                        latestPublishedAt = entries.Max(e => e.PublishedAt ?? e.CalculatedAt),
+                        myResultId = mine?.Id,
+                        myRank = myStats?.Rank,
+                        myTotalStudents = entries.Count,
+                        myPercentile = myStats?.Percentile,
+                        myScore = mine?.TotalScore,
+                        myPercentage = mine != null ? ResultDomainRules.ComputePercentage(mine.TotalScore, mine.MaxScore) : (double?)null,
+                        myIsPassed = mine?.IsPassed
+                    };
+                })
+                .OrderByDescending(x => x.myRank.HasValue)
+                .ThenByDescending(x => x.latestPublishedAt)
+                .Take(50)
+                .ToList();
+
+            return new
+            {
+                myRanks,
+                releasedExams,
+                awaitingReleaseCount
+            };
         }
 
         // ==========================================

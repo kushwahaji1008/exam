@@ -367,6 +367,32 @@ namespace ExamService.Controllers.V1
             return Ok(exams.Select(ExamManagementService.ToExamDto));
         }
 
+        [HttpGet("by-course/{courseId}")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetExamsByCourse(string courseId)
+        {
+            var exams = await _examService.GetExamsByCourseAsync(courseId, GetCurrentUserId(), GetCurrentUserRole());
+            if (!IsStaff())
+                return Ok(exams.Select(ExamAuthorizationHelper.ToStudentSafeExam));
+
+            return Ok(exams.Select(ExamManagementService.ToExamDto));
+        }
+
+        [HttpPost("{examId}/course")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> LinkExamCourse(string examId, [FromBody] LinkExamCourseRequest request)
+        {
+            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
+            if (authError != null) return authError;
+
+            var success = await _examService.SetExamCourseAsync(examId, request?.CourseId);
+            return success
+                ? Ok(new { message = string.IsNullOrWhiteSpace(request?.CourseId) ? "Exam unlinked from course" : "Exam linked to course" })
+                : NotFound(new { message = "Exam not found" });
+        }
+
+        public sealed record LinkExamCourseRequest(string? CourseId);
+
         // ==========================================
         // EXAM-ONLY SECTION CSV & RANDOM AUTO-GENERATION
         // ==========================================

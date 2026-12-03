@@ -26,4 +26,18 @@ namespace ResultService.Services
         Task<bool> CanTeacherManageExamAsync(string teacherUserId, string examId, CancellationToken cancellationToken = default);
         Task<List<string>> GetTeacherManagedExamIdsAsync(string teacherUserId, CancellationToken cancellationToken = default);
     }
+
+    public sealed record LeaderboardUserInfo(string FullName, string? ProfilePicture);
+    public sealed record LeaderboardExamInfo(string ExamId, string Title, string? ThumbnailUrl, string? CourseId);
+
+    public interface IResultDisplayLookup
+    {
+        Task<Dictionary<string, LeaderboardUserInfo>> GetUsersAsync(
+            IEnumerable<string> userIds,
+            CancellationToken cancellationToken = default);
+
+        Task<Dictionary<string, LeaderboardExamInfo>> GetExamsAsync(
+            IEnumerable<string> examIds,
+            CancellationToken cancellationToken = default);
+    }
 }

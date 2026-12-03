@@ -172,6 +172,37 @@ namespace ExamService.Services
             return exam;
         }
 
+        private async Task<List<string>> GetPublishedSeriesExamIdsAsync()
+        {
+            var seriesExamLists = await _mongoDb.ExamSeries
+                .Find(s => s.IsPublished)
+                .Project(s => s.ExamIds)
+                .ToListAsync();
+
+            return seriesExamLists
+                .SelectMany(list => list ?? new List<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+        }
+
+        private FilterDefinition<Exam> BuildStudentLinkedFilter(
+            FilterDefinitionBuilder<Exam> builder,
+            IReadOnlyCollection<string> seriesExamIds)
+        {
+            var hasCourse = builder.And(
+                builder.Ne(e => e.CourseId, null),
+                builder.Ne(e => e.CourseId, string.Empty));
+
+            if (seriesExamIds.Count == 0)
+                return hasCourse;
+
+            return builder.Or(
+                hasCourse,
+                builder.In(e => e.ExamId, seriesExamIds),
+                builder.In(e => e.Id, seriesExamIds));
+        }
+
         public async Task<List<Exam>> GetAllExamsAsync(string? userId, string? role)
         {
             var builder = Builders<Exam>.Filter;
@@ -191,8 +222,43 @@ namespace ExamService.Services
                 return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
             }
 
-            // Student view: published/scheduled/active/completed exams where student is allowed & not blocked
+            // Student view: only published/scheduled/active/completed exams linked to a Course or Published ExamSeries
+            var seriesExamIds = await GetPublishedSeriesExamIdsAsync();
             filter = builder.And(
+                builder.In(e => e.Status, new[] { ExamStatus.Published, ExamStatus.Scheduled, ExamStatus.Active, ExamStatus.Completed }),
+                builder.Not(builder.AnyEq(e => e.BlockedStudents, userId ?? string.Empty)),
+                builder.Or(
+                    builder.Size(e => e.AllowedStudents, 0),
+                    builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)
+                ),
+                BuildStudentLinkedFilter(builder, seriesExamIds)
+            );
+
+            return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
+        }
+
+        public async Task<List<Exam>> GetExamsByCourseAsync(string courseId, string? userId, string? role)
+        {
+            if (string.IsNullOrWhiteSpace(courseId)) return new List<Exam>();
+
+            var builder = Builders<Exam>.Filter;
+            var filter = builder.Eq(e => e.CourseId, courseId.Trim());
+
+            if (role is "Admin" or "SuperAdmin")
+            {
+                return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
+            }
+
+            if (role == "Teacher")
+            {
+                filter &= builder.Or(
+                    builder.Eq(e => e.CreatedBy, userId),
+                    builder.Ne(e => e.Status, ExamStatus.Draft)
+                );
+                return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
+            }
+
+            filter &= builder.And(
                 builder.In(e => e.Status, new[] { ExamStatus.Published, ExamStatus.Scheduled, ExamStatus.Active, ExamStatus.Completed }),
                 builder.Not(builder.AnyEq(e => e.BlockedStudents, userId ?? string.Empty)),
                 builder.Or(
@@ -202,6 +268,37 @@ namespace ExamService.Services
             );
 
             return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
+        }
+
+        public async Task<List<Exam>> GetExamsByIdsAsync(IReadOnlyCollection<string> examIds)
+        {
+            var ids = examIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+            if (ids.Count == 0) return new List<Exam>();
+
+            var builder = Builders<Exam>.Filter;
+            var list = await _mongoDb.Exams
+                .Find(builder.Or(builder.In(e => e.ExamId, ids), builder.In(e => e.Id, ids)))
+                .ToListAsync();
+
+            var order = ids.Select((id, idx) => (id, idx)).ToDictionary(x => x.id, x => x.idx, StringComparer.Ordinal);
+            return list
+                .OrderBy(e => order.TryGetValue(e.ExamId, out var i1) ? i1 : (order.TryGetValue(e.Id, out var i2) ? i2 : int.MaxValue))
+                .ToList();
+        }
+
+        public async Task<bool> SetExamCourseAsync(string examId, string? courseId)
+        {
+            var existing = await GetExamByIdAsync(examId);
+            if (existing == null) return false;
+
+            var cleanCourseId = courseId?.Trim() ?? string.Empty;
+            var update = Builders<Exam>.Update
+                .Set(e => e.CourseId, cleanCourseId)
+                .Set(e => e.UpdatedAt, DateTime.UtcNow);
+            var result = await _mongoDb.Exams.UpdateOneAsync(ExamKeyFilter(examId), update);
+            if (result.MatchedCount > 0)
+                await InvalidateExamCacheAsync(examId, existing);
+            return result.MatchedCount > 0;
         }
 
         public async Task<Exam?> GetExamByIdAsync(string examId)
@@ -1034,12 +1131,14 @@ namespace ExamService.Services
 
             if (role is not ("Teacher" or "Admin" or "SuperAdmin"))
             {
+                var seriesExamIds = await GetPublishedSeriesExamIdsAsync();
                 filter = builder.And(
                     filter,
                     builder.Not(builder.AnyEq(e => e.BlockedStudents, userId ?? string.Empty)),
                     builder.Or(
                         builder.Size(e => e.AllowedStudents, 0),
-                        builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)));
+                        builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)),
+                    BuildStudentLinkedFilter(builder, seriesExamIds));
             }
 
             return await _mongoDb.Exams.Find(filter).SortBy(e => e.ScheduledStartTime).ToListAsync();
@@ -1052,12 +1151,14 @@ namespace ExamService.Services
 
             if (role is not ("Teacher" or "Admin" or "SuperAdmin"))
             {
+                var seriesExamIds = await GetPublishedSeriesExamIdsAsync();
                 filter = builder.And(
                     filter,
                     builder.Not(builder.AnyEq(e => e.BlockedStudents, userId ?? string.Empty)),
                     builder.Or(
                         builder.Size(e => e.AllowedStudents, 0),
-                        builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)));
+                        builder.AnyEq(e => e.AllowedStudents, userId ?? string.Empty)),
+                    BuildStudentLinkedFilter(builder, seriesExamIds));
             }
 
             return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();

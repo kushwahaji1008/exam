@@ -2919,6 +2919,278 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.False(string.IsNullOrEmpty(certJson.GetProperty("verificationCode").GetString()));
     }
 
+    [Fact]
+    public async Task Admin_ManageStudentsAndTeachersOnly_WhileSuperAdminManagesAnything_Work()
+    {
+        var (adminId, adminToken, _) = await SeedAndLoginUserAsync($"adm_scope_{Guid.NewGuid():N}@example.com", UserRole.Admin);
+        var (superId, superToken, _) = await SeedAndLoginUserAsync($"sup_scope_{Guid.NewGuid():N}@example.com", UserRole.SuperAdmin);
+        var (studentId, _, _) = await SeedAndLoginUserAsync($"stu_scope_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var adminClient = _factory.CreateClient();
+        adminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+
+        using var superClient = _factory.CreateClient();
+        superClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", superToken);
+
+        // 1. Admin CANNOT create a new Admin or SuperAdmin user
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PostAsJsonAsync("/api/v1/users", new
+        {
+            email = $"bad_admin_{Guid.NewGuid():N}@example.com",
+            password = "StrongPassword123!",
+            fullName = "Blocked Admin",
+            role = (int)UserRole.Admin,
+            isActive = true,
+            isEmailVerified = true
+        })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PostAsJsonAsync("/api/v1/users", new
+        {
+            email = $"bad_sup_{Guid.NewGuid():N}@example.com",
+            password = "StrongPassword123!",
+            fullName = "Blocked SuperAdmin",
+            role = (int)UserRole.SuperAdmin,
+            isActive = true,
+            isEmailVerified = true
+        })).StatusCode);
+
+        // 2. Admin CAN create a Student & Teacher, but CANNOT promote them to Admin or target SuperAdmin/Admin accounts
+        var createTeacher = await adminClient.PostAsJsonAsync("/api/v1/users", new
+        {
+            email = $"ok_teach_{Guid.NewGuid():N}@example.com",
+            password = "StrongPassword123!",
+            fullName = "Managed Teacher",
+            role = (int)UserRole.Teacher,
+            isActive = true,
+            isEmailVerified = true
+        });
+        createTeacher.EnsureSuccessStatusCode();
+        var managedTeacherId = (await createTeacher.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("userId").GetString()!;
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PutAsJsonAsync($"/api/v1/users/{studentId}", new
+        {
+            fullName = "Try Escalate",
+            role = (int)UserRole.Admin,
+            isActive = true,
+            isEmailVerified = true
+        })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PatchAsync($"/api/v1/users/{studentId}", JsonContent.Create(new { role = (int)UserRole.Admin }))).StatusCode);
+
+        // Admin cannot view/edit/deactivate/lock/delete another Admin or SuperAdmin
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.GetAsync($"/api/v1/users/{adminId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.GetAsync($"/api/v1/users/{superId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PostAsync($"/api/v1/users/{superId}/lock", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.DeleteAsync($"/api/v1/users/{adminId}")).StatusCode);
+
+        // GET /api/v1/users as Admin returns only Student and Teacher roles
+        var adminList = await adminClient.GetFromJsonAsync<JsonElement>($"/api/v1/users?searchQuery={managedTeacherId}");
+        var listItems = adminList.GetProperty("data").EnumerateArray().ToList();
+        Assert.Single(listItems);
+        Assert.DoesNotContain(listItems, u => u.GetProperty("role").GetInt32() is (int)UserRole.Admin or (int)UserRole.SuperAdmin);
+
+        // 3. SuperAdmin CAN create a new Admin user, manage Admin/Teacher/Student, and create custom roles
+        var superCreateAdmin = await superClient.PostAsJsonAsync("/api/v1/users", new
+        {
+            email = $"ok_admin_{Guid.NewGuid():N}@example.com",
+            password = "StrongPassword123!",
+            fullName = "Super Created Admin",
+            role = (int)UserRole.Admin,
+            isActive = true,
+            isEmailVerified = true
+        });
+        superCreateAdmin.EnsureSuccessStatusCode();
+        var newAdminId = (await superCreateAdmin.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("userId").GetString()!;
+
+        // Admin cannot edit or delete SuperAdmin-created Admin
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.GetAsync($"/api/v1/users/{newAdminId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PostAsync($"/api/v1/users/{newAdminId}/deactivate", null)).StatusCode);
+
+        // SuperAdmin CAN manage that Admin and create/delete custom RBAC roles
+        (await superClient.PostAsync($"/api/v1/users/{newAdminId}/deactivate", null)).EnsureSuccessStatusCode();
+        var customRoleResp = await superClient.PostAsJsonAsync("/api/v1/roles", new { name = $"Reviewer_{Guid.NewGuid():N}"[..16], description = "Custom role" });
+        customRoleResp.EnsureSuccessStatusCode();
+        var customRoleId = (await customRoleResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("roleId").GetString()!;
+        (await superClient.DeleteAsync($"/api/v1/roles/{customRoleId}")).EnsureSuccessStatusCode();
+    }
+
+    [Fact]
+    public async Task RankTop15_CourseSeriesSearchAndDrilldown_And_ContactRequests_Work()
+    {
+        var (_, adminToken, _) = await SeedAndLoginUserAsync($"adm_rc_{Guid.NewGuid():N}@example.com", UserRole.Admin);
+        var (_, teacherToken, _) = await SeedAndLoginUserAsync($"tch_rc_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, stu1Token, _) = await SeedAndLoginUserAsync($"st1_rc_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (_, stu2Token, _) = await SeedAndLoginUserAsync($"st2_rc_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var adminClient = _factory.CreateClient();
+        adminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+        using var teacherClient = _factory.CreateClient();
+        teacherClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherToken);
+        using var stu1Client = _factory.CreateClient();
+        stu1Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", stu1Token);
+        using var stu2Client = _factory.CreateClient();
+        stu2Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", stu2Token);
+        using var anonClient = _factory.CreateClient();
+
+        // 1. Create Published Course + Unlinked Standalone Exam + Series-Linked Exam + Search by Name & ID
+        var uniqueCourseTitle = $"Quantum Computing {Guid.NewGuid():N}"[..28];
+        var crsResp = await teacherClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = uniqueCourseTitle,
+            description = "Deep dive course",
+            level = 0,
+            coursePrice = 0m
+        });
+        crsResp.EnsureSuccessStatusCode();
+        var courseId = (await crsResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+        (await teacherClient.PostAsync($"/api/v1/courses/{courseId}/publish", null)).EnsureSuccessStatusCode();
+
+        // Search Course by CourseId AND by Name
+        var crsById = await anonClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses?search={courseId}");
+        Assert.Single(crsById.EnumerateArray());
+        var crsByName = await anonClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses?search={Uri.EscapeDataString(uniqueCourseTitle)}");
+        Assert.Single(crsByName.EnumerateArray());
+
+        var qResp = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "Qubit basic gate?",
+            type = 0,
+            options = new[] { new { id = "x1", text = "Hadamard" }, new { id = "x2", text = "Bubble" } },
+            difficultyId = "easy"
+        });
+        qResp.EnsureSuccessStatusCode();
+        var qId = (await qResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
+
+        var unlinkedResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
+        {
+            title = "Hidden Unlinked Exam",
+            durationMinutes = 20,
+            type = 0,
+            status = 3,
+            questionIds = new[] { qId },
+            defaultMarksPerQuestion = 5.0,
+            passingMarks = 2.0
+        });
+        unlinkedResp.EnsureSuccessStatusCode();
+        var unlinkedExamId = (await unlinkedResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        var linkedExamResp = await teacherClient.PostAsJsonAsync("/api/v1/exams", new
+        {
+            title = "Series Leaderboard Exam",
+            durationMinutes = 20,
+            type = 0,
+            status = 3,
+            questionIds = new[] { qId },
+            defaultMarksPerQuestion = 10.0,
+            passingMarks = 5.0,
+            settings = new { showResultsImmediately = false, enableAutoSubmit = true }
+        });
+        linkedExamResp.EnsureSuccessStatusCode();
+        var linkedExamId = (await linkedExamResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        var uniqueSeriesTitle = $"Elite Mock Series {Guid.NewGuid():N}"[..28];
+        var serResp = await teacherClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = uniqueSeriesTitle,
+            description = "Free series bundle",
+            price = 0m,
+            discountPrice = 0m,
+            isPublished = true,
+            examIds = new[] { linkedExamId }
+        });
+        serResp.EnsureSuccessStatusCode();
+        var seriesId = (await serResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
+
+        // Search ExamSeries by SeriesId & Name + click/open exams inside series
+        var serById = await anonClient.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series?search={seriesId}");
+        Assert.Single(serById.EnumerateArray());
+        var serByName = await anonClient.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series?search={Uri.EscapeDataString(uniqueSeriesTitle)}");
+        Assert.Single(serByName.EnumerateArray());
+
+        var seriesExamsDoc = await stu1Client.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series/{seriesId}/exams");
+        Assert.Equal(linkedExamId, seriesExamsDoc.GetProperty("exams")[0].GetProperty("examId").GetString());
+
+        // Student direct /api/v1/exams excludes unlinked standalone exam and includes linked exam
+        var stuVisibleExams = await stu1Client.GetFromJsonAsync<JsonElement>("/api/v1/exams");
+        var visibleExamIds = stuVisibleExams.EnumerateArray().Select(e => e.GetProperty("examId").GetString()).ToList();
+        Assert.DoesNotContain(unlinkedExamId, visibleExamIds);
+        Assert.Contains(linkedExamId, visibleExamIds);
+
+        // Link unlinked exam to Course and confirm /by-course returns it
+        (await teacherClient.PostAsJsonAsync($"/api/v1/exams/{unlinkedExamId}/course", new { courseId })).EnsureSuccessStatusCode();
+        var courseExams = await stu1Client.GetFromJsonAsync<JsonElement>($"/api/v1/exams/by-course/{courseId}");
+        Assert.Single(courseExams.EnumerateArray());
+        Assert.Equal(unlinkedExamId, courseExams[0].GetProperty("examId").GetString());
+
+        // 2. Both students take linkedExamId -> before result publish, ranks/leaderboard do not leak scores
+        var a1 = (await (await stu1Client.PostAsJsonAsync("/api/v1/attempts", new { examId = linkedExamId })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt").GetProperty("id").GetString()!;
+        (await stu1Client.PostAsJsonAsync($"/api/v1/attempts/{a1}/questions/{qId}/answer", new { selectedOption = "x1" })).EnsureSuccessStatusCode();
+        (await stu1Client.PostAsync($"/api/v1/attempts/{a1}/submit", null)).EnsureSuccessStatusCode();
+
+        var a2 = (await (await stu2Client.PostAsJsonAsync("/api/v1/attempts", new { examId = linkedExamId })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt").GetProperty("id").GetString()!;
+        (await stu2Client.PostAsJsonAsync($"/api/v1/attempts/{a2}/questions/{qId}/answer", new { selectedOption = "x2" })).EnsureSuccessStatusCode();
+        (await stu2Client.PostAsync($"/api/v1/attempts/{a2}/submit", null)).EnsureSuccessStatusCode();
+
+        var myRanksBefore = await stu1Client.GetFromJsonAsync<JsonElement>("/api/v1/queries/my-ranks");
+        Assert.Equal(0, myRanksBefore.GetProperty("myRanks").GetArrayLength());
+        Assert.True(myRanksBefore.GetProperty("awaitingReleaseCount").GetInt32() >= 1);
+
+        // Publish answer key + results -> Student 1 is Rank #1, Student 2 is Rank #2 in Top 15 leaderboard!
+        (await teacherClient.PutAsJsonAsync($"/api/v1/exams/{linkedExamId}/answer-key", new
+        {
+            entries = new[] { new { questionId = qId, correctAnswer = "x1", correctOptions = new[] { "x1" } } },
+            autoEvaluate = true,
+            publishResults = true
+        })).EnsureSuccessStatusCode();
+
+        var myRanksAfter1 = await stu1Client.GetFromJsonAsync<JsonElement>("/api/v1/queries/my-ranks");
+        var stu1RankEntry = myRanksAfter1.GetProperty("myRanks").EnumerateArray().First(r => r.GetProperty("examId").GetString() == linkedExamId);
+        Assert.Equal(1, stu1RankEntry.GetProperty("rank").GetInt32());
+        Assert.Equal(2, stu1RankEntry.GetProperty("totalStudents").GetInt32());
+
+        var leaderboardDoc = await stu2Client.GetFromJsonAsync<JsonElement>($"/api/v1/queries/exams/{linkedExamId}/leaderboard?top=15");
+        var lbRows = leaderboardDoc.GetProperty("leaderboard").EnumerateArray().ToList();
+        Assert.Equal(2, lbRows.Count);
+        Assert.Equal(1, lbRows[0].GetProperty("rank").GetInt32());
+        Assert.Equal(2, lbRows[1].GetProperty("rank").GetInt32());
+        Assert.Equal(2, leaderboardDoc.GetProperty("myRank").GetProperty("rank").GetInt32());
+
+        // 3. Contact Us / Request Course or Exam Series (anonymous + authenticated + Admin workflow)
+        var publicContactResp = await anonClient.PostAsJsonAsync("/api/v1/contact", new
+        {
+            fullName = "Visitor Learner",
+            email = "visitor@example.com",
+            requestType = 1, // RequestCourse
+            requestedItemTitle = "Kubernetes Mastery",
+            subject = "Course request for DevOps",
+            message = "Please add a Kubernetes course with lab quizzes."
+        });
+        Assert.Equal(HttpStatusCode.Created, publicContactResp.StatusCode);
+
+        var studentContactResp = await stu1Client.PostAsJsonAsync("/api/v1/contact", new
+        {
+            fullName = "Student One",
+            email = "st1@example.com",
+            requestType = 2, // RequestExamSeries
+            requestedItemTitle = "GATE 2027 Mock Series",
+            subject = "Need full test series",
+            message = "Please publish a 15-test mock series with section marking."
+        });
+        Assert.Equal(HttpStatusCode.Created, studentContactResp.StatusCode);
+        var ticketId = (await studentContactResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetProperty("id").GetString()!;
+
+        var myTickets = await stu1Client.GetFromJsonAsync<JsonElement>("/api/v1/contact/my");
+        Assert.Single(myTickets.EnumerateArray());
+
+        var adminTickets = await adminClient.GetFromJsonAsync<JsonElement>("/api/v1/contact?type=2");
+        Assert.True(adminTickets.GetProperty("totalRecords").GetInt32() >= 1);
+
+        (await adminClient.PatchAsJsonAsync($"/api/v1/contact/{ticketId}/status", new
+        {
+            status = 2, // Resolved
+            adminNote = "Scheduled for release next week!"
+        })).EnsureSuccessStatusCode();
+    }
+
     private HubConnection BuildHubConnection(string hubPath, string? token) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(_factory.Server.BaseAddress, hubPath), options =>

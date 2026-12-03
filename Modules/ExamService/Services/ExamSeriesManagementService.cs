@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using MongoDB.Bson;
 using MongoDB.Driver;
 using ExamService.Models;
 
@@ -46,11 +48,24 @@ namespace ExamService.Services
             return series;
         }
 
-        public async Task<List<ExamSeries>> GetAllSeriesAsync(bool publishedOnly = false)
+        public async Task<List<ExamSeries>> GetAllSeriesAsync(bool publishedOnly = false, string? search = null)
         {
+            var builder = Builders<ExamSeries>.Filter;
             var filter = publishedOnly
-                ? Builders<ExamSeries>.Filter.Eq(s => s.IsPublished, true)
-                : Builders<ExamSeries>.Filter.Ne(s => s.SeriesId, null);
+                ? builder.Eq(s => s.IsPublished, true)
+                : builder.Ne(s => s.SeriesId, null);
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var escaped = Regex.Escape(search.Trim());
+                var regex = new BsonRegularExpression(escaped, "i");
+                filter &= builder.Or(
+                    builder.Regex(s => s.SeriesId, regex),
+                    builder.Regex(s => s.Id, regex),
+                    builder.Regex(s => s.Title, regex),
+                    builder.Regex(s => s.Description, regex)
+                );
+            }
 
             return await _mongoDb.ExamSeries
                 .Find(filter)

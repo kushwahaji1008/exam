@@ -22,11 +22,26 @@ namespace AuthService.Controllers.V1
 
         private bool CallerIsSuperAdmin() => User.IsInRole("SuperAdmin");
 
-        private async Task<bool> IsRestrictedSuperAdminTargetAsync(string userId)
+        private static bool IsManageableByAdmin(UserRole role) =>
+            role is UserRole.Student or UserRole.Teacher;
+
+        private async Task<bool> IsRestrictedTargetAsync(string userId)
         {
             if (CallerIsSuperAdmin()) return false;
             var targetRole = await _userService.GetUserRoleAsync(userId);
-            return targetRole == UserRole.SuperAdmin;
+            return targetRole.HasValue && !IsManageableByAdmin(targetRole.Value);
+        }
+
+        private static bool ContainsRoleProperty(object? payload)
+        {
+            if (payload is not System.Text.Json.JsonElement el || el.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return false;
+            foreach (var prop in el.EnumerateObject())
+            {
+                if (prop.Name.Equals("role", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
 
         // ==========================================
@@ -36,7 +51,7 @@ namespace AuthService.Controllers.V1
         [HttpGet]
         public async Task<IActionResult> GetAllUsers([FromQuery] UserFilterRequest filter)
         {
-            var users = await _userService.GetAllUsersAsync(filter);
+            var users = await _userService.GetAllUsersAsync(filter, restrictToStudentAndTeacher: !CallerIsSuperAdmin());
             return Ok(users);
         }
 
@@ -44,7 +59,7 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> CreateUser([FromBody] CreateUserAdminRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            if (request.Role == UserRole.SuperAdmin && !CallerIsSuperAdmin()) return Forbid();
+            if (!CallerIsSuperAdmin() && !IsManageableByAdmin(request.Role)) return Forbid();
 
             var (success, message, userId) = await _userService.CreateUserAsync(request);
             if (!success) return BadRequest(new { message });
@@ -57,7 +72,7 @@ namespace AuthService.Controllers.V1
         {
             var user = await _userService.GetUserByIdAsync(userId);
             if (user == null) return NotFound(new { message = "User not found" });
-            if (user.Role == UserRole.SuperAdmin && !CallerIsSuperAdmin()) return Forbid();
+            if (!CallerIsSuperAdmin() && !IsManageableByAdmin(user.Role)) return Forbid();
 
             return Ok(user);
         }
@@ -66,8 +81,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> UpdateUser(string userId, [FromBody] UpdateUserAdminRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            if (request.Role == UserRole.SuperAdmin && !CallerIsSuperAdmin()) return Forbid();
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (!CallerIsSuperAdmin() && !IsManageableByAdmin(request.Role)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
 
             var success = await _userService.UpdateUserAsync(userId, request);
             if (!success) return NotFound(new { message = "User not found or update failed" });
@@ -78,7 +93,8 @@ namespace AuthService.Controllers.V1
         [HttpPatch("{userId}")]
         public async Task<IActionResult> PatchUser(string userId, [FromBody] object request)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (!CallerIsSuperAdmin() && ContainsRoleProperty(request)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.PatchUserAsync(userId, request);
             if (!success) return NotFound(new { message = "User not found, invalid payload, or patch failed" });
 
@@ -88,7 +104,7 @@ namespace AuthService.Controllers.V1
         [HttpDelete("{userId}")]
         public async Task<IActionResult> DeleteUser(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.DeleteUserAsync(userId);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -102,7 +118,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/activate")]
         public async Task<IActionResult> ActivateUser(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.SetUserActiveStatusAsync(userId, isActive: true);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -112,7 +128,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/deactivate")]
         public async Task<IActionResult> DeactivateUser(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.SetUserActiveStatusAsync(userId, isActive: false);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -122,7 +138,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/lock")]
         public async Task<IActionResult> LockUser(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.SetUserLockStatusAsync(userId, isLocked: true);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -132,7 +148,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/unlock")]
         public async Task<IActionResult> UnlockUser(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.SetUserLockStatusAsync(userId, isLocked: false);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -146,7 +162,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/force-password-reset")]
         public async Task<IActionResult> ForcePasswordReset(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.ForcePasswordResetAsync(userId);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -156,7 +172,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/verify-email")]
         public async Task<IActionResult> ManuallyVerifyEmail(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.VerifyUserEmailManuallyAsync(userId);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -166,7 +182,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/reset-mfa")]
         public async Task<IActionResult> ResetMfa(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.ResetUserMfaAsync(userId);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -176,7 +192,7 @@ namespace AuthService.Controllers.V1
         [HttpPost("{userId}/revoke-sessions")]
         public async Task<IActionResult> RevokeUserSessions(string userId)
         {
-            if (await IsRestrictedSuperAdminTargetAsync(userId)) return Forbid();
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.RevokeAllUserSessionsAsync(userId);
             if (!success) return NotFound(new { message = "User not found" });
 
@@ -190,6 +206,7 @@ namespace AuthService.Controllers.V1
         [HttpGet("{userId}/sessions")]
         public async Task<IActionResult> GetUserSessions(string userId)
         {
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var sessions = await _userService.GetUserSessionsAsync(userId);
             if (sessions == null) return NotFound(new { message = "User not found" });
 
@@ -209,6 +226,7 @@ namespace AuthService.Controllers.V1
         [HttpGet("{userId}/activity")]
         public async Task<IActionResult> GetUserActivity(string userId)
         {
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var activities = await _userService.GetUserActivityLogsAsync(userId);
             if (activities == null) return NotFound(new { message = "User not found or no logs available" });
 
@@ -221,6 +239,7 @@ namespace AuthService.Controllers.V1
         [Authorize(Roles = "Admin,SuperAdmin")] // Admin and SuperAdmin only
         public async Task<IActionResult> ApproveUser(string userId)
         {
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.ApproveUserAsync(userId);
 
             if (!success)

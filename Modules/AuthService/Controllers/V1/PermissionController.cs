@@ -63,6 +63,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpDelete("{permissionId}")]
+        [Authorize(Roles = "SuperAdmin")]
         public async Task<IActionResult> DeletePermission(string permissionId)
         {
             var success = await _permissionService.DeletePermissionAsync(permissionId);

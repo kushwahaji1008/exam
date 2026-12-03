@@ -1110,3 +1110,59 @@ public sealed class ProfileAvatarSyncAdapter : IProfileAvatarSyncPort
         return res.MatchedCount > 0;
     }
 }
+
+public sealed class ResultDisplayLookupAdapter : IResultDisplayLookup
+{
+    private readonly AuthService.Services.MongoDbService _authDb;
+    private readonly ExamService.Services.MongoDbService _examDb;
+
+    public ResultDisplayLookupAdapter(
+        AuthService.Services.MongoDbService authDb,
+        ExamService.Services.MongoDbService examDb)
+    {
+        _authDb = authDb;
+        _examDb = examDb;
+    }
+
+    public async Task<Dictionary<string, LeaderboardUserInfo>> GetUsersAsync(
+        IEnumerable<string> userIds,
+        CancellationToken cancellationToken = default)
+    {
+        var ids = userIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        if (ids.Count == 0) return new Dictionary<string, LeaderboardUserInfo>(StringComparer.Ordinal);
+
+        var users = await _authDb.Users
+            .Find(Builders<AuthService.Models.User>.Filter.In(u => u.UserId, ids))
+            .Project(u => new { u.UserId, u.FullName, u.ProfilePicture })
+            .ToListAsync(cancellationToken);
+
+        var map = new Dictionary<string, LeaderboardUserInfo>(StringComparer.Ordinal);
+        foreach (var u in users)
+        {
+            if (!string.IsNullOrWhiteSpace(u.UserId))
+                map[u.UserId] = new LeaderboardUserInfo(u.FullName ?? "Student", u.ProfilePicture);
+        }
+        return map;
+    }
+
+    public async Task<Dictionary<string, LeaderboardExamInfo>> GetExamsAsync(
+        IEnumerable<string> examIds,
+        CancellationToken cancellationToken = default)
+    {
+        var ids = examIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        if (ids.Count == 0) return new Dictionary<string, LeaderboardExamInfo>(StringComparer.Ordinal);
+
+        var exams = await _examDb.Exams
+            .Find(Builders<ExamService.Models.Exam>.Filter.In(e => e.ExamId, ids))
+            .Project(e => new { e.ExamId, e.Title, e.ThumbnailUrl, e.CourseId })
+            .ToListAsync(cancellationToken);
+
+        var map = new Dictionary<string, LeaderboardExamInfo>(StringComparer.Ordinal);
+        foreach (var e in exams)
+        {
+            if (!string.IsNullOrWhiteSpace(e.ExamId))
+                map[e.ExamId] = new LeaderboardExamInfo(e.ExamId, e.Title, e.ThumbnailUrl, e.CourseId);
+        }
+        return map;
+    }
+}

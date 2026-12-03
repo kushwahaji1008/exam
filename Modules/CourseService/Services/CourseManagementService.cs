@@ -67,8 +67,24 @@ namespace CourseService.Services
             return course;
         }
 
-        public async Task<List<Course>> GetAllCoursesAsync() =>
-            await _mongoDb.Courses.Find(_ => true).SortByDescending(c => c.CreatedAt).ToListAsync();
+        public async Task<List<Course>> GetAllCoursesAsync(string? search = null)
+        {
+            var builder = Builders<Course>.Filter;
+            var filter = builder.Empty;
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var escaped = Regex.Escape(search.Trim());
+                var regex = new BsonRegularExpression(escaped, "i");
+                filter = builder.Or(
+                    builder.Regex(c => c.Title, regex),
+                    builder.Regex(c => c.CourseId, regex),
+                    builder.Regex(c => c.Id, regex),
+                    builder.Regex(c => c.Description, regex)
+                );
+            }
+
+            return await _mongoDb.Courses.Find(filter).SortByDescending(c => c.CreatedAt).ToListAsync();
+        }
 
         public async Task<Course?> GetCourseByIdAsync(string courseId) =>
             await _mongoDb.Courses.Find(c => c.CourseId == courseId).FirstOrDefaultAsync();

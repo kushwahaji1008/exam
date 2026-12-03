@@ -44,6 +44,16 @@ namespace ResultService.Controllers
         public async Task<IActionResult> GetExamResults(string examId) =>
             Ok(await _evalService.GetResultsByExamAsync(examId));
 
+        [HttpGet("my-ranks")]
+        public async Task<IActionResult> GetMyRanks()
+        {
+            var userId = GetUserId();
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var overview = await _evalService.GetMyRanksOverviewAsync(userId);
+            return Ok(overview);
+        }
+
         [HttpGet("exams/{examId}/ranking")]
         public async Task<IActionResult> GetExamRanking(string examId)
         {
@@ -52,10 +62,23 @@ namespace ResultService.Controllers
         }
 
         [HttpGet("exams/{examId}/leaderboard")]
-        public async Task<IActionResult> GetExamLeaderboard(string examId)
+        public async Task<IActionResult> GetExamLeaderboard(string examId, [FromQuery] int top = 15)
         {
-            var leaderboard = await _evalService.GetExamLeaderboardAsync(examId, 20, includeUnpublished: IsStaff());
-            return Ok(new { leaderboard });
+            var safeTop = Math.Clamp(top, 1, 50);
+            var data = await _evalService.GetExamLeaderboardWithMyRankAsync(
+                examId,
+                GetUserId(),
+                safeTop,
+                includeUnpublished: IsStaff());
+            return Ok(new
+            {
+                examId = data.ExamId,
+                examTitle = data.ExamTitle,
+                examThumbnailUrl = data.ExamThumbnailUrl,
+                totalParticipants = data.TotalParticipants,
+                leaderboard = data.Leaderboard,
+                myRank = data.MyRank
+            });
         }
 
         [HttpGet("attempts/{attemptId}/result")]

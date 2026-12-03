@@ -1,3 +1,4 @@
+using AuthService.Domain;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using AuthService.Models;
@@ -8,17 +9,21 @@ namespace AuthService.Controllers.V1
     [ApiVersion("1.0")]
     [ApiController]
     [Route("api/v{version:apiVersion}/roles")]
-    [Authorize(Roles = "Admin,SuperAdmin")] // Restrict to admin roles
+    [Authorize(Roles = "Admin,SuperAdmin")]
     public class RoleController : ControllerBase
     {
         private readonly RoleService _roleService;
+        private readonly UserService? _userService;
         private readonly ILogger<RoleController> _logger;
 
-        public RoleController(RoleService roleService, ILogger<RoleController> logger)
+        public RoleController(RoleService roleService, ILogger<RoleController> logger, UserService? userService = null)
         {
             _roleService = roleService;
+            _userService = userService;
             _logger = logger;
         }
+
+        private bool CallerIsSuperAdmin() => User.IsInRole("SuperAdmin");
 
         // ==========================================
         // 1. CORE ROLE CRUD OPERATIONS
@@ -31,10 +36,19 @@ namespace AuthService.Controllers.V1
             return Ok(roles);
         }
 
+        private async Task<bool> IsRestrictedTargetUserAsync(string userId)
+        {
+            if (CallerIsSuperAdmin() || _userService == null) return false;
+            var targetRole = await _userService.GetUserRoleAsync(userId);
+            return targetRole.HasValue && targetRole.Value is not (UserRole.Student or UserRole.Teacher);
+        }
+
         [HttpPost]
         public async Task<IActionResult> CreateRole([FromBody] CreateRoleRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
+                return BadRequest(new { message = "Cannot create custom roles matching reserved built-in system roles." });
 
             var (success, message, roleId) = await _roleService.CreateRoleAsync(request);
             if (!success) return BadRequest(new { message });
@@ -65,7 +79,6 @@ namespace AuthService.Controllers.V1
         [HttpPatch("{roleId}")]
         public async Task<IActionResult> PatchRole(string roleId, [FromBody] object request)
         {
-            // TODO: Implement partial update logic (e.g., using JSON Patch)
             var success = await _roleService.PatchRoleAsync(roleId, request);
             if (!success) return NotFound(new { message = "Role not found or patch failed" });
 
@@ -73,6 +86,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpDelete("{roleId}")]
+        [Authorize(Roles = "SuperAdmin")]
         public async Task<IActionResult> DeleteRole(string roleId)
         {
             var success = await _roleService.DeleteRoleAsync(roleId);
@@ -88,6 +102,13 @@ namespace AuthService.Controllers.V1
         [HttpPost("{roleId}/users/{userId}")]
         public async Task<IActionResult> AssignRoleToUser(string roleId, string userId)
         {
+            if (await IsRestrictedTargetUserAsync(userId)) return Forbid();
+            if (_userService != null)
+            {
+                var role = await _userService.GetUserRoleAsync(userId);
+                if (role == null) return NotFound(new { message = "User not found." });
+            }
+
             var success = await _roleService.AssignRoleToUserAsync(roleId, userId);
             if (!success) return BadRequest(new { message = "Failed to assign role. User or Role may not exist, or assignment already exists." });
 
@@ -97,6 +118,7 @@ namespace AuthService.Controllers.V1
         [HttpDelete("{roleId}/users/{userId}")]
         public async Task<IActionResult> RemoveRoleFromUser(string roleId, string userId)
         {
+            if (await IsRestrictedTargetUserAsync(userId)) return Forbid();
             var success = await _roleService.RemoveRoleFromUserAsync(roleId, userId);
             if (!success) return NotFound(new { message = "Assignment not found or removal failed" });
 
@@ -128,6 +150,7 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpDelete("{roleId}/permissions/{permissionId}")]
+        [Authorize(Roles = "SuperAdmin")]
         public async Task<IActionResult> RemovePermissionFromRole(string roleId, string permissionId)
         {
             var success = await _roleService.RemovePermissionFromRoleAsync(roleId, permissionId);

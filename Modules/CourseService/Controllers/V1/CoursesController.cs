@@ -77,9 +77,9 @@ namespace CourseService.Controllers.V1
         // ==========================================
 
         [HttpGet]
-        public async Task<IActionResult> GetAllCourses()
+        public async Task<IActionResult> GetAllCourses([FromQuery] string? search = null)
         {
-            var courses = await _courseService.GetAllCoursesAsync();
+            var courses = await _courseService.GetAllCoursesAsync(search);
             return Ok(await SanitizeCoursesForViewerAsync(courses));
         }
 

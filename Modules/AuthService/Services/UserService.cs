@@ -28,13 +28,18 @@ namespace AuthService.Services
         // 1. CORE CRUD OPERATIONS
         // ==========================================
 
-        public async Task<object> GetAllUsersAsync(UserFilterRequest filter)
+        public async Task<object> GetAllUsersAsync(UserFilterRequest filter, bool restrictToStudentAndTeacher = false)
         {
             var page = Math.Max(1, filter.Page);
             var pageSize = Math.Clamp(filter.PageSize, 1, 100);
 
             var builder = Builders<User>.Filter;
             var mongoFilter = builder.Eq(u => u.IsDeleted, false);
+
+            if (restrictToStudentAndTeacher)
+            {
+                mongoFilter &= builder.In(u => u.Role, new[] { UserRole.Student, UserRole.Teacher });
+            }
 
             if (!string.IsNullOrWhiteSpace(filter.SearchQuery))
             {
