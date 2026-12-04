@@ -582,4 +582,29 @@ public class UnitTests
         var effective = AttemptDomainRules.ComputeEffectiveDeadlineUtc(startedAfterEnd, 45, 0, 0, pastEnd, 0);
         Assert.Equal(startedAfterEnd.AddMinutes(45), effective);
     }
+
+    [Fact]
+    public void ExamDisplayIdHelper_CompactQuestionAndOptionNumbers_ResolveDeterministically()
+    {
+        Assert.True(ExamDisplayIdHelper.TryResolveQuestionNumber("1", "EXM-708692", out var q1));
+        Assert.Equal(1, q1);
+        Assert.True(ExamDisplayIdHelper.TryResolveQuestionNumber("Q2", "EXM-708692", out var q2));
+        Assert.Equal(2, q2);
+        Assert.True(ExamDisplayIdHelper.TryResolveQuestionNumber("#12", "EXM-708692", out var q12));
+        Assert.Equal(12, q12);
+        Assert.True(ExamDisplayIdHelper.TryResolveQuestionNumber("708692004", "EXM-708692", out var q4));
+        Assert.Equal(4, q4);
+        Assert.False(ExamDisplayIdHelper.TryResolveQuestionNumber("999999004", "EXM-708692", out _));
+
+        Assert.True(ExamDisplayIdHelper.TryResolveOptionNumber("1", "708692001", out var o1));
+        Assert.Equal(1, o1);
+        Assert.True(ExamDisplayIdHelper.TryResolveOptionNumber("02", "708692001", out var o2));
+        Assert.Equal(2, o2);
+        Assert.True(ExamDisplayIdHelper.TryResolveOptionNumber("OPT3", "708692001", out var o3));
+        Assert.Equal(3, o3);
+        Assert.True(ExamDisplayIdHelper.TryResolveOptionNumber("B", "708692001", out var oB));
+        Assert.Equal(2, oB);
+        Assert.True(ExamDisplayIdHelper.TryResolveOptionNumber("70869200104", "708692001", out var oFull));
+        Assert.Equal(4, oFull);
+    }
 }

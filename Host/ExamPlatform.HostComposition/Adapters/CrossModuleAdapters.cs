@@ -948,6 +948,58 @@ public sealed class CourseEnrollmentLookupAdapter : ICourseEnrollmentLookup
         _enrollmentManager.GetEnrolledCourseIdsAsync(userId);
 }
 
+public sealed class CoursePracticeQuestionAdapter : ICoursePracticeQuestionPort
+{
+    private readonly QuestionService _questionService;
+
+    public CoursePracticeQuestionAdapter(QuestionService questionService)
+    {
+        _questionService = questionService;
+    }
+
+    public async Task<PracticeBankCatalogDto> GetPracticeBankCatalogAsync(CancellationToken ct = default)
+    {
+        var (subjects, topics, subCounts, topCounts, total) =
+            await _questionService.GetPracticeBankMetadataAsync(ct);
+
+        var subjectList = subjects
+            .Select(s => new PracticeSubjectInfo(s.Id, s.Name, s.CategoryId, subCounts.GetValueOrDefault(s.Id)))
+            .Where(s => s.QuestionCount > 0)
+            .OrderBy(s => s.Name)
+            .ToList();
+
+        var topicList = topics
+            .Select(t => new PracticeTopicInfo(t.Id, t.Name, t.SubjectId, topCounts.GetValueOrDefault(t.Id)))
+            .Where(t => t.QuestionCount > 0)
+            .OrderBy(t => t.Name)
+            .ToList();
+
+        return new PracticeBankCatalogDto(total, subjectList, topicList);
+    }
+
+    public async Task<List<PracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+        string? subjectId,
+        string? topicId,
+        string? difficultyId,
+        int count,
+        CancellationToken ct = default)
+    {
+        var selected = await _questionService.SelectPracticeQuestionsWithAnswersAsync(
+            subjectId, topicId, difficultyId, count, ct);
+
+        return selected.Select(q => new PracticeSourceQuestion(
+            q.Id,
+            q.QuestionText,
+            q.Type.ToString(),
+            q.Options.Select(o => new PracticeOptionSource(o.Id, o.Text)).ToList(),
+            q.CodeSnippet,
+            q.ImageUrl,
+            q.CorrectAnswer,
+            q.CorrectOptions ?? new List<string>(),
+            q.Explanation)).ToList();
+    }
+}
+
 public sealed class VideoCoursePaymentAdapter : IVideoCoursePaymentHandler
 {
     private readonly WalletManager _walletManager;
@@ -1225,5 +1277,325 @@ public sealed class ResultDisplayLookupAdapter : IResultDisplayLookup
                 map[e.ExamId] = new LeaderboardExamInfo(e.ExamId, e.Title, e.ThumbnailUrl, e.CourseId);
         }
         return map;
+    }
+}
+
+public sealed class StaffResultsOverviewAdapter : IStaffResultsOverviewPort
+{
+    private readonly ExamService.Services.MongoDbService _examDb;
+    private readonly ExamAttemptService.Services.MongoDbService _attemptDb;
+    private readonly ResultService.Services.MongoDbService _resultDb;
+    private readonly AuthService.Services.MongoDbService _authDb;
+
+    public StaffResultsOverviewAdapter(
+        ExamService.Services.MongoDbService examDb,
+        ExamAttemptService.Services.MongoDbService attemptDb,
+        ResultService.Services.MongoDbService resultDb,
+        AuthService.Services.MongoDbService authDb)
+    {
+        _examDb = examDb;
+        _attemptDb = attemptDb;
+        _resultDb = resultDb;
+        _authDb = authDb;
+    }
+
+    public async Task<List<StaffExamResultSummaryDto>> GetStaffExamResultSummariesAsync(
+        string callerUserId,
+        bool isAdmin,
+        CancellationToken cancellationToken = default)
+    {
+        var examFilter = isAdmin
+            ? Builders<Exam>.Filter.Empty
+            : Builders<Exam>.Filter.Eq(e => e.CreatedBy, callerUserId);
+
+        var exams = await _examDb.Exams
+            .Find(examFilter)
+            .SortByDescending(e => e.CreatedAt)
+            .ToListAsync(cancellationToken);
+
+        if (exams.Count == 0)
+            return new List<StaffExamResultSummaryDto>();
+
+        var examIds = exams
+            .Select(e => e.ExamId)
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var attempts = await _attemptDb.ExamAttempts
+            .Find(Builders<ExamAttempt>.Filter.In(a => a.ExamId, examIds))
+            .ToListAsync(cancellationToken);
+
+        var results = await _resultDb.Results
+            .Find(Builders<ExamResult>.Filter.In(r => r.ExamId, examIds))
+            .ToListAsync(cancellationToken);
+
+        var attemptsByExam = attempts.GroupBy(a => a.ExamId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var resultsByExam = results.GroupBy(r => r.ExamId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+        return exams
+            .Select(exam => BuildSummary(
+                exam,
+                attemptsByExam.GetValueOrDefault(exam.ExamId) ?? new List<ExamAttempt>(),
+                resultsByExam.GetValueOrDefault(exam.ExamId) ?? new List<ExamResult>()))
+            .OrderByDescending(s => s.LatestAttemptAt ?? s.CreatedAt)
+            .ThenByDescending(s => s.CreatedAt)
+            .ToList();
+    }
+
+    public async Task<bool> CanTeacherAccessExamAsync(
+        string examId,
+        string callerUserId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(examId) || string.IsNullOrWhiteSpace(callerUserId))
+            return false;
+
+        var exam = await _examDb.Exams
+            .Find(e => e.ExamId == examId || e.Id == examId)
+            .Project(e => new { e.CreatedBy })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return exam != null && string.Equals(exam.CreatedBy, callerUserId, StringComparison.Ordinal);
+    }
+
+    public async Task<StaffExamSubmissionsResponseDto?> GetExamStudentSubmissionsAsync(
+        string examId,
+        CancellationToken cancellationToken = default)
+    {
+        var exam = await _examDb.Exams
+            .Find(e => e.ExamId == examId || e.Id == examId)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (exam == null)
+            return null;
+
+        var attempts = await _attemptDb.ExamAttempts
+            .Find(a => a.ExamId == exam.ExamId || a.ExamId == exam.Id)
+            .SortByDescending(a => a.SubmittedAt)
+            .ThenByDescending(a => a.StartedAt)
+            .ToListAsync(cancellationToken);
+
+        var results = await _resultDb.Results
+            .Find(r => r.ExamId == exam.ExamId || r.ExamId == exam.Id)
+            .ToListAsync(cancellationToken);
+
+        var resultByAttemptId = results
+            .GroupBy(r => r.AttemptId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+        var resultIds = results.Select(r => r.Id).Where(id => !string.IsNullOrWhiteSpace(id)).ToList();
+        var certByResultId = resultIds.Count == 0
+            ? new Dictionary<string, Certificate>(StringComparer.Ordinal)
+            : (await _resultDb.Certificates
+                    .Find(Builders<Certificate>.Filter.In(c => c.ResultId, resultIds))
+                    .ToListAsync(cancellationToken))
+                .GroupBy(c => c.ResultId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+        var userIds = attempts.Select(a => a.StudentId)
+            .Concat(results.Select(r => r.UserId))
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var userMap = userIds.Count == 0
+            ? new Dictionary<string, (string FullName, string Email, string? ProfilePicture)>(StringComparer.Ordinal)
+            : (await _authDb.Users
+                    .Find(Builders<AuthService.Models.User>.Filter.In(u => u.UserId, userIds))
+                    .Project(u => new { u.UserId, u.FullName, u.Email, u.ProfilePicture })
+                    .ToListAsync(cancellationToken))
+                .Where(u => !string.IsNullOrWhiteSpace(u.UserId))
+                .GroupBy(u => u.UserId, StringComparer.Ordinal)
+                .ToDictionary(
+                    g => g.Key,
+                    g => (
+                        FullName: g.First().FullName ?? "Student",
+                        Email: g.First().Email ?? string.Empty,
+                        ProfilePicture: g.First().ProfilePicture),
+                    StringComparer.Ordinal);
+
+        var attemptIds = attempts.Select(a => a.Id).Where(id => !string.IsNullOrWhiteSpace(id)).ToList();
+        var responseCountByAttemptId = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (attemptIds.Count > 0)
+        {
+            var responses = await _attemptDb.AttemptResponses
+                .Find(Builders<AttemptResponse>.Filter.In(r => r.AttemptId, attemptIds))
+                .Project(r => new { r.AttemptId, r.SelectedOption, r.SelectedOptions, r.TextAnswer, r.CodeAnswer })
+                .ToListAsync(cancellationToken);
+
+            foreach (var grp in responses.GroupBy(r => r.AttemptId, StringComparer.Ordinal))
+            {
+                responseCountByAttemptId[grp.Key] = grp.Count(r =>
+                    !string.IsNullOrWhiteSpace(r.SelectedOption) ||
+                    (r.SelectedOptions != null && r.SelectedOptions.Count > 0) ||
+                    !string.IsNullOrWhiteSpace(r.TextAnswer) ||
+                    !string.IsNullOrWhiteSpace(r.CodeAnswer));
+            }
+        }
+
+        // Rank evaluated results by TotalScore descending
+        var rankedResults = results
+            .Where(r => !r.IsAwaitingAnswerKey && r.Status != ResultStatus.PendingCalculation)
+            .OrderByDescending(r => r.TotalScore)
+            .ThenBy(r => r.CalculatedAt ?? DateTime.MaxValue)
+            .ToList();
+        var rankByResultId = new Dictionary<string, int>(StringComparer.Ordinal);
+        int currentRank = 1;
+        for (int i = 0; i < rankedResults.Count; i++)
+        {
+            if (i > 0 && rankedResults[i].TotalScore < rankedResults[i - 1].TotalScore)
+                currentRank = i + 1;
+            rankByResultId[rankedResults[i].Id] = currentRank;
+        }
+
+        int examQuestionCount = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+            exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+            exam.QuestionIds).Count;
+
+        var submissions = new List<StaffExamStudentSubmissionDto>(attempts.Count);
+        var seenResultIds = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var attempt in attempts)
+        {
+            resultByAttemptId.TryGetValue(attempt.Id, out var res);
+            if (res != null) seenResultIds.Add(res.Id);
+
+            Certificate? cert = res != null && certByResultId.TryGetValue(res.Id, out var c) ? c : null;
+            userMap.TryGetValue(attempt.StudentId, out var uInfo);
+
+            int answered = responseCountByAttemptId.TryGetValue(attempt.Id, out var respCount) && respCount > 0
+                ? respCount
+                : attempt.Answers.Count(a =>
+                    !string.IsNullOrWhiteSpace(a.SelectedOption) ||
+                    (a.SelectedOptions != null && a.SelectedOptions.Count > 0) ||
+                    !string.IsNullOrWhiteSpace(a.TextAnswer) ||
+                    !string.IsNullOrWhiteSpace(a.CodeAnswer));
+
+            int qTotal = attempt.AllowedQuestionIds.Count > 0 ? attempt.AllowedQuestionIds.Count : examQuestionCount;
+
+            submissions.Add(new StaffExamStudentSubmissionDto
+            {
+                AttemptId = attempt.Id,
+                ExamId = exam.ExamId,
+                UserId = attempt.StudentId,
+                StudentName = !string.IsNullOrWhiteSpace(uInfo.FullName)
+                    ? uInfo.FullName
+                    : (!string.IsNullOrWhiteSpace(attempt.StudentName) ? attempt.StudentName : attempt.StudentId),
+                StudentEmail = uInfo.Email ?? string.Empty,
+                ProfilePicture = uInfo.ProfilePicture,
+                AttemptStatus = attempt.Status.ToString(),
+                AttemptStartedAt = attempt.StartedAt,
+                AttemptSubmittedAt = attempt.SubmittedAt ?? attempt.ActualEndTime,
+                TimeSpentMinutes = attempt.TimeSpentMinutes,
+                TotalQuestions = qTotal,
+                AnsweredCount = answered,
+                ResultId = res?.Id,
+                ResultStatus = res?.Status,
+                IsAwaitingAnswerKey = res?.IsAwaitingAnswerKey ?? false,
+                TotalScore = res?.TotalScore ?? attempt.Score,
+                MaxScore = res?.MaxScore ?? exam.TotalMarks,
+                PassingScore = res?.PassingScore ?? exam.PassingMarks,
+                Percentage = res?.Percentage ?? attempt.Percentage,
+                IsPassed = res?.IsPassed,
+                Rank = res != null && rankByResultId.TryGetValue(res.Id, out var rVal) ? rVal : null,
+                CalculatedAt = res?.CalculatedAt,
+                PublishedAt = res?.PublishedAt,
+                CertificateId = cert?.Id,
+                CertificateVerificationCode = cert?.VerificationCode
+            });
+        }
+
+        // Edge case: include any orphan ExamResult records if attempt was purged
+        foreach (var res in results.Where(r => !seenResultIds.Contains(r.Id)))
+        {
+            certByResultId.TryGetValue(res.Id, out var cert);
+            userMap.TryGetValue(res.UserId, out var uInfo);
+            submissions.Add(new StaffExamStudentSubmissionDto
+            {
+                AttemptId = res.AttemptId,
+                ExamId = exam.ExamId,
+                UserId = res.UserId,
+                StudentName = !string.IsNullOrWhiteSpace(uInfo.FullName) ? uInfo.FullName : res.UserId,
+                StudentEmail = uInfo.Email ?? string.Empty,
+                ProfilePicture = uInfo.ProfilePicture,
+                AttemptStatus = "Evaluated",
+                AttemptStartedAt = res.CalculatedAt ?? exam.CreatedAt,
+                AttemptSubmittedAt = res.CalculatedAt,
+                TimeSpentMinutes = 0,
+                TotalQuestions = res.Breakdown.Count > 0 ? res.Breakdown.Count : examQuestionCount,
+                AnsweredCount = res.Breakdown.Count(b => b.Attempted),
+                ResultId = res.Id,
+                ResultStatus = res.Status,
+                IsAwaitingAnswerKey = res.IsAwaitingAnswerKey,
+                TotalScore = res.TotalScore,
+                MaxScore = res.MaxScore,
+                PassingScore = res.PassingScore,
+                Percentage = res.Percentage,
+                IsPassed = res.IsPassed,
+                Rank = rankByResultId.TryGetValue(res.Id, out var rVal) ? rVal : null,
+                CalculatedAt = res.CalculatedAt,
+                PublishedAt = res.PublishedAt,
+                CertificateId = cert?.Id,
+                CertificateVerificationCode = cert?.VerificationCode
+            });
+        }
+
+        var orderedSubmissions = submissions
+            .OrderBy(s => s.Rank ?? int.MaxValue)
+            .ThenByDescending(s => s.AttemptSubmittedAt ?? s.AttemptStartedAt)
+            .ToList();
+
+        return new StaffExamSubmissionsResponseDto
+        {
+            Exam = BuildSummary(exam, attempts, results),
+            Submissions = orderedSubmissions
+        };
+    }
+
+    private static StaffExamResultSummaryDto BuildSummary(
+        Exam exam,
+        List<ExamAttempt> attempts,
+        List<ExamResult> results)
+    {
+        int totalQuestions = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+            exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+            exam.QuestionIds).Count;
+
+        var evaluated = results.Where(r => !r.IsAwaitingAnswerKey && r.Status != ResultStatus.PendingCalculation).ToList();
+        int completedCount = attempts.Count(a => a.Status is AttemptStatus.Submitted or AttemptStatus.Evaluated or AttemptStatus.Expired);
+        int inProgressCount = attempts.Count(a => a.Status is AttemptStatus.NotStarted or AttemptStatus.InProgress or AttemptStatus.Paused or AttemptStatus.Submitting);
+        int awaitingEvalCount = Math.Max(
+            results.Count(r => r.IsAwaitingAnswerKey || r.Status is ResultStatus.PendingCalculation or ResultStatus.AwaitingManualGrading),
+            attempts.Count(a => a.Status == AttemptStatus.Submitted && results.All(r => r.AttemptId != a.Id)));
+
+        return new StaffExamResultSummaryDto
+        {
+            ExamId = exam.ExamId,
+            Title = exam.Title,
+            CourseId = exam.CourseId,
+            ThumbnailUrl = exam.ThumbnailUrl,
+            Status = exam.Status.ToString(),
+            CreatedBy = exam.CreatedBy,
+            CreatedAt = exam.CreatedAt,
+            ScheduledStartTime = exam.ScheduledStartTime,
+            HasAnswerKey = exam.AnswerKey.Count > 0,
+            AnswerKeyCount = exam.AnswerKey.Count,
+            TotalQuestions = totalQuestions,
+            TotalMarks = exam.TotalMarks,
+            PassingMarks = exam.PassingMarks,
+            TotalAttempts = attempts.Count,
+            CompletedAttempts = completedCount,
+            InProgressAttempts = inProgressCount,
+            EvaluatedCount = evaluated.Count,
+            AwaitingEvaluationCount = awaitingEvalCount,
+            PublishedCount = results.Count(r => r.Status == ResultStatus.Published),
+            PassedCount = evaluated.Count(r => r.IsPassed),
+            AveragePercentage = evaluated.Count > 0 ? Math.Round(evaluated.Average(r => r.Percentage), 2) : 0,
+            HighestScore = evaluated.Count > 0 ? evaluated.Max(r => r.TotalScore) : 0,
+            LatestAttemptAt = attempts.Count > 0 ? attempts.Max(a => a.SubmittedAt ?? a.StartedAt) : null
+        };
     }
 }

@@ -88,4 +88,81 @@ public static class ExamDisplayIdHelper
         }
         return map;
     }
+
+    public static bool TryResolveQuestionNumber(string? rawToken, string? examId, out int oneBasedIndex)
+    {
+        oneBasedIndex = 0;
+        if (string.IsNullOrWhiteSpace(rawToken)) return false;
+
+        var trimmed = rawToken.Trim().TrimStart('#');
+        if (trimmed.StartsWith("Q", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed[1..].Trim();
+
+        if (!trimmed.All(char.IsAsciiDigit) || trimmed.Length == 0)
+            return false;
+
+        if (trimmed.Length == 9)
+        {
+            var prefix = ExtractExamNumericPrefix6(examId);
+            if (trimmed.StartsWith(prefix, StringComparison.Ordinal) &&
+                int.TryParse(trimmed[6..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int suffixIdx) &&
+                suffixIdx >= 1)
+            {
+                oneBasedIndex = suffixIdx;
+                return true;
+            }
+        }
+
+        if (trimmed.Length <= 3 &&
+            int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int shortIdx) &&
+            shortIdx >= 1)
+        {
+            oneBasedIndex = shortIdx;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool TryResolveOptionNumber(string? rawToken, string? questionDisplayId, out int oneBasedOptionIndex)
+    {
+        oneBasedOptionIndex = 0;
+        if (string.IsNullOrWhiteSpace(rawToken)) return false;
+
+        var trimmed = rawToken.Trim().TrimStart('#');
+        if (trimmed.StartsWith("OPTION", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed[6..].Trim();
+        else if (trimmed.StartsWith("OPT", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed[3..].Trim();
+
+        if (trimmed.Length == 1 && char.IsAsciiLetter(trimmed[0]))
+        {
+            oneBasedOptionIndex = char.ToUpperInvariant(trimmed[0]) - 'A' + 1;
+            return oneBasedOptionIndex >= 1;
+        }
+
+        if (!trimmed.All(char.IsAsciiDigit) || trimmed.Length == 0)
+            return false;
+
+        if (trimmed.Length == 11 && !string.IsNullOrWhiteSpace(questionDisplayId))
+        {
+            if (trimmed.StartsWith(questionDisplayId, StringComparison.Ordinal) &&
+                int.TryParse(trimmed[9..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int suffixOpt) &&
+                suffixOpt >= 1)
+            {
+                oneBasedOptionIndex = suffixOpt;
+                return true;
+            }
+        }
+
+        if (trimmed.Length <= 2 &&
+            int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int shortOpt) &&
+            shortOpt >= 1)
+        {
+            oneBasedOptionIndex = shortOpt;
+            return true;
+        }
+
+        return false;
+    }
 }

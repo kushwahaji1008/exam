@@ -42,8 +42,17 @@ namespace CourseService.Services
             await MongoIndexHelper.EnsureIndexAsync(Courses, new CreateIndexModel<Course>(
                 Builders<Course>.IndexKeys.Ascending(c => c.InstructorIds),
                 new CreateIndexOptions { Name = "idx_courses_instructorIds" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(PracticeTestSessions, new CreateIndexModel<CoursePracticeTestSession>(
+                Builders<CoursePracticeTestSession>.IndexKeys
+                    .Ascending(s => s.CourseId)
+                    .Ascending(s => s.UserId)
+                    .Descending(s => s.StartedAtUtc),
+                new CreateIndexOptions { Name = "idx_practice_course_user_started" }), _logger, cancellationToken);
         }
 
         public IMongoCollection<Course> Courses => _database.GetCollection<Course>("courses");
+        public IMongoCollection<CoursePracticeTestSession> PracticeTestSessions =>
+            _database.GetCollection<CoursePracticeTestSession>("course_practice_tests");
     }
 }

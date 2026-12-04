@@ -20,13 +20,47 @@ namespace CourseService.Services
         bool IsLocalPlatformMedia(string rawUrl);
     }
 
+    public sealed record PracticeSubjectInfo(string Id, string Name, string CategoryId, int QuestionCount);
+    public sealed record PracticeTopicInfo(string Id, string Name, string SubjectId, int QuestionCount);
+    public sealed record PracticeOptionSource(string Id, string Text);
+    public sealed record PracticeSourceQuestion(
+        string Id,
+        string QuestionText,
+        string Type,
+        List<PracticeOptionSource> Options,
+        string? CodeSnippet,
+        string? ImageUrl,
+        string? CorrectAnswer,
+        List<string> CorrectOptions,
+        string? Explanation);
+
+    public sealed record PracticeBankCatalogDto(
+        int TotalAvailableQuestions,
+        List<PracticeSubjectInfo> Subjects,
+        List<PracticeTopicInfo> Topics);
+
+    public interface ICoursePracticeQuestionPort
+    {
+        Task<PracticeBankCatalogDto> GetPracticeBankCatalogAsync(CancellationToken ct = default);
+        Task<List<PracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+            string? subjectId,
+            string? topicId,
+            string? difficultyId,
+            int count,
+            CancellationToken ct = default);
+    }
+
     public class CourseManagementService
     {
         private readonly MongoDbService _mongoDb;
+        private readonly ICoursePracticeQuestionPort? _practicePort;
 
-        public CourseManagementService(MongoDbService mongoDb)
+        public CourseManagementService(
+            MongoDbService mongoDb,
+            ICoursePracticeQuestionPort? practicePort = null)
         {
             _mongoDb = mongoDb;
+            _practicePort = practicePort;
         }
 
         // ==========================================
@@ -517,5 +551,234 @@ namespace CourseService.Services
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
             return result.ModifiedCount > 0;
         }
+
+        // ==========================================
+        // STUDENT PRACTICE TESTS (Auto-generated Topic / Subject-wise)
+        // ==========================================
+        public Task<PracticeBankCatalogDto> GetPracticeBankCatalogAsync(CancellationToken ct = default) =>
+            _practicePort != null
+                ? _practicePort.GetPracticeBankCatalogAsync(ct)
+                : Task.FromResult(new PracticeBankCatalogDto(0, new List<PracticeSubjectInfo>(), new List<PracticeTopicInfo>()));
+
+        public async Task<(bool Success, string Message, object? Session)> StartCoursePracticeTestAsync(
+            string courseId,
+            string userId,
+            StartCoursePracticeRequest request,
+            CancellationToken ct = default)
+        {
+            if (_practicePort == null)
+                return (false, "Practice Question Bank is not configured.", null);
+
+            int safeCount = Math.Clamp(request.QuestionCount > 0 ? request.QuestionCount : 10, 1, 50);
+            var catalog = await _practicePort.GetPracticeBankCatalogAsync(ct);
+            var selected = await _practicePort.SelectPracticeQuestionsAsync(
+                request.SubjectId,
+                request.TopicId,
+                request.DifficultyId,
+                safeCount,
+                ct);
+
+            if (selected.Count == 0)
+                return (false, "No practice questions with uploaded correct options match the selected Subject/Topic yet.", null);
+
+            var subName = !string.IsNullOrWhiteSpace(request.SubjectId)
+                ? catalog.Subjects.FirstOrDefault(s => s.Id == request.SubjectId)?.Name
+                : null;
+            var topName = !string.IsNullOrWhiteSpace(request.TopicId)
+                ? catalog.Topics.FirstOrDefault(t => t.Id == request.TopicId)?.Name
+                : null;
+
+            var session = new CoursePracticeTestSession
+            {
+                CourseId = courseId,
+                UserId = userId,
+                SubjectId = string.IsNullOrWhiteSpace(request.SubjectId) ? null : request.SubjectId.Trim(),
+                SubjectName = subName,
+                TopicId = string.IsNullOrWhiteSpace(request.TopicId) ? null : request.TopicId.Trim(),
+                TopicName = topName,
+                DifficultyId = string.IsNullOrWhiteSpace(request.DifficultyId) ? null : request.DifficultyId.Trim(),
+                Status = "InProgress",
+                TotalQuestions = selected.Count,
+                MaxScore = selected.Count,
+                StartedAtUtc = DateTime.UtcNow,
+                Items = selected.Select((q, qIdx) => new CoursePracticeQuestionItem
+                {
+                    QuestionId = q.Id,
+                    QuestionNo = qIdx + 1,
+                    QuestionText = q.QuestionText,
+                    Type = q.Type,
+                    Options = q.Options.Select((o, oIdx) => new CoursePracticeOptionItem
+                    {
+                        Id = o.Id,
+                        OptionNo = oIdx + 1,
+                        Text = o.Text
+                    }).ToList(),
+                    CodeSnippet = q.CodeSnippet,
+                    ImageUrl = q.ImageUrl,
+                    CorrectAnswer = q.CorrectAnswer,
+                    CorrectOptions = q.CorrectOptions ?? new List<string>(),
+                    Explanation = q.Explanation
+                }).ToList()
+            };
+
+            await _mongoDb.PracticeTestSessions.InsertOneAsync(session, cancellationToken: ct);
+            return (true, "Practice test generated.", ToPracticeSessionView(session, includeAnswers: false));
+        }
+
+        public async Task<object?> GetCoursePracticeSessionAsync(
+            string courseId,
+            string sessionId,
+            string userId,
+            CancellationToken ct = default)
+        {
+            var session = await _mongoDb.PracticeTestSessions
+                .Find(s => s.CourseId == courseId && (s.SessionId == sessionId || s.Id == sessionId) && s.UserId == userId)
+                .FirstOrDefaultAsync(ct);
+
+            if (session == null) return null;
+            return ToPracticeSessionView(session, includeAnswers: session.Status == "Completed");
+        }
+
+        public async Task<(bool Found, bool Forbidden, object? GradedSession)> SubmitCoursePracticeTestAsync(
+            string courseId,
+            string sessionId,
+            string userId,
+            SubmitCoursePracticeRequest request,
+            CancellationToken ct = default)
+        {
+            var session = await _mongoDb.PracticeTestSessions
+                .Find(s => s.CourseId == courseId && (s.SessionId == sessionId || s.Id == sessionId))
+                .FirstOrDefaultAsync(ct);
+
+            if (session == null) return (false, false, null);
+            if (!string.Equals(session.UserId, userId, StringComparison.Ordinal)) return (true, true, null);
+
+            if (session.Status == "Completed")
+                return (true, false, ToPracticeSessionView(session, includeAnswers: true));
+
+            var answerByQ = (request.Answers ?? new List<SubmitCoursePracticeAnswerItem>())
+                .Where(a => !string.IsNullOrWhiteSpace(a.QuestionId))
+                .GroupBy(a => a.QuestionId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+            int correct = 0;
+            foreach (var item in session.Items)
+            {
+                answerByQ.TryGetValue(item.QuestionId, out var sub);
+                item.SelectedOption = string.IsNullOrWhiteSpace(sub?.SelectedOption) ? null : sub.SelectedOption.Trim();
+                item.SelectedOptions = (sub?.SelectedOptions ?? new List<string>())
+                    .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Select(x => x.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                item.TextAnswer = string.IsNullOrWhiteSpace(sub?.TextAnswer) ? null : sub.TextAnswer.Trim();
+
+                bool isRight = false;
+                if (item.Type.Equals("MultipleCorrect", StringComparison.OrdinalIgnoreCase))
+                {
+                    var expected = (item.CorrectOptions ?? new List<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var actual = item.SelectedOptions.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    isRight = expected.Count > 0 && expected.SetEquals(actual);
+                }
+                else if (item.Type.Equals("FillInTheBlanks", StringComparison.OrdinalIgnoreCase))
+                {
+                    var actualText = (item.TextAnswer ?? item.SelectedOption ?? string.Empty).Trim();
+                    isRight = !string.IsNullOrWhiteSpace(item.CorrectAnswer) &&
+                              string.Equals(actualText, item.CorrectAnswer.Trim(), StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    var actualOpt = (item.SelectedOption
+                        ?? (item.SelectedOptions ?? Enumerable.Empty<string>()).FirstOrDefault()
+                        ?? item.TextAnswer
+                        ?? string.Empty).Trim();
+                    var expectedSingle = !string.IsNullOrWhiteSpace(item.CorrectAnswer)
+                        ? item.CorrectAnswer.Trim()
+                        : (item.CorrectOptions ?? Enumerable.Empty<string>()).FirstOrDefault()?.Trim() ?? string.Empty;
+                    isRight = !string.IsNullOrEmpty(expectedSingle) &&
+                              string.Equals(actualOpt, expectedSingle, StringComparison.OrdinalIgnoreCase);
+                }
+
+                item.IsCorrect = isRight;
+                if (isRight) correct++;
+            }
+
+            session.CorrectCount = correct;
+            session.Score = correct;
+            session.MaxScore = session.Items.Count;
+            session.Percentage = session.MaxScore > 0
+                ? Math.Round(correct * 100.0 / session.MaxScore, 2)
+                : 0;
+            session.Status = "Completed";
+            session.SubmittedAtUtc = DateTime.UtcNow;
+
+            await _mongoDb.PracticeTestSessions.ReplaceOneAsync(s => s.Id == session.Id, session, cancellationToken: ct);
+            return (true, false, ToPracticeSessionView(session, includeAnswers: true));
+        }
+
+        public async Task<List<object>> GetUserCoursePracticeHistoryAsync(
+            string courseId,
+            string userId,
+            CancellationToken ct = default)
+        {
+            var list = await _mongoDb.PracticeTestSessions
+                .Find(s => s.CourseId == courseId && s.UserId == userId)
+                .SortByDescending(s => s.StartedAtUtc)
+                .Limit(25)
+                .ToListAsync(ct);
+
+            return list.Select(s => (object)new
+            {
+                id = s.Id,
+                sessionId = s.SessionId,
+                courseId = s.CourseId,
+                subjectName = s.SubjectName ?? "All Subjects",
+                topicName = s.TopicName ?? "All Topics",
+                difficultyId = s.DifficultyId ?? "Mixed",
+                status = s.Status,
+                totalQuestions = s.TotalQuestions,
+                score = s.Score,
+                maxScore = s.MaxScore,
+                percentage = s.Percentage,
+                startedAtUtc = s.StartedAtUtc,
+                submittedAtUtc = s.SubmittedAtUtc
+            }).ToList();
+        }
+
+        private static object ToPracticeSessionView(CoursePracticeTestSession s, bool includeAnswers) => new
+        {
+            id = s.Id,
+            sessionId = s.SessionId,
+            courseId = s.CourseId,
+            subjectId = s.SubjectId,
+            subjectName = s.SubjectName ?? "All Subjects",
+            topicId = s.TopicId,
+            topicName = s.TopicName ?? "All Topics",
+            difficultyId = s.DifficultyId,
+            status = s.Status,
+            totalQuestions = s.TotalQuestions,
+            score = s.Score,
+            maxScore = s.MaxScore,
+            percentage = s.Percentage,
+            startedAtUtc = s.StartedAtUtc,
+            submittedAtUtc = s.SubmittedAtUtc,
+            items = s.Items.Select(item => new
+            {
+                questionId = item.QuestionId,
+                questionNo = item.QuestionNo,
+                questionText = item.QuestionText,
+                type = item.Type,
+                options = item.Options,
+                codeSnippet = item.CodeSnippet,
+                imageUrl = item.ImageUrl,
+                selectedOption = item.SelectedOption,
+                selectedOptions = item.SelectedOptions,
+                textAnswer = item.TextAnswer,
+                isCorrect = includeAnswers ? item.IsCorrect : false,
+                correctAnswer = includeAnswers ? item.CorrectAnswer : null,
+                correctOptions = includeAnswers ? item.CorrectOptions : new List<string>(),
+                explanation = includeAnswers ? item.Explanation : null
+            }).ToList()
+        };
     }
 }

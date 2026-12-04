@@ -3370,6 +3370,288 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Equal(14, admAdv.GetProperty("trend14Days").GetArrayLength());
     }
 
+    [Fact]
+    public async Task QuestionBankPracticeKeys_RemainIsolatedFromExams_And_CompactQNoEvalAndStaffDrilldownWork()
+    {
+        var (_, teacher1Token, _) = await SeedAndLoginUserAsync($"teach_iso1_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, teacher2Token, _) = await SeedAndLoginUserAsync($"teach_iso2_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, studentToken, _) = await SeedAndLoginUserAsync($"stud_iso_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var t1Client = _factory.CreateClient();
+        t1Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacher1Token);
+
+        using var t2Client = _factory.CreateClient();
+        t2Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacher2Token);
+
+        using var stuClient = _factory.CreateClient();
+        stuClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentToken);
+
+        // 1. Upload Question Bank CSV WITH CorrectOption & Explanation (for Course Practice Tests)
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var subName = $"ChemIso_{tag}";
+        var topName = $"Bonding_{tag}";
+        var qbCsv = string.Join("\n",
+            "QuestionText,Type,OptionA,OptionB,OptionC,OptionD,CorrectOption,Explanation,Difficulty,Category,Subject,Topic",
+            $"\"Iso Q1 {tag}\",\"MCQ\",\"Ionic\",\"Covalent\",\"Metallic\",\"Hydrogen\",\"A\",\"NaCl forms ionic bonds.\",\"Easy\",\"Science\",\"{subName}\",\"{topName}\"",
+            $"\"Iso Q2 {tag}\",\"MCQ\",\"Two\",\"Three\",\"Four\",\"Six\",\"C\",\"Carbon is tetravalent.\",\"Easy\",\"Science\",\"{subName}\",\"{topName}\""
+        );
+
+        string q1Id, q2Id;
+        using (var qbForm = new MultipartFormDataContent())
+        {
+            qbForm.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(qbCsv)), "file", "qb_keyed.csv");
+            var upResp = await t1Client.PostAsync("/api/v1/questions/import/csv?skipInvalidRows=false&defaultStatus=4", qbForm);
+            upResp.EnsureSuccessStatusCode();
+            var upDoc = await upResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(2, upDoc.GetProperty("importedCount").GetInt32());
+            var qs = upDoc.GetProperty("questions").EnumerateArray().ToList();
+            q1Id = qs[0].GetProperty("id").GetString()!;
+            q2Id = qs[1].GetProperty("id").GetString()!;
+
+            // Verify Question Bank itself stores CorrectOptions & Explanation
+            Assert.Single(qs[0].GetProperty("correctOptions").EnumerateArray());
+            Assert.Equal("NaCl forms ionic bonds.", qs[0].GetProperty("explanation").GetString());
+        }
+
+        // 2. Auto-create a Formal Exam selecting from that Question Bank subject/topic
+        // Question Bank keys MUST NOT be copied into the Exam (Exam starts with empty AnswerKey)
+        var autoExamResp = await t1Client.PostAsJsonAsync("/api/v1/exams/auto-create", new
+        {
+            title = $"Isolated Key Exam {tag}",
+            durationMinutes = 30,
+            type = 0,
+            status = 3, // Active
+            onlyPublished = true,
+            allowPartial = false,
+            rules = new[]
+            {
+                new { sectionTitle = "Chemistry", subject = subName, topic = topName, count = 2, marksPerQuestion = 4.0, negativeMarksPerQuestion = 1.0 }
+            },
+            settings = new { showResultsImmediately = true }
+        });
+        autoExamResp.EnsureSuccessStatusCode();
+        var autoExamDoc = (await autoExamResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam");
+        var examId = autoExamDoc.GetProperty("examId").GetString()!;
+        Assert.False(autoExamDoc.GetProperty("hasAnswerKey").GetBoolean());
+
+        // Exam question detail endpoints MUST NOT expose Question Bank correctOptions / correctAnswer / explanation
+        var examQsDoc = await t1Client.GetFromJsonAsync<JsonElement>($"/api/v1/exams/{examId}/questions");
+        foreach (var qEl in examQsDoc.GetProperty("questions").EnumerateArray())
+        {
+            Assert.False(qEl.TryGetProperty("correctAnswer", out _));
+            Assert.False(qEl.TryGetProperty("correctOptions", out _));
+            Assert.False(qEl.TryGetProperty("explanation", out _));
+        }
+
+        // Answer Key workspace starts empty and provides questionNo + options[*].optionNo
+        var akWs = await t1Client.GetFromJsonAsync<JsonElement>($"/api/v1/exams/{examId}/answer-key");
+        Assert.False(akWs.GetProperty("hasAnswerKey").GetBoolean());
+        var wsQs = akWs.GetProperty("sections")[0].GetProperty("questions").EnumerateArray().ToList();
+        Assert.Equal(2, wsQs.Count);
+        Assert.Equal(1, wsQs[0].GetProperty("questionNo").GetInt32());
+        Assert.Equal(2, wsQs[1].GetProperty("questionNo").GetInt32());
+        Assert.Equal(1, wsQs[0].GetProperty("options")[0].GetProperty("optionNo").GetInt32());
+
+        // Map canonical Q1 -> option index 2 ("Covalent"), Q2 -> option index 1 ("Two") intentionally DIFFERENT from Question Bank keys!
+        // This proves formal evaluation uses the external Exam Answer Key, NEVER Question Bank keys.
+        var qNo1Id = wsQs[0].GetProperty("questionId").GetString()!;
+        var qNo2Id = wsQs[1].GetProperty("questionId").GetString()!;
+        var qNo1Opt2Id = wsQs[0].GetProperty("options")[1].GetProperty("id").GetString()!;
+        var qNo2Opt1Id = wsQs[1].GetProperty("options")[0].GetProperty("id").GetString()!;
+
+        // 3. Student starts attempt, answers both questions matching our external key, and submits
+        var startResp = await stuClient.PostAsJsonAsync("/api/v1/attempts", new { examId });
+        startResp.EnsureSuccessStatusCode();
+        var attemptId = (await startResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt").GetProperty("id").GetString()!;
+
+        (await stuClient.PostAsJsonAsync($"/api/v1/attempts/{attemptId}/questions/{qNo1Id}/answer", new { selectedOption = qNo1Opt2Id })).EnsureSuccessStatusCode();
+        (await stuClient.PostAsJsonAsync($"/api/v1/attempts/{attemptId}/questions/{qNo2Id}/answer", new { selectedOption = qNo2Opt1Id })).EnsureSuccessStatusCode();
+        (await stuClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        // Result MUST be awaiting external answer key (NOT graded from Question Bank!) and stays hidden from students until published
+        Assert.Equal(HttpStatusCode.Forbidden, (await stuClient.GetAsync($"/api/v1/queries/attempts/{attemptId}/result")).StatusCode);
+        var preEvalResult = await t1Client.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
+        Assert.True(preEvalResult.GetProperty("isAwaitingAnswerKey").GetBoolean());
+
+        // 4. Verify Answer Key CSV template starts with compact QuestionNo column, then upload TINY headerless 2-col CSV (1,2 and 2,1)
+        var akTpl = await (await t1Client.GetAsync($"/api/v1/exams/{examId}/answer-key/template")).Content.ReadAsStringAsync();
+        Assert.Contains("QuestionNo,QuestionId,Section", akTpl.TrimStart('\uFEFF'));
+
+        const string tinyCsv = "1,2\n2,1\n";
+        using (var tinyForm = new MultipartFormDataContent())
+        {
+            tinyForm.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(tinyCsv)), "file", "compact_key.csv");
+            var compactResp = await t1Client.PostAsync($"/api/v1/exams/{examId}/answer-key/import-csv?autoEvaluate=true&publishResults=true", tinyForm);
+            compactResp.EnsureSuccessStatusCode();
+            var compactDoc = await compactResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(2, compactDoc.GetProperty("matchedCount").GetInt32());
+            Assert.Equal(0, compactDoc.GetProperty("failedCount").GetInt32());
+        }
+
+        // Student score must be 100% (8/8) evaluated from compact external key (1->opt2, 2->opt1)
+        var postEvalResult = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
+        Assert.False(postEvalResult.GetProperty("isAwaitingAnswerKey").GetBoolean());
+        Assert.Equal(8.0, postEvalResult.GetProperty("totalScore").GetDouble());
+        Assert.Equal(100.0, postEvalResult.GetProperty("percentage").GetDouble());
+
+        // 5. Verify Staff Results Drilldown Endpoints & RBAC
+        Assert.Equal(HttpStatusCode.Forbidden, (await stuClient.GetAsync("/api/v1/queries/staff-exams-summary")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await stuClient.GetAsync($"/api/v1/queries/exams/{examId}/submissions")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await t2Client.GetAsync($"/api/v1/queries/exams/{examId}/submissions")).StatusCode);
+
+        var t1Summary = await t1Client.GetFromJsonAsync<List<JsonElement>>("/api/v1/queries/staff-exams-summary");
+        var examSum = t1Summary!.First(x => x.GetProperty("examId").GetString() == examId);
+        Assert.Equal(1, examSum.GetProperty("totalAttempts").GetInt32());
+        Assert.Equal(1, examSum.GetProperty("evaluatedCount").GetInt32());
+        Assert.Equal(1, examSum.GetProperty("publishedCount").GetInt32());
+        Assert.True(examSum.GetProperty("hasAnswerKey").GetBoolean());
+
+        var subsDoc = await t1Client.GetFromJsonAsync<JsonElement>($"/api/v1/queries/exams/{examId}/submissions");
+        Assert.Equal(1, subsDoc.GetProperty("exam").GetProperty("totalAttempts").GetInt32());
+        var subsList = subsDoc.GetProperty("submissions").EnumerateArray().ToList();
+        Assert.Single(subsList);
+        Assert.Equal(2, subsList[0].GetProperty("answeredCount").GetInt32());
+        Assert.Equal(8.0, subsList[0].GetProperty("totalScore").GetDouble());
+        Assert.Equal(1, subsList[0].GetProperty("rank").GetInt32());
+
+        // Keep compiler clean on q1Id/q2Id
+        Assert.NotEqual(q1Id, q2Id);
+    }
+
+    [Fact]
+    public async Task Course_TopicWisePracticeTests_UseQuestionBankKeys_And_EnforceCourseEnrollment()
+    {
+        var (_, teacherToken, _) = await SeedAndLoginUserAsync($"teach_prac_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (studentId, studentToken, _) = await SeedAndLoginUserAsync($"stud_prac_{Guid.NewGuid():N}@example.com", UserRole.Student);
+
+        using var teacherClient = _factory.CreateClient();
+        teacherClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherToken);
+
+        using var studentClient = _factory.CreateClient();
+        studentClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentToken);
+
+        // 1. Seed Question Bank with 2 keyed MCQ questions (CorrectOption uploaded) + 1 unkeyed question under unique Subject/Topic
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var subName = $"PracSub_{tag}";
+        var topName = $"PracTop_{tag}";
+        var practiceCsv = string.Join("\n",
+            "QuestionText,Type,OptionA,OptionB,OptionC,OptionD,CorrectOption,Explanation,Difficulty,Category,Subject,Topic",
+            $"\"Kinematics Q1 {tag}\",\"MCQ\",\"5 m/s\",\"10 m/s\",\"15 m/s\",\"20 m/s\",\"B\",\"v = u + at = 10 m/s\",\"Easy\",\"Physics\",\"{subName}\",\"{topName}\"",
+            $"\"Kinematics Q2 {tag}\",\"MCQ\",\"Scalar\",\"Vector\",\"Tensor\",\"Constant\",\"B\",\"Velocity has magnitude and direction.\",\"Easy\",\"Physics\",\"{subName}\",\"{topName}\"",
+            $"\"Kinematics Unkeyed {tag}\",\"MCQ\",\"One\",\"Two\",\"Three\",\"Four\",\"\",\"\",\"Easy\",\"Physics\",\"{subName}\",\"{topName}\""
+        );
+
+        string q1RightOptId, q2WrongOptId;
+        string subjectId, topicId;
+        using (var qbForm = new MultipartFormDataContent())
+        {
+            qbForm.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(practiceCsv)), "file", "practice_qb.csv");
+            var seedResp = await teacherClient.PostAsync("/api/v1/questions/import/csv?skipInvalidRows=false&defaultStatus=4", qbForm);
+            seedResp.EnsureSuccessStatusCode();
+            var seedDoc = await seedResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(3, seedDoc.GetProperty("importedCount").GetInt32());
+            var qs = seedDoc.GetProperty("questions").EnumerateArray().ToList();
+            subjectId = qs[0].GetProperty("subjectId").GetString()!;
+            topicId = qs[0].GetProperty("topicId").GetString()!;
+            q1RightOptId = qs[0].GetProperty("options")[1].GetProperty("id").GetString()!; // OptionB ("10 m/s")
+            q2WrongOptId = qs[1].GetProperty("options")[0].GetProperty("id").GetString()!; // OptionA ("Scalar", wrong)
+            var q1Id = qs[0].GetProperty("id").GetString()!;
+
+            // 2. Teacher creates & publishes Paid Course (50 coins)
+            var courseResp = await teacherClient.PostAsJsonAsync("/api/v1/courses", new
+            {
+                title = $"Practice Ready Course {tag}",
+                description = "Includes topic-wise self-practice tests.",
+                level = 0,
+                coursePrice = 50m
+            });
+            courseResp.EnsureSuccessStatusCode();
+            var courseId = (await courseResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+            (await teacherClient.PostAsync($"/api/v1/courses/{courseId}/publish", null)).EnsureSuccessStatusCode();
+
+            // 3. Unenrolled student CANNOT access practice catalog or start practice test (403 Forbidden)
+            Assert.Equal(HttpStatusCode.Forbidden, (await studentClient.GetAsync($"/api/v1/courses/{courseId}/practice/catalog")).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await studentClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/practice/start", new
+            {
+                subjectId,
+                topicId,
+                questionCount = 2
+            })).StatusCode);
+
+            // 4. Credit wallet & purchase course
+            using var internalClient = _factory.CreateClient();
+            internalClient.DefaultRequestHeaders.Add("X-Internal-Service-Key", ExamApiFactory.TestInternalKey);
+            (await internalClient.PostAsJsonAsync("/api/internal/wallet/credit", new
+            {
+                userId = studentId,
+                amount = 100m,
+                idempotencyKey = $"prac_{Guid.NewGuid():N}",
+                referenceId = "PRACTICE_TEST",
+                description = "Course purchase topup"
+            })).EnsureSuccessStatusCode();
+
+            (await studentClient.PostAsJsonAsync("/api/v1/enrollment/buy", new { courseId })).EnsureSuccessStatusCode();
+
+            // 5. Practice catalog shows exactly 2 keyed questions for our topic (unkeyed question excluded!)
+            var catalogDoc = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{courseId}/practice/catalog");
+            var topicEntry = catalogDoc.GetProperty("topics").EnumerateArray().First(t => t.GetProperty("id").GetString() == topicId);
+            Assert.Equal(2, topicEntry.GetProperty("questionCount").GetInt32());
+
+            // 6. Generate practice test -> correct answers & explanations are sanitized before submit
+            var startResp = await studentClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/practice/start", new
+            {
+                subjectId,
+                topicId,
+                questionCount = 2
+            });
+            startResp.EnsureSuccessStatusCode();
+            var sessionDoc = (await startResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("session");
+            var sessionId = sessionDoc.GetProperty("sessionId").GetString()!;
+            Assert.Equal("InProgress", sessionDoc.GetProperty("status").GetString());
+            var items = sessionDoc.GetProperty("items").EnumerateArray().ToList();
+            Assert.Equal(2, items.Count);
+            foreach (var it in items)
+            {
+                Assert.Equal(JsonValueKind.Null, it.GetProperty("correctAnswer").ValueKind);
+                Assert.Equal(0, it.GetProperty("correctOptions").GetArrayLength());
+                Assert.Equal(JsonValueKind.Null, it.GetProperty("explanation").ValueKind);
+            }
+
+            // 7. Submit 1 correct + 1 wrong answer -> immediate grading + explanation revealed
+            var answersPayload = items.Select(it =>
+            {
+                var qId = it.GetProperty("questionId").GetString()!;
+                var chosen = qId == q1Id ? q1RightOptId : q2WrongOptId;
+                return new
+                {
+                    questionId = qId,
+                    selectedOption = chosen,
+                    selectedOptions = new[] { chosen }
+                };
+            }).ToList();
+
+            var submitResp = await studentClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/practice/{sessionId}/submit", new
+            {
+                answers = answersPayload
+            });
+            submitResp.EnsureSuccessStatusCode();
+            var gradedSession = (await submitResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("session");
+            Assert.Equal("Completed", gradedSession.GetProperty("status").GetString());
+            Assert.Equal(1, gradedSession.GetProperty("score").GetInt32());
+            Assert.Equal(2, gradedSession.GetProperty("maxScore").GetInt32());
+            Assert.Equal(50.0, gradedSession.GetProperty("percentage").GetDouble());
+
+            var gradedQ1 = gradedSession.GetProperty("items").EnumerateArray().First(it => it.GetProperty("questionId").GetString() == q1Id);
+            Assert.True(gradedQ1.GetProperty("isCorrect").GetBoolean());
+            Assert.Single(gradedQ1.GetProperty("correctOptions").EnumerateArray());
+            Assert.Equal("v = u + at = 10 m/s", gradedQ1.GetProperty("explanation").GetString());
+
+            // 8. Practice history lists completed attempt
+            var historyList = await studentClient.GetFromJsonAsync<List<JsonElement>>($"/api/v1/courses/{courseId}/practice/history");
+            Assert.Contains(historyList!, h => h.GetProperty("sessionId").GetString() == sessionId && h.GetProperty("status").GetString() == "Completed");
+        }
+    }
+
     private HubConnection BuildHubConnection(string hubPath, string? token) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(_factory.Server.BaseAddress, hubPath), options =>

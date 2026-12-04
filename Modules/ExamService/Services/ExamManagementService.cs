@@ -1201,6 +1201,7 @@ namespace ExamService.Services
                         .Distinct(StringComparer.Ordinal)
                         .Select(qId => BuildAnswerKeyQuestionRow(
                             qId,
+                            orderedIds.IndexOf(qId) + 1,
                             displayIdMap.GetValueOrDefault(qId, qId),
                             detailMap,
                             keyMap))
@@ -1214,6 +1215,7 @@ namespace ExamService.Services
                 .Distinct(StringComparer.Ordinal)
                 .Select(qId => BuildAnswerKeyQuestionRow(
                     qId,
+                    orderedIds.IndexOf(qId) + 1,
                     displayIdMap.GetValueOrDefault(qId, qId),
                     detailMap,
                     keyMap))
@@ -1234,6 +1236,7 @@ namespace ExamService.Services
 
         private static object BuildAnswerKeyQuestionRow(
             string qId,
+            int questionNo,
             string displayQuestionId,
             Dictionary<string, ExamQuestionDetailDto> detailMap,
             Dictionary<string, ExamAnswerKeyItem> keyMap)
@@ -1243,12 +1246,14 @@ namespace ExamService.Services
             return new
             {
                 questionId = qId,
+                questionNo,
                 displayQuestionId,
                 questionText = q?.QuestionText ?? displayQuestionId,
                 type = q?.Type ?? "MCQ",
                 options = q?.Options.Select((o, idx) => new
                 {
                     o.Id,
+                    optionNo = idx + 1,
                     displayId = ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, idx + 1),
                     label = idx < 26 ? ((char)('A' + idx)).ToString() : (idx + 1).ToString(CultureInfo.InvariantCulture),
                     o.Text
@@ -1298,7 +1303,10 @@ namespace ExamService.Services
                     ? rawQId
                     : reverseDisplayIdMap.TryGetValue(rawQId, out var mappedQId)
                         ? mappedQId
-                        : null;
+                        : ExamDisplayIdHelper.TryResolveQuestionNumber(rawQId, exam.ExamId, out int qNum) &&
+                          qNum >= 1 && qNum <= orderedIds.Count
+                            ? orderedIds[qNum - 1]
+                            : null;
 
                 if (string.IsNullOrWhiteSpace(qId) || !validQuestionIds.Contains(qId))
                     continue;
@@ -1385,7 +1393,7 @@ namespace ExamService.Services
                 .ToDictionary(k => k.QuestionId, StringComparer.Ordinal);
 
             var sb = new StringBuilder();
-            sb.AppendLine("Section,QuestionId,QuestionText,Type,Options,CorrectAnswer,CorrectOptions");
+            sb.AppendLine("QuestionNo,QuestionId,Section,Type,QuestionText,Options,CorrectAnswer,CorrectOptions");
 
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var sec in exam.Sections.OrderBy(s => s.OrderIndex))
@@ -1393,14 +1401,14 @@ namespace ExamService.Services
                 foreach (var qId in sec.QuestionIds)
                 {
                     if (!seen.Add(qId)) continue;
-                    AppendAnswerKeyTemplateRow(sb, sec.Title, qId, displayIdMap.GetValueOrDefault(qId, qId), detailMap, existingKeys);
+                    AppendAnswerKeyTemplateRow(sb, orderedIds.IndexOf(qId) + 1, sec.Title, qId, displayIdMap.GetValueOrDefault(qId, qId), detailMap, existingKeys);
                 }
             }
 
             foreach (var qId in exam.QuestionIds)
             {
                 if (!seen.Add(qId)) continue;
-                AppendAnswerKeyTemplateRow(sb, "General", qId, displayIdMap.GetValueOrDefault(qId, qId), detailMap, existingKeys);
+                AppendAnswerKeyTemplateRow(sb, orderedIds.IndexOf(qId) + 1, "General", qId, displayIdMap.GetValueOrDefault(qId, qId), detailMap, existingKeys);
             }
 
             var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
@@ -1409,6 +1417,7 @@ namespace ExamService.Services
 
         private static void AppendAnswerKeyTemplateRow(
             StringBuilder sb,
+            int questionNo,
             string sectionTitle,
             string qId,
             string displayQuestionId,
@@ -1420,31 +1429,32 @@ namespace ExamService.Services
 
             var optionsHint = q?.Options != null && q.Options.Count > 0
                 ? string.Join(" | ", q.Options.Select((o, i) =>
-                    $"{ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, i + 1)} ({(i < 26 ? ((char)('A' + i)).ToString() : (i + 1).ToString(CultureInfo.InvariantCulture))}): {o.Text}"))
+                    $"{i + 1} ({ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, i + 1)}): {o.Text}"))
                 : string.Empty;
 
             string ansCell = key?.CorrectAnswer ?? string.Empty;
             string optsCell = string.Empty;
             if (q != null && q.Options.Count > 0 && key != null)
             {
-                var optionCodes = new List<string>();
+                var optionNums = new List<string>();
                 foreach (var optId in key.CorrectOptions)
                 {
                     int idx = q.Options.FindIndex(o => o.Id == optId);
-                    if (idx >= 0) optionCodes.Add(ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, idx + 1));
+                    if (idx >= 0) optionNums.Add((idx + 1).ToString(CultureInfo.InvariantCulture));
                 }
-                if (optionCodes.Count > 0)
+                if (optionNums.Count > 0)
                 {
-                    if (q.Type == "MultipleCorrect") optsCell = string.Join("|", optionCodes);
-                    else ansCell = optionCodes[0];
+                    if (q.Type == "MultipleCorrect") optsCell = string.Join("|", optionNums);
+                    else ansCell = optionNums[0];
                 }
             }
 
             sb.AppendLine(string.Join(",",
-                CsvSecuritySanitizer.EscapeCell(sectionTitle),
+                CsvSecuritySanitizer.EscapeCell(questionNo.ToString(CultureInfo.InvariantCulture)),
                 CsvSecuritySanitizer.EscapeCell(displayQuestionId),
-                CsvSecuritySanitizer.EscapeCell(q?.QuestionText ?? string.Empty),
+                CsvSecuritySanitizer.EscapeCell(sectionTitle),
                 CsvSecuritySanitizer.EscapeCell(q?.Type ?? "MCQ"),
+                CsvSecuritySanitizer.EscapeCell(q?.QuestionText ?? string.Empty),
                 CsvSecuritySanitizer.EscapeCell(optionsHint),
                 CsvSecuritySanitizer.EscapeCell(ansCell),
                 CsvSecuritySanitizer.EscapeCell(optsCell)));
@@ -1503,18 +1513,42 @@ namespace ExamService.Services
                 return result;
             }
 
-            if (rows.Count < 2)
+            if (rows.Count == 0)
             {
-                result.Message = "CSV must contain a header row and at least one answer key row.";
+                result.Message = "CSV must contain at least one answer key row.";
                 return result;
             }
 
+            var headerNorms = rows[0]
+                .Select(c => new string(c.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant())
+                .ToList();
+            bool hasHeaderRow = headerNorms.Any(h =>
+                h is "questionno" or "qno" or "questionnumber" or "qnum" or "no"
+                    or "displayquestionid" or "questionid" or "id" or "question" or "questiontext"
+                    or "correctanswer" or "correctoption" or "correctoptions" or "correctoptionno"
+                    or "optionno" or "optno" or "answer" or "answers" or "correct");
+
             var colMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < rows[0].Count; i++)
+            if (hasHeaderRow)
             {
-                var norm = new string(rows[0][i].Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
-                if (!string.IsNullOrEmpty(norm))
-                    colMap.TryAdd(norm, i);
+                for (int i = 0; i < headerNorms.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(headerNorms[i]))
+                        colMap.TryAdd(headerNorms[i], i);
+                }
+            }
+            else if (rows[0].Count >= 2)
+            {
+                // Support headerless minimal CSV: <QuestionNoOrId>,<OptionNoOrAnswer>
+                colMap["questionno"] = 0;
+                colMap["correctanswer"] = 1;
+            }
+
+            int startRow = hasHeaderRow ? 1 : 0;
+            if (rows.Count <= startRow)
+            {
+                result.Message = "CSV must contain a header row and at least one answer key row.";
+                return result;
             }
 
             string GetCell(List<string> row, params string[] keys)
@@ -1528,19 +1562,25 @@ namespace ExamService.Services
             }
 
             var entries = new List<ExamAnswerKeyEntryRequest>();
-            result.TotalRows = rows.Count - 1;
+            result.TotalRows = rows.Count - startRow;
 
-            for (int r = 1; r < rows.Count; r++)
+            for (int r = startRow; r < rows.Count; r++)
             {
                 var row = rows[r];
+                var qNoRaw = GetCell(row, "questionno", "qno", "questionnumber", "qnum", "no");
                 var qIdRaw = GetCell(row, "displayquestionid", "questionid", "id");
                 var qTextRaw = GetCell(row, "questiontext", "question");
+                var qLookupToken = !string.IsNullOrEmpty(qIdRaw) ? qIdRaw : qNoRaw;
                 ExamQuestionDetailDto? question = null;
 
-                if (!string.IsNullOrEmpty(qIdRaw) && detailById.TryGetValue(qIdRaw, out var qById))
+                if (!string.IsNullOrEmpty(qLookupToken) && detailById.TryGetValue(qLookupToken, out var qById))
                     question = qById;
-                else if (!string.IsNullOrEmpty(qIdRaw) && detailByDisplayId.TryGetValue(qIdRaw, out var qByDisplay))
+                else if (!string.IsNullOrEmpty(qLookupToken) && detailByDisplayId.TryGetValue(qLookupToken, out var qByDisplay))
                     question = qByDisplay;
+                else if (ExamDisplayIdHelper.TryResolveQuestionNumber(qLookupToken, exam.ExamId, out int qNum) &&
+                         qNum >= 1 && qNum <= orderedIds.Count &&
+                         detailById.TryGetValue(orderedIds[qNum - 1], out var qByNumber))
+                    question = qByNumber;
                 else if (!string.IsNullOrEmpty(qTextRaw) && detailsByText.TryGetValue(qTextRaw, out var qByText))
                     question = qByText;
 
@@ -1549,14 +1589,14 @@ namespace ExamService.Services
                     result.Errors.Add(new ExamCsvErrorDto
                     {
                         RowNumber = r + 1,
-                        QuestionPreview = !string.IsNullOrEmpty(qIdRaw) ? qIdRaw : qTextRaw,
+                        QuestionPreview = !string.IsNullOrEmpty(qLookupToken) ? qLookupToken : qTextRaw,
                         Error = "Question not found in this exam."
                     });
                     continue;
                 }
 
                 var displayQId = displayIdMap.GetValueOrDefault(question.Id, question.Id);
-                var ansRaw = GetCell(row, "correctanswer", "answer", "correct");
+                var ansRaw = GetCell(row, "correctoptionno", "optionno", "optno", "correctanswer", "answer", "correct");
                 var optsRaw = GetCell(row, "correctoptions", "correctoption", "answers");
 
                 if (question.Type is "MCQ" or "TrueFalse")
@@ -1669,32 +1709,13 @@ namespace ExamService.Services
             var byId = options.FirstOrDefault(o => o.Id.Equals(token, StringComparison.OrdinalIgnoreCase));
             if (byId != null) return byId;
 
-            if (!string.IsNullOrWhiteSpace(displayQuestionId))
+            if (ExamDisplayIdHelper.TryResolveOptionNumber(token, displayQuestionId, out int resolvedOptNo) &&
+                resolvedOptNo >= 1 && resolvedOptNo <= options.Count)
             {
-                for (int i = 0; i < options.Count; i++)
-                {
-                    if (ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, i + 1)
-                        .Equals(token, StringComparison.OrdinalIgnoreCase))
-                        return options[i];
-                }
+                return options[resolvedOptNo - 1];
             }
 
             var upper = new string(token.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
-            if (upper.StartsWith("OPTION", StringComparison.Ordinal))
-                upper = upper[6..];
-
-            if (upper.Length == 1 && upper[0] >= 'A' && upper[0] <= 'Z')
-            {
-                int idx = upper[0] - 'A';
-                if (idx >= 0 && idx < options.Count) return options[idx];
-            }
-
-            if (int.TryParse(upper, NumberStyles.Integer, CultureInfo.InvariantCulture, out int oneBased) &&
-                oneBased >= 1 && oneBased <= options.Count)
-            {
-                return options[oneBased - 1];
-            }
-
             if (upper is "T" or "YES")
                 return options.FirstOrDefault(o => o.Text.Equals("True", StringComparison.OrdinalIgnoreCase)) ?? options[0];
             if (upper is "F" or "NO" && options.Count > 1)

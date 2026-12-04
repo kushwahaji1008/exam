@@ -1,6 +1,7 @@
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using ExamPlatform.BuildingBlocks.Security;
 
 namespace QuestionBankService.Models
@@ -21,6 +22,11 @@ namespace QuestionBankService.Models
         public string QuestionText { get; set; } = string.Empty;
         public QuestionType Type { get; set; } = QuestionType.MCQ;
         public List<QuestionOption> Options { get; set; } = new();
+
+        // Practice-only reference answer (used for Course Practice Tests; formal Exams always use external Answer Key)
+        public string? CorrectAnswer { get; set; }
+        public List<string> CorrectOptions { get; set; } = new();
+        public string? Explanation { get; set; }
 
         // Media & Formatting
         public string? ImageUrl { get; set; }
@@ -183,6 +189,11 @@ namespace QuestionBankService.Models
 
         public string? ImageUrl { get; set; }
         public string? CodeSnippet { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CorrectAnswer { get; set; }
+        public List<string> CorrectOptions { get; set; } = new();
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Explanation { get; set; }
     }
 
     public class OptionRequest
@@ -225,6 +236,11 @@ namespace QuestionBankService.Models
 
         public string? ImageUrl { get; set; }
         public string? CodeSnippet { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CorrectAnswer { get; set; }
+        public List<string> CorrectOptions { get; set; } = new();
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Explanation { get; set; }
 
         public QuestionStatus Status { get; set; }
         public int Version { get; set; }

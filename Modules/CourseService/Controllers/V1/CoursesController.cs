@@ -395,5 +395,105 @@ namespace CourseService.Controllers.V1
                 totalItems = course.Sections.Sum(s => s.Items.Count)
             });
         }
+
+        // ==========================================
+        // 5. COURSE PRACTICE TESTS (Topic / Subject Auto-Generated from Question Bank)
+        // ==========================================
+
+        [HttpGet("{courseId}/practice/catalog")]
+        [Authorize]
+        public async Task<IActionResult> GetPracticeCatalog(string courseId, CancellationToken ct)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found." });
+            if (!await HasCourseAccessAsync(course, userId)) return Forbid();
+
+            var catalog = await _courseService.GetPracticeBankCatalogAsync(ct);
+            return Ok(catalog);
+        }
+
+        [HttpPost("{courseId}/practice/start")]
+        [Authorize]
+        public async Task<IActionResult> StartPracticeTest(
+            string courseId,
+            [FromBody] StartCoursePracticeRequest? request,
+            CancellationToken ct)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found." });
+            if (!await HasCourseAccessAsync(course, userId)) return Forbid();
+
+            var (success, message, session) = await _courseService.StartCoursePracticeTestAsync(
+                course.CourseId,
+                userId,
+                request ?? new StartCoursePracticeRequest(),
+                ct);
+            if (!success || session == null) return BadRequest(new { message });
+
+            return Ok(new { message, session });
+        }
+
+        [HttpGet("{courseId}/practice/history")]
+        [Authorize]
+        public async Task<IActionResult> GetPracticeHistory(string courseId, CancellationToken ct)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found." });
+            if (!await HasCourseAccessAsync(course, userId)) return Forbid();
+
+            return Ok(await _courseService.GetUserCoursePracticeHistoryAsync(course.CourseId, userId, ct));
+        }
+
+        [HttpGet("{courseId}/practice/{sessionId}")]
+        [Authorize]
+        public async Task<IActionResult> GetPracticeSession(string courseId, string sessionId, CancellationToken ct)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found." });
+            if (!await HasCourseAccessAsync(course, userId)) return Forbid();
+
+            var session = await _courseService.GetCoursePracticeSessionAsync(course.CourseId, sessionId, userId, ct);
+            return session != null ? Ok(session) : NotFound(new { message = "Practice test session not found." });
+        }
+
+        [HttpPost("{courseId}/practice/{sessionId}/submit")]
+        [Authorize]
+        public async Task<IActionResult> SubmitPracticeTest(
+            string courseId,
+            string sessionId,
+            [FromBody] SubmitCoursePracticeRequest request,
+            CancellationToken ct)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var course = await _courseService.GetCourseByIdAsync(courseId);
+            if (course == null) return NotFound(new { message = "Course not found." });
+            if (!await HasCourseAccessAsync(course, userId)) return Forbid();
+
+            var (found, forbidden, graded) = await _courseService.SubmitCoursePracticeTestAsync(
+                course.CourseId,
+                sessionId,
+                userId,
+                request ?? new SubmitCoursePracticeRequest(),
+                ct);
+
+            if (!found) return NotFound(new { message = "Practice test session not found." });
+            if (forbidden) return Forbid();
+
+            return Ok(new { message = "Practice test submitted.", session = graded });
+        }
     }
 }

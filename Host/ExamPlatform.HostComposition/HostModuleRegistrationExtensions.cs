@@ -46,6 +46,7 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<ResultService.Services.IAttemptEvaluationSource, AttemptEvaluationSourceAdapter>();
         services.AddScoped<ResultService.Services.ICertificateAccessResolver, CertificateAccessResolverAdapter>();
         services.AddScoped<ResultService.Services.IResultDisplayLookup, ResultDisplayLookupAdapter>();
+        services.AddScoped<ResultService.Services.IStaffResultsOverviewPort, StaffResultsOverviewAdapter>();
         services.AddScoped<ResultService.Services.EvaluationService>();
 
         // --- ExamAttemptService ---
@@ -90,6 +91,7 @@ public static class HostModuleRegistrationExtensions
         // --- CourseService ---
         services.AddSingleton<CourseService.Services.MongoDbService>();
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<CourseService.Services.MongoDbService>());
+        services.AddScoped<CourseService.Services.ICoursePracticeQuestionPort, CoursePracticeQuestionAdapter>();
         services.AddScoped<CourseService.Services.CourseManagementService>();
 
         // --- AnalyticsService ---
