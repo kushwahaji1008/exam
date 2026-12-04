@@ -51,7 +51,8 @@ public static class AttemptDomainRules
         int gracePeriodMinutes = 0)
     {
         var durationMins = Math.Max(1, baseDurationMinutes) + Math.Max(0, extraTimeGrantedMinutes);
-        var durationDeadline = DateTime.SpecifyKind(startedAtUtc, DateTimeKind.Utc)
+        var startedUtc = DateTime.SpecifyKind(startedAtUtc, DateTimeKind.Utc);
+        var durationDeadline = startedUtc
             .AddMinutes(durationMins)
             .AddSeconds(Math.Max(0, totalPausedSeconds));
 
@@ -60,6 +61,10 @@ public static class AttemptDomainRules
 
         var windowEnd = DateTime.SpecifyKind(scheduledEndTimeUtc.Value, DateTimeKind.Utc)
             .AddMinutes(Math.Max(0, gracePeriodMinutes));
+
+        // Allow opening after scheduled end time with full exam duration instead of expiring immediately.
+        if (windowEnd <= startedUtc)
+            return durationDeadline;
 
         return durationDeadline <= windowEnd ? durationDeadline : windowEnd;
     }

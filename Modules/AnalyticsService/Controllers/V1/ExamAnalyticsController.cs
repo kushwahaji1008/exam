@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using AnalyticsService.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -15,6 +16,33 @@ namespace AnalyticsService.Controllers
         public ExamAnalyticsController(AnalyticsManagementService analytics)
         {
             _analytics = analytics;
+        }
+
+        private string GetUserId() =>
+            User.FindFirst("userId")?.Value
+            ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value
+            ?? User.FindFirst("sub")?.Value
+            ?? string.Empty;
+
+        private bool IsAdmin() =>
+            User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+
+        private async Task<IActionResult?> AuthorizeExamScopeAsync(string examId)
+        {
+            if (IsAdmin()) return null;
+            if (!await _analytics.CanTeacherAccessExamAsync(examId, GetUserId()))
+                return Forbid();
+            return null;
+        }
+
+        [HttpGet("advanced")]
+        public async Task<IActionResult> GetAdvancedExamAnalytics(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            if (authError != null) return authError;
+
+            var snap = await _analytics.GetAdvancedExamAnalyticsAsync(examId);
+            return snap != null ? Ok(snap) : NotFound(new { message = "Exam not found." });
         }
 
         [HttpGet]

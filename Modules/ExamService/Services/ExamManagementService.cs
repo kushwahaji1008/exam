@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Common;
 using ExamPlatform.BuildingBlocks.Security;
 using ExamService.Controllers.V1;
 using ExamService.Domain;
@@ -1171,13 +1172,13 @@ namespace ExamService.Services
             var exam = await GetExamByIdAsync(examId);
             if (exam == null) return null;
 
-            var orderedIds = exam.Sections
-                .OrderBy(s => s.OrderIndex)
-                .SelectMany(s => s.QuestionIds)
-                .Concat(exam.QuestionIds)
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
+            var orderedIds = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
+            var displayIdMap = ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+                exam.ExamId,
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
 
             var details = _questionResolver != null && orderedIds.Count > 0
                 ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
@@ -1198,7 +1199,11 @@ namespace ExamService.Services
                     questions = sec.QuestionIds
                         .Where(id => !string.IsNullOrWhiteSpace(id))
                         .Distinct(StringComparer.Ordinal)
-                        .Select(qId => BuildAnswerKeyQuestionRow(qId, detailMap, keyMap))
+                        .Select(qId => BuildAnswerKeyQuestionRow(
+                            qId,
+                            displayIdMap.GetValueOrDefault(qId, qId),
+                            detailMap,
+                            keyMap))
                         .ToList()
                 })
                 .ToList();
@@ -1207,7 +1212,11 @@ namespace ExamService.Services
             var unsectionedPayload = exam.QuestionIds
                 .Where(id => !string.IsNullOrWhiteSpace(id) && !sectionAssigned.Contains(id))
                 .Distinct(StringComparer.Ordinal)
-                .Select(qId => BuildAnswerKeyQuestionRow(qId, detailMap, keyMap))
+                .Select(qId => BuildAnswerKeyQuestionRow(
+                    qId,
+                    displayIdMap.GetValueOrDefault(qId, qId),
+                    detailMap,
+                    keyMap))
                 .ToList();
 
             return new
@@ -1225,6 +1234,7 @@ namespace ExamService.Services
 
         private static object BuildAnswerKeyQuestionRow(
             string qId,
+            string displayQuestionId,
             Dictionary<string, ExamQuestionDetailDto> detailMap,
             Dictionary<string, ExamAnswerKeyItem> keyMap)
         {
@@ -1233,11 +1243,13 @@ namespace ExamService.Services
             return new
             {
                 questionId = qId,
-                questionText = q?.QuestionText ?? qId,
+                displayQuestionId,
+                questionText = q?.QuestionText ?? displayQuestionId,
                 type = q?.Type ?? "MCQ",
                 options = q?.Options.Select((o, idx) => new
                 {
                     o.Id,
+                    displayId = ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, idx + 1),
                     label = idx < 26 ? ((char)('A' + idx)).ToString() : (idx + 1).ToString(CultureInfo.InvariantCulture),
                     o.Text
                 }).ToList() ?? [],
@@ -1256,11 +1268,20 @@ namespace ExamService.Services
             if (exam == null)
                 return (false, "Exam not found.", new List<ExamAnswerKeyItem>(), null);
 
-            var validQuestionIds = exam.Sections
-                .SelectMany(s => s.QuestionIds)
-                .Concat(exam.QuestionIds)
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .ToHashSet(StringComparer.Ordinal);
+            var orderedIds = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
+            var validQuestionIds = orderedIds.ToHashSet(StringComparer.Ordinal);
+            var displayIdMap = ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+                exam.ExamId,
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
+            var reverseDisplayIdMap = displayIdMap.ToDictionary(kvp => kvp.Value, kvp => kvp.Key, StringComparer.OrdinalIgnoreCase);
+
+            var details = _questionResolver != null && orderedIds.Count > 0
+                ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
+                : new List<ExamQuestionDetailDto>();
+            var detailById = details.ToDictionary(d => d.Id, StringComparer.Ordinal);
 
             var now = DateTime.UtcNow;
             var merged = (exam.AnswerKey ?? new List<ExamAnswerKeyItem>())
@@ -1269,16 +1290,43 @@ namespace ExamService.Services
 
             foreach (var entry in request.Entries ?? new List<ExamAnswerKeyEntryRequest>())
             {
-                var qId = entry.QuestionId?.Trim();
+                var rawQId = entry.QuestionId?.Trim();
+                if (string.IsNullOrWhiteSpace(rawQId))
+                    continue;
+
+                var qId = validQuestionIds.Contains(rawQId)
+                    ? rawQId
+                    : reverseDisplayIdMap.TryGetValue(rawQId, out var mappedQId)
+                        ? mappedQId
+                        : null;
+
                 if (string.IsNullOrWhiteSpace(qId) || !validQuestionIds.Contains(qId))
                     continue;
 
+                detailById.TryGetValue(qId, out var qDetail);
+                var displayQId = displayIdMap.GetValueOrDefault(qId, qId);
+
                 var cleanOpts = (entry.CorrectOptions ?? new List<string>())
                     .Where(o => !string.IsNullOrWhiteSpace(o))
-                    .Select(o => o.Trim())
+                    .Select(o =>
+                    {
+                        var trimmed = o.Trim();
+                        if (qDetail != null && qDetail.Options.Count > 0)
+                        {
+                            var matched = ResolveOptionToken(trimmed, qDetail.Options, displayQId);
+                            if (matched != null) return matched.Id;
+                        }
+                        return trimmed;
+                    })
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
+
                 var cleanAns = string.IsNullOrWhiteSpace(entry.CorrectAnswer) ? null : entry.CorrectAnswer.Trim();
+                if (cleanAns != null && qDetail != null && qDetail.Options.Count > 0)
+                {
+                    var matchedAns = ResolveOptionToken(cleanAns, qDetail.Options, displayQId);
+                    if (matchedAns != null) cleanAns = matchedAns.Id;
+                }
 
                 if (cleanAns == null && cleanOpts.Count == 1)
                     cleanAns = cleanOpts[0];
@@ -1321,13 +1369,13 @@ namespace ExamService.Services
             var exam = await GetExamByIdAsync(examId);
             if (exam == null) return null;
 
-            var orderedIds = exam.Sections
-                .OrderBy(s => s.OrderIndex)
-                .SelectMany(s => s.QuestionIds)
-                .Concat(exam.QuestionIds)
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
+            var orderedIds = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
+            var displayIdMap = ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+                exam.ExamId,
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
 
             var details = _questionResolver != null && orderedIds.Count > 0
                 ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
@@ -1345,14 +1393,14 @@ namespace ExamService.Services
                 foreach (var qId in sec.QuestionIds)
                 {
                     if (!seen.Add(qId)) continue;
-                    AppendAnswerKeyTemplateRow(sb, sec.Title, qId, detailMap, existingKeys);
+                    AppendAnswerKeyTemplateRow(sb, sec.Title, qId, displayIdMap.GetValueOrDefault(qId, qId), detailMap, existingKeys);
                 }
             }
 
             foreach (var qId in exam.QuestionIds)
             {
                 if (!seen.Add(qId)) continue;
-                AppendAnswerKeyTemplateRow(sb, "General", qId, detailMap, existingKeys);
+                AppendAnswerKeyTemplateRow(sb, "General", qId, displayIdMap.GetValueOrDefault(qId, qId), detailMap, existingKeys);
             }
 
             var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
@@ -1363,6 +1411,7 @@ namespace ExamService.Services
             StringBuilder sb,
             string sectionTitle,
             string qId,
+            string displayQuestionId,
             Dictionary<string, ExamQuestionDetailDto> detailMap,
             Dictionary<string, ExamAnswerKeyItem> existingKeys)
         {
@@ -1370,29 +1419,30 @@ namespace ExamService.Services
             existingKeys.TryGetValue(qId, out var key);
 
             var optionsHint = q?.Options != null && q.Options.Count > 0
-                ? string.Join(" | ", q.Options.Select((o, i) => $"{(i < 26 ? ((char)('A' + i)).ToString() : (i + 1).ToString(CultureInfo.InvariantCulture))}: {o.Text}"))
+                ? string.Join(" | ", q.Options.Select((o, i) =>
+                    $"{ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, i + 1)} ({(i < 26 ? ((char)('A' + i)).ToString() : (i + 1).ToString(CultureInfo.InvariantCulture))}): {o.Text}"))
                 : string.Empty;
 
             string ansCell = key?.CorrectAnswer ?? string.Empty;
             string optsCell = string.Empty;
             if (q != null && q.Options.Count > 0 && key != null)
             {
-                var letters = new List<string>();
+                var optionCodes = new List<string>();
                 foreach (var optId in key.CorrectOptions)
                 {
                     int idx = q.Options.FindIndex(o => o.Id == optId);
-                    if (idx >= 0 && idx < 26) letters.Add(((char)('A' + idx)).ToString());
+                    if (idx >= 0) optionCodes.Add(ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, idx + 1));
                 }
-                if (letters.Count > 0)
+                if (optionCodes.Count > 0)
                 {
-                    if (q.Type == "MultipleCorrect") optsCell = string.Join("|", letters);
-                    else ansCell = letters[0];
+                    if (q.Type == "MultipleCorrect") optsCell = string.Join("|", optionCodes);
+                    else ansCell = optionCodes[0];
                 }
             }
 
             sb.AppendLine(string.Join(",",
                 CsvSecuritySanitizer.EscapeCell(sectionTitle),
-                CsvSecuritySanitizer.EscapeCell(qId),
+                CsvSecuritySanitizer.EscapeCell(displayQuestionId),
                 CsvSecuritySanitizer.EscapeCell(q?.QuestionText ?? string.Empty),
                 CsvSecuritySanitizer.EscapeCell(q?.Type ?? "MCQ"),
                 CsvSecuritySanitizer.EscapeCell(optionsHint),
@@ -1418,18 +1468,24 @@ namespace ExamService.Services
                 return result;
             }
 
-            var orderedIds = exam.Sections
-                .OrderBy(s => s.OrderIndex)
-                .SelectMany(s => s.QuestionIds)
-                .Concat(exam.QuestionIds)
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
+            var orderedIds = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
+            var displayIdMap = ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+                exam.ExamId,
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
 
             var details = _questionResolver != null && orderedIds.Count > 0
                 ? await _questionResolver.ResolveQuestionDetailsAsync(orderedIds)
                 : new List<ExamQuestionDetailDto>();
             var detailById = details.ToDictionary(d => d.Id, StringComparer.Ordinal);
+            var detailByDisplayId = new Dictionary<string, ExamQuestionDetailDto>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kvp in displayIdMap)
+            {
+                if (detailById.TryGetValue(kvp.Key, out var d))
+                    detailByDisplayId[kvp.Value] = d;
+            }
             var detailsByText = details
                 .GroupBy(d => d.QuestionText.Trim(), StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
@@ -1477,12 +1533,14 @@ namespace ExamService.Services
             for (int r = 1; r < rows.Count; r++)
             {
                 var row = rows[r];
-                var qIdRaw = GetCell(row, "questionid", "id");
+                var qIdRaw = GetCell(row, "displayquestionid", "questionid", "id");
                 var qTextRaw = GetCell(row, "questiontext", "question");
                 ExamQuestionDetailDto? question = null;
 
                 if (!string.IsNullOrEmpty(qIdRaw) && detailById.TryGetValue(qIdRaw, out var qById))
                     question = qById;
+                else if (!string.IsNullOrEmpty(qIdRaw) && detailByDisplayId.TryGetValue(qIdRaw, out var qByDisplay))
+                    question = qByDisplay;
                 else if (!string.IsNullOrEmpty(qTextRaw) && detailsByText.TryGetValue(qTextRaw, out var qByText))
                     question = qByText;
 
@@ -1497,6 +1555,7 @@ namespace ExamService.Services
                     continue;
                 }
 
+                var displayQId = displayIdMap.GetValueOrDefault(question.Id, question.Id);
                 var ansRaw = GetCell(row, "correctanswer", "answer", "correct");
                 var optsRaw = GetCell(row, "correctoptions", "correctoption", "answers");
 
@@ -1508,7 +1567,7 @@ namespace ExamService.Services
                         result.Errors.Add(new ExamCsvErrorDto { RowNumber = r + 1, QuestionPreview = question.QuestionText, Error = "Missing CorrectAnswer." });
                         continue;
                     }
-                    var matched = ResolveOptionToken(rawToken, question.Options);
+                    var matched = ResolveOptionToken(rawToken, question.Options, displayQId);
                     if (matched == null)
                     {
                         result.Errors.Add(new ExamCsvErrorDto { RowNumber = r + 1, QuestionPreview = question.QuestionText, Error = $"Option '{rawToken}' did not match any option on this question." });
@@ -1529,7 +1588,7 @@ namespace ExamService.Services
                     string? badTok = null;
                     foreach (var tok in tokens)
                     {
-                        var matched = ResolveOptionToken(tok, question.Options);
+                        var matched = ResolveOptionToken(tok, question.Options, displayQId);
                         if (matched == null) { badTok = tok; break; }
                         if (!matchedIds.Contains(matched.Id)) matchedIds.Add(matched.Id);
                     }
@@ -1596,7 +1655,10 @@ namespace ExamService.Services
             return await _answerKeyEvalPort.EvaluateExamAttemptsAsync(exam.ExamId, publishResults, cancellationToken);
         }
 
-        private static ExamQuestionOptionDetail? ResolveOptionToken(string rawToken, List<ExamQuestionOptionDetail> options)
+        private static ExamQuestionOptionDetail? ResolveOptionToken(
+            string rawToken,
+            List<ExamQuestionOptionDetail> options,
+            string? displayQuestionId = null)
         {
             var token = rawToken.Trim();
             if (string.IsNullOrEmpty(token) || options.Count == 0) return null;
@@ -1606,6 +1668,16 @@ namespace ExamService.Services
 
             var byId = options.FirstOrDefault(o => o.Id.Equals(token, StringComparison.OrdinalIgnoreCase));
             if (byId != null) return byId;
+
+            if (!string.IsNullOrWhiteSpace(displayQuestionId))
+            {
+                for (int i = 0; i < options.Count; i++)
+                {
+                    if (ExamDisplayIdHelper.FormatOptionDisplayId(displayQuestionId, i + 1)
+                        .Equals(token, StringComparison.OrdinalIgnoreCase))
+                        return options[i];
+                }
+            }
 
             var upper = new string(token.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
             if (upper.StartsWith("OPTION", StringComparison.Ordinal))

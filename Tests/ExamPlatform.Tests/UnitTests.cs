@@ -5,6 +5,7 @@ using AuthService.Services;
 using EnrollmentService.Services;
 using ExamAttemptService.Domain;
 using ExamAttemptService.Models;
+using ExamPlatform.BuildingBlocks.Common;
 using ExamPlatform.BuildingBlocks.Security;
 using ExamService.Domain;
 using ExamService.Models;
@@ -547,5 +548,38 @@ public class UnitTests
         Assert.Equal(5.0, breakdown[1].MaxScore);
         Assert.Equal(1, breakdown[1].UnattemptedCount);
         Assert.Equal(50.0, breakdown[1].Percentage);
+    }
+
+    [Fact]
+    public void ExamDisplayIdHelper_And_AfterEndDeadline_FollowExactSpecification()
+    {
+        Assert.Equal("708692", ExamDisplayIdHelper.ExtractExamNumericPrefix6("EXM-708692"));
+        Assert.Equal("000042", ExamDisplayIdHelper.ExtractExamNumericPrefix6("EXM-42"));
+
+        Assert.Equal("708692001", ExamDisplayIdHelper.FormatQuestionDisplayId("EXM-708692", 1));
+        Assert.Equal("708692012", ExamDisplayIdHelper.FormatQuestionDisplayId("EXM-708692", 12));
+        Assert.Equal("70869200101", ExamDisplayIdHelper.FormatOptionDisplayId("708692001", 1));
+        Assert.Equal("70869200104", ExamDisplayIdHelper.FormatOptionDisplayId("708692001", 4));
+
+        var map = ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+            "EXM-708692",
+            new (int, IEnumerable<string>)[]
+            {
+                (1, new[] { "q3", "q4" }),
+                (0, new[] { "q1", "q2" })
+            },
+            new[] { "q5" });
+
+        Assert.Equal("708692001", map["q1"]);
+        Assert.Equal("708692002", map["q2"]);
+        Assert.Equal("708692003", map["q3"]);
+        Assert.Equal("708692004", map["q4"]);
+        Assert.Equal("708692005", map["q5"]);
+
+        // Starting an attempt AFTER ScheduledEndTime has passed must still grant full base duration.
+        var pastEnd = new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+        var startedAfterEnd = pastEnd.AddHours(2);
+        var effective = AttemptDomainRules.ComputeEffectiveDeadlineUtc(startedAfterEnd, 45, 0, 0, pastEnd, 0);
+        Assert.Equal(startedAfterEnd.AddMinutes(45), effective);
     }
 }

@@ -3,6 +3,7 @@ using CourseService.Services;
 using EnrollmentService.Services;
 using ExamAttemptService.Models;
 using ExamAttemptService.Services;
+using ExamPlatform.BuildingBlocks.Common;
 using ExamService.Controllers.V1;
 using ExamService.Models;
 using ExamService.Services;
@@ -31,6 +32,45 @@ public sealed class ExamQuestionDetailResolver : IExamQuestionDetailResolver
     {
         var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
         return questions.Select(q => (object)QuestionService.ToQuestionDto(q)).ToList();
+    }
+
+    public async Task<List<object>> ResolveQuestionsForExamAsync(string examId, IReadOnlyList<string> orderedQuestionIds)
+    {
+        var questions = await _questionService.GetQuestionsByIdsAsync(orderedQuestionIds.ToList());
+        var byId = questions.ToDictionary(q => q.Id, StringComparer.Ordinal);
+        var result = new List<object>(orderedQuestionIds.Count);
+        for (int i = 0; i < orderedQuestionIds.Count; i++)
+        {
+            if (!byId.TryGetValue(orderedQuestionIds[i], out var q)) continue;
+            var displayQId = ExamDisplayIdHelper.FormatQuestionDisplayId(examId, i + 1);
+            result.Add(new
+            {
+                q.Id,
+                displayQuestionId = displayQId,
+                q.QuestionText,
+                q.Type,
+                options = q.Options.Select((o, optIdx) => new
+                {
+                    o.Id,
+                    displayId = ExamDisplayIdHelper.FormatOptionDisplayId(displayQId, optIdx + 1),
+                    o.Text,
+                    o.ImageUrl
+                }).ToList(),
+                q.DifficultyId,
+                q.CategoryId,
+                q.SubjectId,
+                q.TopicId,
+                q.Tags,
+                q.ImageUrl,
+                q.CodeSnippet,
+                q.Status,
+                q.Version,
+                q.IsExamExclusive,
+                q.ExclusiveExamId,
+                q.CreatedAt
+            });
+        }
+        return result;
     }
 
     public async Task<List<ExamQuestionDetailDto>> ResolveQuestionDetailsAsync(IReadOnlyList<string> questionIds)
@@ -71,11 +111,9 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
         var exam = await _examService.GetExamByIdAsync(examId);
         if (exam == null) return null;
 
-        var questionIds = exam.QuestionIds
-            .Concat(exam.Sections.OrderBy(s => s.OrderIndex).SelectMany(s => s.QuestionIds))
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .Distinct()
-            .ToList();
+        var questionIds = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+            exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+            exam.QuestionIds);
 
         return new AttemptExamMetadata
         {
@@ -154,13 +192,25 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
             }
         }
 
+        var displayIdMap = exam != null
+            ? ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+                exam.ExamId,
+                exam.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        int fallbackIdx = 1;
+
         var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
         return questions.Select(q =>
         {
             var hasSec = sectionLookup.TryGetValue(q.Id, out var sec);
+            var displayQId = displayIdMap.TryGetValue(q.Id, out var mappedId)
+                ? mappedId
+                : ExamDisplayIdHelper.FormatQuestionDisplayId(exam?.ExamId ?? examId, fallbackIdx++);
             return new AttemptQuestionDto
             {
                 Id = q.Id,
+                DisplayQuestionId = displayQId,
                 QuestionText = q.QuestionText,
                 Type = q.Type.ToString(),
                 SectionId = hasSec ? sec.SectionId : "general",
@@ -169,9 +219,10 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
                 NegativeMarks = hasSec ? sec.NegMarks : defaultNeg,
                 ImageUrl = q.ImageUrl,
                 CodeSnippet = q.CodeSnippet,
-                Options = q.Options.Select(o => new AttemptQuestionOptionDto
+                Options = q.Options.Select((o, optIdx) => new AttemptQuestionOptionDto
                 {
                     Id = o.Id,
+                    DisplayId = ExamDisplayIdHelper.FormatOptionDisplayId(displayQId, optIdx + 1),
                     Text = o.Text,
                     ImageUrl = o.ImageUrl
                 }).ToList()
@@ -275,15 +326,25 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
             Questions = new List<EvaluationQuestionInput>()
         };
 
+        var displayIdMap = ExamDisplayIdHelper.BuildQuestionDisplayIdMap(
+            exam?.ExamId ?? attempt.ExamId,
+            exam?.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+            exam?.QuestionIds ?? attempt.AllowedQuestionIds);
+        int evalFallbackIdx = 1;
+
         foreach (var q in questions)
         {
             answerMap.TryGetValue(q.Id, out var ans);
             answerKeyMap.TryGetValue(q.Id, out var keyEntry);
             bool hasSec = sectionMap.TryGetValue(q.Id, out var sec);
+            var displayQId = displayIdMap.TryGetValue(q.Id, out var mapped)
+                ? mapped
+                : ExamDisplayIdHelper.FormatQuestionDisplayId(exam?.ExamId ?? attempt.ExamId, evalFallbackIdx++);
 
             input.Questions.Add(new EvaluationQuestionInput
             {
                 QuestionId = q.Id,
+                DisplayQuestionId = displayQId,
                 SectionId = hasSec ? sec.SectionId : "general",
                 SectionTitle = hasSec ? sec.SectionTitle : "General",
                 SectionOrderIndex = hasSec ? sec.OrderIndex : 999,

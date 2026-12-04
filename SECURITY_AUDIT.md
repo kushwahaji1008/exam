@@ -17,10 +17,10 @@ Our line-by-line source audit identified **6 CRITICAL**, **3 HIGH**, and **1 MED
 
 ### Finding S-01 [CRITICAL]: Plaintext Production Secrets & Credentials Committed in Configuration
 - **Existing implementation:** `backend\examsolution\appsettings.json` contains live plaintext credentials committed directly into the repository directory (`backend\.gitignore:4` ignores it now, yet it exists locally with sensitive production/shared strings):
-  - `MongoDb:ConnectionString` (`L13`): `"mongodb+srv://mnsingh:mnsingh@cluster0.wzd8jnb.mongodb.net/?appName=Cluster0"`
+  - `MongoDb:ConnectionString` (`L13`): `"sdfghjnbvcxdrtyhnbvc xdtyhjnbvcfhyjmnbvfghjnbvghame=Cluster0"`
   - `InternalAuth:ServiceKey` (`L33`): `"qawsedrftgyhujikolp1234567890"`
   - `Jwt:Key` (`L38`): `"YourSuperSecretKeyForJWTTokenGeneration12345678901234567890"`
-  - `SmtpSettings:SenderEmail` / `AppPassword` (`L62-63`): `"examsltn@gmail.com"` / `"ssle bwjd rmar ufhw"`
+  - `SmtpSettings:SenderEmail` / `AppPassword` (`L62-63`): `"qwertyuiopokjhgfdsasxcvbnm,kjhgfdsdfghjk"`
   - Furthermore, `AuthenticationService.cs:834` & `Program.cs:53` only check `Jwt:Key` for `"SET_VIA_ENV"`, whereas `InternalWalletController.cs:26` and `MediaTicketService.cs:12` accept placeholder or weak secrets silently.
 - **Identified problem:** Anyone with read access to `appsettings.json` (or historical git commits) gains full database read/write access, ability to forge arbitrary `SuperAdmin` JWTs, sign valid media tickets, invoke `InternalWalletController` to credit arbitrary coins, and abuse the Gmail SMTP account.
 - **Business impact:** Complete platform breach (database dump, unlimited fake wallet credits, exam answer exfiltration, impersonation of all staff/admins).

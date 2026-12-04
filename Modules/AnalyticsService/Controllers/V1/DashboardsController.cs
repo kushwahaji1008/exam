@@ -41,5 +41,17 @@ namespace AnalyticsService.Controllers
         [Authorize(Roles = "Teacher,Instructor,Admin,SuperAdmin")]
         public async Task<IActionResult> GetInstructorDashboard() =>
             Ok(await _analytics.GetInstructorDashboardAsync(GetUserId() ?? string.Empty));
+
+        [HttpGet("teacher/advanced")]
+        [Authorize(Roles = "Teacher,Instructor,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetTeacherAdvancedAnalytics([FromQuery] string? teacherId = null)
+        {
+            var isAdmin = User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+            var effectiveTeacherId = isAdmin && !string.IsNullOrWhiteSpace(teacherId)
+                ? teacherId.Trim()
+                : (GetUserId() ?? string.Empty);
+
+            return Ok(await _analytics.GetTeacherAdvancedAnalyticsAsync(effectiveTeacherId));
+        }
     }
 }

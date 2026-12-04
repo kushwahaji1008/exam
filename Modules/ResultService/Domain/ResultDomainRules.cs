@@ -67,6 +67,7 @@ namespace ResultService.Domain
             var grade = new QuestionGrade
             {
                 QuestionId = q.QuestionId,
+                DisplayQuestionId = q.DisplayQuestionId,
                 SectionId = q.SectionId,
                 SectionTitle = q.SectionTitle,
                 SectionOrderIndex = q.SectionOrderIndex,

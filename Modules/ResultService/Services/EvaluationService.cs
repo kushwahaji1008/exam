@@ -29,6 +29,7 @@ namespace ResultService.Services
     public class EvaluationQuestionInput
     {
         public string QuestionId { get; set; } = string.Empty;
+        public string DisplayQuestionId { get; set; } = string.Empty;
         public string SectionId { get; set; } = string.Empty;
         public string SectionTitle { get; set; } = "General";
         public int SectionOrderIndex { get; set; }

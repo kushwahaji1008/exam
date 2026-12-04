@@ -40,5 +40,9 @@ namespace AnalyticsService.Controllers
         [HttpGet("activity")]
         public async Task<IActionResult> GetActivityHeatmap() =>
             Ok(await _analytics.GetActivityHeatmapAsync());
+
+        [HttpGet("admin/advanced")]
+        public async Task<IActionResult> GetAdminAdvancedAnalytics() =>
+            Ok(await _analytics.GetAdminAdvancedAnalyticsAsync());
     }
 }

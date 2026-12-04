@@ -3191,6 +3191,185 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         })).EnsureSuccessStatusCode();
     }
 
+    [Fact]
+    public async Task SectionShuffle_ScheduleWindow_DisplayIds_And_AdvancedAnalytics_WorkEndToEnd()
+    {
+        var (teacher1Id, teacher1Token, _) = await SeedAndLoginUserAsync($"t1_adv_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, teacher2Token, _) = await SeedAndLoginUserAsync($"t2_adv_{Guid.NewGuid():N}@example.com", UserRole.Teacher);
+        var (_, studentToken, _) = await SeedAndLoginUserAsync($"stu_adv_{Guid.NewGuid():N}@example.com", UserRole.Student);
+        var (_, adminToken, _) = await SeedAndLoginUserAsync($"adm_adv_{Guid.NewGuid():N}@example.com", UserRole.Admin);
+
+        using var t1Client = _factory.CreateClient();
+        t1Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacher1Token);
+
+        using var t2Client = _factory.CreateClient();
+        t2Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacher2Token);
+
+        using var stuClient = _factory.CreateClient();
+        stuClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", studentToken);
+
+        using var admClient = _factory.CreateClient();
+        admClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+
+        // 1. Seed 4 questions across 2 sections for per-section shuffle & 9/11-digit display ID tests
+        var qIds = new List<string>();
+        for (int i = 1; i <= 4; i++)
+        {
+            var qr = await t1Client.PostAsJsonAsync("/api/v1/questions", new
+            {
+                questionText = $"Sectional Question #{i}",
+                type = 0,
+                options = new[]
+                {
+                    new { id = $"o{i}_1", text = "Correct" },
+                    new { id = $"o{i}_2", text = "Distractor" }
+                },
+                difficultyId = "medium"
+            });
+            qr.EnsureSuccessStatusCode();
+            qIds.Add((await qr.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!);
+        }
+
+        // Exam A: Past schedule window (started -3h, ended -1h) + RandomizeQuestions=true + 2 sections
+        var now = DateTime.UtcNow;
+        var createPastWindowResp = await t1Client.PostAsJsonAsync("/api/v1/exams", new
+        {
+            title = "Past Window Sectioned Shuffle Exam",
+            durationMinutes = 30,
+            scheduledStartTime = now.AddHours(-3),
+            scheduledEndTime = now.AddHours(-1),
+            type = 0,
+            status = 3, // Active
+            questionIds = Array.Empty<string>(),
+            sections = new[]
+            {
+                new { title = "Physics", orderIndex = 0, marksPerQuestion = 2.0, negativeMarksPerQuestion = 0.5, questionIds = new[] { qIds[0], qIds[1] } },
+                new { title = "Math", orderIndex = 1, marksPerQuestion = 3.0, negativeMarksPerQuestion = 1.0, questionIds = new[] { qIds[2], qIds[3] } }
+            },
+            defaultMarksPerQuestion = 2.0,
+            totalMarks = 10.0,
+            passingMarks = 4.0,
+            settings = new { randomizeQuestions = true, showResultsImmediately = false, enableAutoSubmit = true }
+        });
+        createPastWindowResp.EnsureSuccessStatusCode();
+        var examId = (await createPastWindowResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        // Exam B: Future ScheduledStartTime even with Status=Active -> MUST block opening before start!
+        var createFutureResp = await t1Client.PostAsJsonAsync("/api/v1/exams", new
+        {
+            title = "Future Locked Active Exam",
+            durationMinutes = 30,
+            scheduledStartTime = now.AddHours(2),
+            scheduledEndTime = now.AddHours(4),
+            type = 0,
+            status = 3, // Active, but future start time!
+            questionIds = new[] { qIds[0] },
+            totalMarks = 2.0,
+            passingMarks = 1.0
+        });
+        createFutureResp.EnsureSuccessStatusCode();
+        var futureExamId = (await createFutureResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        // Link both exams to a free published series so student can attempt them
+        var seriesResp = await t1Client.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Schedule & DisplayID Series",
+            description = "Verification series",
+            price = 0m,
+            discountPrice = 0m,
+            isPublished = true,
+            examIds = new[] { examId, futureExamId }
+        });
+        seriesResp.EnsureSuccessStatusCode();
+
+        // Check future exam is STRICTLY blocked before ScheduledStartTime
+        var futureAttemptResp = await stuClient.PostAsJsonAsync("/api/v1/attempts", new { examId = futureExamId });
+        Assert.Equal(HttpStatusCode.BadRequest, futureAttemptResp.StatusCode);
+
+        // Check after-end exam CAN open cleanly after ScheduledEndTime and receives full duration!
+        var pastAttemptResp = await stuClient.PostAsJsonAsync("/api/v1/attempts", new { examId });
+        pastAttemptResp.EnsureSuccessStatusCode();
+        var pastAttemptDoc = (await pastAttemptResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt");
+        var attemptId = pastAttemptDoc.GetProperty("id").GetString()!;
+        var expiresAt = pastAttemptDoc.GetProperty("expiresAt").GetDateTime();
+        Assert.True(expiresAt > DateTime.UtcNow.AddMinutes(20));
+
+        // Verify per-section shuffle invariant + 9-digit Question Display ID + 11-digit Option Display ID
+        var expectedPrefix6 = new string(examId.Where(char.IsDigit).ToArray()).PadLeft(6, '0')[^6..];
+        var attemptQuestions = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/attempts/{attemptId}/questions");
+        var aqList = attemptQuestions.EnumerateArray().ToList();
+        Assert.Equal(4, aqList.Count);
+        Assert.Equal("Physics", aqList[0].GetProperty("sectionTitle").GetString());
+        Assert.Equal("Physics", aqList[1].GetProperty("sectionTitle").GetString());
+        Assert.Equal("Math", aqList[2].GetProperty("sectionTitle").GetString());
+        Assert.Equal("Math", aqList[3].GetProperty("sectionTitle").GetString());
+
+        foreach (var aq in aqList)
+        {
+            var dq = aq.GetProperty("displayQuestionId").GetString()!;
+            Assert.Equal(9, dq.Length);
+            Assert.StartsWith(expectedPrefix6, dq);
+            var opts = aq.GetProperty("options").EnumerateArray().ToList();
+            Assert.Equal(2, opts.Count);
+            Assert.Equal($"{dq}01", opts[0].GetProperty("displayId").GetString());
+            Assert.Equal($"{dq}02", opts[1].GetProperty("displayId").GetString());
+        }
+
+        // Answer Q1 (index 0 in canonical order -> displayId prefix+"001") right and submit
+        var firstQ = aqList.First(q => q.GetProperty("id").GetString() == qIds[0]);
+        var firstOptId = firstQ.GetProperty("options")[0].GetProperty("id").GetString()!;
+        (await stuClient.PostAsJsonAsync($"/api/v1/attempts/{attemptId}/questions/{qIds[0]}/answer", new { selectedOption = firstOptId })).EnsureSuccessStatusCode();
+        (await stuClient.PostAsync($"/api/v1/attempts/{attemptId}/submit", null)).EnsureSuccessStatusCode();
+
+        // Teacher verifies Answer Key workspace has 9-digit & 11-digit IDs, then saves answer key USING 9-digit & 11-digit display IDs!
+        var akWorkspace = await t1Client.GetFromJsonAsync<JsonElement>($"/api/v1/exams/{examId}/answer-key");
+        var wsSections = akWorkspace.GetProperty("sections").EnumerateArray().ToList();
+        Assert.Equal($"{expectedPrefix6}001", wsSections[0].GetProperty("questions")[0].GetProperty("displayQuestionId").GetString());
+        Assert.Equal($"{expectedPrefix6}00101", wsSections[0].GetProperty("questions")[0].GetProperty("options")[0].GetProperty("displayId").GetString());
+
+        var saveKeyResp = await t1Client.PutAsJsonAsync($"/api/v1/exams/{examId}/answer-key", new
+        {
+            entries = new[]
+            {
+                new { questionId = $"{expectedPrefix6}001", correctAnswer = $"{expectedPrefix6}00101", correctOptions = new[] { $"{expectedPrefix6}00101" } },
+                new { questionId = $"{expectedPrefix6}002", correctAnswer = $"{expectedPrefix6}00201", correctOptions = new[] { $"{expectedPrefix6}00201" } },
+                new { questionId = $"{expectedPrefix6}003", correctAnswer = $"{expectedPrefix6}00301", correctOptions = new[] { $"{expectedPrefix6}00301" } },
+                new { questionId = $"{expectedPrefix6}004", correctAnswer = $"{expectedPrefix6}00401", correctOptions = new[] { $"{expectedPrefix6}00401" } }
+            },
+            autoEvaluate = true,
+            publishResults = true
+        });
+        saveKeyResp.EnsureSuccessStatusCode();
+
+        // Result breakdown must contain 9-digit displayQuestionId
+        var resDoc = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/queries/attempts/{attemptId}/result");
+        var firstGrade = resDoc.GetProperty("breakdown").EnumerateArray().First(g => g.GetProperty("questionId").GetString() == qIds[0]);
+        Assert.Equal($"{expectedPrefix6}001", firstGrade.GetProperty("displayQuestionId").GetString());
+
+        // Advanced Analytics RBAC + Teacher/Admin/Exam endpoints
+        Assert.Equal(HttpStatusCode.Forbidden, (await stuClient.GetAsync("/api/v1/analytics/teacher/advanced")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await stuClient.GetAsync("/api/v1/analytics/admin/advanced")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await t1Client.GetAsync("/api/v1/analytics/admin/advanced")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await t2Client.GetAsync($"/api/v1/analytics/exams/{examId}/advanced")).StatusCode);
+
+        var t1Adv = await t1Client.GetFromJsonAsync<JsonElement>("/api/v1/analytics/teacher/advanced");
+        Assert.Equal(teacher1Id, t1Adv.GetProperty("teacherId").GetString());
+        Assert.True(t1Adv.GetProperty("totalExams").GetInt64() >= 2);
+        Assert.Equal(14, t1Adv.GetProperty("trend14Days").GetArrayLength());
+
+        var exAdv = await t1Client.GetFromJsonAsync<JsonElement>($"/api/v1/analytics/exams/{examId}/advanced");
+        Assert.Equal(2, exAdv.GetProperty("sectionBreakdown").GetArrayLength());
+        Assert.Equal(4, exAdv.GetProperty("questionBreakdown").GetArrayLength());
+        Assert.All(
+            exAdv.GetProperty("questionBreakdown").EnumerateArray(),
+            qb => Assert.StartsWith(expectedPrefix6, qb.GetProperty("displayQuestionId").GetString()!));
+
+        var admAdv = await admClient.GetFromJsonAsync<JsonElement>("/api/v1/analytics/admin/advanced");
+        Assert.True(admAdv.GetProperty("totalUsers").GetInt64() >= 4);
+        Assert.True(admAdv.GetProperty("totalExams").GetInt64() >= 2);
+        Assert.Equal(14, admAdv.GetProperty("trend14Days").GetArrayLength());
+    }
+
     private HubConnection BuildHubConnection(string hubPath, string? token) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(_factory.Server.BaseAddress, hubPath), options =>

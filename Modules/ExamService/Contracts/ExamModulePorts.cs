@@ -49,6 +49,8 @@ namespace ExamService.Controllers.V1
     public interface IExamQuestionDetailResolver
     {
         Task<List<object>> ResolveQuestionsByIdsAsync(IReadOnlyList<string> questionIds);
+        Task<List<object>> ResolveQuestionsForExamAsync(string examId, IReadOnlyList<string> orderedQuestionIds) =>
+            ResolveQuestionsByIdsAsync(orderedQuestionIds);
         Task<List<ExamQuestionDetailDto>> ResolveQuestionDetailsAsync(IReadOnlyList<string> questionIds) =>
             Task.FromResult(new List<ExamQuestionDetailDto>());
     }

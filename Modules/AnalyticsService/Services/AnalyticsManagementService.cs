@@ -499,6 +499,34 @@ namespace AnalyticsService.Services
                 new UpdateOptions { IsUpsert = true });
         }
 
+        public async Task<bool> CanTeacherAccessExamAsync(string examId, string userId) =>
+            _sourcePort == null || await _sourcePort.CanTeacherAccessExamAsync(examId, userId);
+
+        public async Task<AdvancedExamAnalyticsSnapshot?> GetAdvancedExamAnalyticsAsync(string examId) =>
+            _sourcePort != null ? await _sourcePort.GetAdvancedExamAnalyticsAsync(examId) : null;
+
+        public async Task<TeacherAdvancedAnalyticsSnapshot> GetTeacherAdvancedAnalyticsAsync(string teacherUserId) =>
+            _sourcePort != null
+                ? await _sourcePort.GetTeacherAdvancedAnalyticsAsync(teacherUserId)
+                : new TeacherAdvancedAnalyticsSnapshot(
+                    teacherUserId, 0, 0, 0, 0, 0, 0, 0m, 0, 0, 0, 0, 0, 0,
+                    new List<AnalyticsCourseMetricItem>(),
+                    new List<AnalyticsSeriesMetricItem>(),
+                    new List<AnalyticsExamSummaryItem>(),
+                    new List<DailyActivityPoint>());
+
+        public async Task<AdminAdvancedAnalyticsSnapshot> GetAdminAdvancedAnalyticsAsync() =>
+            _sourcePort != null
+                ? await _sourcePort.GetAdminAdvancedAnalyticsAsync()
+                : new AdminAdvancedAnalyticsSnapshot(
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0m, 0m, 0m, 0m, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, new Dictionary<string, int>(),
+                    new List<AnalyticsCourseMetricItem>(),
+                    new List<AnalyticsSeriesMetricItem>(),
+                    new List<AnalyticsExamSummaryItem>(),
+                    new List<TeacherPerformanceSummaryItem>(),
+                    new List<DailyActivityPoint>());
+
         public async Task<ExamAnalyticsSnapshot> RefreshExamProjectionAsync(string examId, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();

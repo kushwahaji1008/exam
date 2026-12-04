@@ -105,25 +105,12 @@ namespace ExamAttemptService.Services
                         return (false, "This exam requires active enrollment in its parent Course or Exam Series before starting.", null);
                 }
 
-                if (exam.ScheduledStartTime.HasValue && utcNow < exam.ScheduledStartTime.Value &&
-                    !exam.Status.Equals("Active", StringComparison.OrdinalIgnoreCase))
+                if (exam.ScheduledStartTime.HasValue &&
+                    utcNow < DateTime.SpecifyKind(exam.ScheduledStartTime.Value, DateTimeKind.Utc))
                     return (false, $"Exam has not started yet. Scheduled for {exam.ScheduledStartTime.Value:u}.", null);
-
-                if (exam.ScheduledEndTime.HasValue && utcNow > exam.ScheduledEndTime.Value)
-                    return (false, "Exam window has already ended.", null);
             }
 
-            var frozenQuestionIds = (exam?.QuestionIds ?? new List<string>())
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-
-            if (exam?.RandomizeQuestions == true && frozenQuestionIds.Count > 1)
-            {
-                var arr = frozenQuestionIds.ToArray();
-                RandomNumberGenerator.Shuffle(arr.AsSpan());
-                frozenQuestionIds = arr.ToList();
-            }
+            var frozenQuestionIds = BuildFrozenQuestionIds(exam);
 
             int baseDuration = Math.Max(1, exam?.DurationMinutes ?? 60);
             int graceMinutes = Math.Max(0, exam?.GracePeriodMinutes ?? 0);
@@ -176,6 +163,48 @@ namespace ExamAttemptService.Services
             if (!success || attempt == null)
                 throw new InvalidOperationException(message);
             return attempt;
+        }
+
+        private static List<string> BuildFrozenQuestionIds(AttemptExamMetadata? exam)
+        {
+            if (exam == null) return new List<string>();
+
+            var frozen = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            bool randomize = exam.RandomizeQuestions;
+
+            if (exam.Sections != null && exam.Sections.Count > 0)
+            {
+                foreach (var section in exam.Sections.OrderBy(s => s.OrderIndex))
+                {
+                    var secIds = (section.QuestionIds ?? new List<string>())
+                        .Where(id => !string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                        .ToList();
+
+                    if (randomize && secIds.Count > 1)
+                    {
+                        var arr = secIds.ToArray();
+                        RandomNumberGenerator.Shuffle(arr.AsSpan());
+                        secIds = arr.ToList();
+                    }
+
+                    frozen.AddRange(secIds);
+                }
+            }
+
+            var unsectioned = (exam.QuestionIds ?? new List<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                .ToList();
+
+            if (randomize && unsectioned.Count > 1)
+            {
+                var arr = unsectioned.ToArray();
+                RandomNumberGenerator.Shuffle(arr.AsSpan());
+                unsectioned = arr.ToList();
+            }
+
+            frozen.AddRange(unsectioned);
+            return frozen;
         }
 
         public async Task<bool> MarkAttemptStartedAsync(string attemptId)

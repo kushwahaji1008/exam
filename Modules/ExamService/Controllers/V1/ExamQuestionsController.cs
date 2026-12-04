@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Common;
 using ExamService.Models;
 using ExamService.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -35,18 +36,25 @@ namespace ExamService.Controllers.V1
             var (exam, authError) = await LoadOwnedExamAsync(examId);
             if (authError != null) return authError;
 
-            var allIds = exam!.QuestionIds
-                .Concat(exam.Sections.SelectMany(s => s.QuestionIds))
-                .Distinct()
-                .ToList();
+            var allIds = ExamDisplayIdHelper.BuildOrderedQuestionIds(
+                exam!.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
+                exam.QuestionIds);
 
             if (_questionResolver != null && allIds.Count > 0)
             {
-                var detailed = await _questionResolver.ResolveQuestionsByIdsAsync(allIds);
+                var detailed = await _questionResolver.ResolveQuestionsForExamAsync(exam.ExamId, allIds);
                 return Ok(new { questionIds = allIds, questions = detailed });
             }
 
-            return Ok(new { questionIds = allIds, questions = allIds.Select(id => new { id }) });
+            return Ok(new
+            {
+                questionIds = allIds,
+                questions = allIds.Select((id, idx) => new
+                {
+                    id,
+                    displayQuestionId = ExamDisplayIdHelper.FormatQuestionDisplayId(exam.ExamId, idx + 1)
+                })
+            });
         }
 
         [HttpPost]

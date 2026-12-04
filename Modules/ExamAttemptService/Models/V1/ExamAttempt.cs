@@ -338,6 +338,7 @@ namespace ExamAttemptService.Models
     public class AttemptQuestionDto
     {
         public string Id { get; set; } = string.Empty;
+        public string DisplayQuestionId { get; set; } = string.Empty;
         public string QuestionText { get; set; } = string.Empty;
         public string Type { get; set; } = "MCQ";
         public List<AttemptQuestionOptionDto> Options { get; set; } = new();
@@ -352,6 +353,7 @@ namespace ExamAttemptService.Models
     public class AttemptQuestionOptionDto
     {
         public string Id { get; set; } = string.Empty;
+        public string DisplayId { get; set; } = string.Empty;
         public string Text { get; set; } = string.Empty;
         public string? ImageUrl { get; set; }
     }
