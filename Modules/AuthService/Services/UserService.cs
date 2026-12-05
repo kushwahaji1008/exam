@@ -13,15 +13,18 @@ namespace AuthService.Services
         private readonly MongoDbService _mongoDb;
         private readonly AuditService? _auditService;
         private readonly AuthSecurityStampService? _securityStampService;
+        private readonly AuthRelationalSyncService? _relationalSync;
 
         public UserService(
             MongoDbService mongoDb,
             AuditService? auditService = null,
-            AuthSecurityStampService? securityStampService = null)
+            AuthSecurityStampService? securityStampService = null,
+            AuthRelationalSyncService? relationalSync = null)
         {
             _mongoDb = mongoDb;
             _auditService = auditService;
             _securityStampService = securityStampService;
+            _relationalSync = relationalSync;
         }
 
         // ==========================================
@@ -111,7 +114,7 @@ namespace AuthService.Services
                 EmailNormalized = normalizedEmail,
                 UserName = normalizedUserName,
                 UserNameNormalized = normalizedUserName,
-                PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password),
+                PasswordHash = AuthRelationalSyncService.HashPassword(request.Password),
                 FullName = request.FullName,
                 Role = request.Role,
                 IsActive = request.IsActive,
@@ -122,6 +125,8 @@ namespace AuthService.Services
             };
 
             await _mongoDb.Users.InsertOneAsync(user);
+            if (_relationalSync != null)
+                await _relationalSync.SyncUserAsync(user);
 
             if (_auditService != null)
                 await _auditService.LogAuditAsync(user.UserId, "UserCreatedByAdmin", $"Admin created user {user.Email} with role {user.Role}");
@@ -180,6 +185,8 @@ namespace AuthService.Services
             {
                 if (_securityStampService != null)
                     await _securityStampService.InvalidateUserAsync(userId);
+                if (_relationalSync != null)
+                    await _relationalSync.SyncUserByIdAsync(userId);
                 if (_auditService != null)
                     await _auditService.LogAuditAsync(userId, "UserUpdatedByAdmin", $"Updated profile/status/role ({request.Role})");
             }
@@ -264,6 +271,8 @@ namespace AuthService.Services
                 {
                     if (_securityStampService != null)
                         await _securityStampService.InvalidateUserAsync(userId);
+                    if (_relationalSync != null)
+                        await _relationalSync.SyncUserByIdAsync(userId);
                     if (_auditService != null)
                         await _auditService.LogAuditAsync(userId, "UserPatchedByAdmin", "Admin patched allowed user fields.");
                 }
@@ -285,8 +294,13 @@ namespace AuthService.Services
                 update
             );
 
-            if (result.ModifiedCount > 0 && _auditService != null)
-                await _auditService.LogAuditAsync(userId, "UserApproved", "Account approved by admin.");
+            if (result.ModifiedCount > 0)
+            {
+                if (_relationalSync != null)
+                    await _relationalSync.SyncUserByIdAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(userId, "UserApproved", "Account approved by admin.");
+            }
 
             return result.ModifiedCount > 0;
         }
@@ -304,6 +318,8 @@ namespace AuthService.Services
             {
                 if (_securityStampService != null)
                     await _securityStampService.InvalidateUserAsync(userId);
+                if (_relationalSync != null)
+                    await _relationalSync.SyncUserByIdAsync(userId);
                 if (_auditService != null)
                     await _auditService.LogAuditAsync(userId, "UserDeleted", "Account soft-deleted by admin.");
             }

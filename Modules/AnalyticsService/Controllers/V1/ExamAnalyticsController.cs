@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using AnalyticsService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -12,10 +13,14 @@ namespace AnalyticsService.Controllers
     public class ExamAnalyticsController : ControllerBase
     {
         private readonly AnalyticsManagementService _analytics;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ExamAnalyticsController(AnalyticsManagementService analytics)
+        public ExamAnalyticsController(
+            AnalyticsManagementService analytics,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _analytics = analytics;
+            _scopeAuth = scopeAuth;
         }
 
         private string GetUserId() =>
@@ -24,12 +29,23 @@ namespace AnalyticsService.Controllers
             ?? User.FindFirst("sub")?.Value
             ?? string.Empty;
 
-        private bool IsAdmin() =>
-            User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private string GetUserRole() =>
+            User.FindFirst(ClaimTypes.Role)?.Value
+            ?? User.FindFirst("role")?.Value
+            ?? string.Empty;
+
+        private bool IsSuperAdmin() => User.IsInRole("SuperAdmin");
 
         private async Task<IActionResult?> AuthorizeExamScopeAsync(string examId)
         {
-            if (IsAdmin()) return null;
+            if (IsSuperAdmin()) return null;
+            if (_scopeAuth != null)
+            {
+                if (!await _scopeAuth.CanAccessExamAsync(examId, GetUserId(), GetUserRole()))
+                    return Forbid();
+                return null;
+            }
+            if (User.IsInRole("Admin")) return null;
             if (!await _analytics.CanTeacherAccessExamAsync(examId, GetUserId()))
                 return Forbid();
             return null;
@@ -46,39 +62,66 @@ namespace AnalyticsService.Controllers
         }
 
         [HttpGet]
-        public async Task<IActionResult> GetExamOverview(string examId) =>
-            Ok(await _analytics.GetExamOverviewAsync(examId));
+        public async Task<IActionResult> GetExamOverview(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamOverviewAsync(examId));
+        }
 
         [HttpGet("summary")]
-        public async Task<IActionResult> GetExamSummary(string examId) =>
-            Ok(await _analytics.GetExamSummaryAsync(examId));
+        public async Task<IActionResult> GetExamSummary(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamSummaryAsync(examId));
+        }
 
         [HttpGet("performance")]
-        public async Task<IActionResult> GetPerformance(string examId) =>
-            Ok(await _analytics.GetExamPerformanceAsync(examId));
+        public async Task<IActionResult> GetPerformance(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamPerformanceAsync(examId));
+        }
 
         [HttpGet("completion")]
-        public async Task<IActionResult> GetCompletionStats(string examId) =>
-            Ok(await _analytics.GetExamCompletionAsync(examId));
+        public async Task<IActionResult> GetCompletionStats(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamCompletionAsync(examId));
+        }
 
         [HttpGet("dropout")]
-        public async Task<IActionResult> GetDropoutStats(string examId) =>
-            Ok(await _analytics.GetExamDropoutAsync(examId));
+        public async Task<IActionResult> GetDropoutStats(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamDropoutAsync(examId));
+        }
 
         [HttpGet("timing")]
-        public async Task<IActionResult> GetTimingStats(string examId) =>
-            Ok(await _analytics.GetExamTimingAsync(examId));
+        public async Task<IActionResult> GetTimingStats(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamTimingAsync(examId));
+        }
 
         [HttpGet("questions")]
-        public async Task<IActionResult> GetQuestionStats(string examId) =>
-            Ok(await _analytics.GetExamQuestionStatsAsync(examId));
+        public async Task<IActionResult> GetQuestionStats(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamQuestionStatsAsync(examId));
+        }
 
         [HttpGet("difficulty")]
-        public async Task<IActionResult> GetDifficultyIndex(string examId) =>
-            Ok(await _analytics.GetExamDifficultyAsync(examId));
+        public async Task<IActionResult> GetDifficultyIndex(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamDifficultyAsync(examId));
+        }
 
         [HttpGet("distribution")]
-        public async Task<IActionResult> GetScoreDistribution(string examId) =>
-            Ok(await _analytics.GetExamScoreDistributionAsync(examId));
+        public async Task<IActionResult> GetScoreDistribution(string examId)
+        {
+            var authError = await AuthorizeExamScopeAsync(examId);
+            return authError ?? Ok(await _analytics.GetExamScoreDistributionAsync(examId));
+        }
     }
 }

@@ -61,8 +61,15 @@ namespace ExamService.Controllers.V1
                 request.DefaultNegativeMarksPerQuestion);
             if (!valid) return BadRequest(new { message = err });
 
-            var exam = await _examService.CreateExamAsync(request, GetCurrentUserId() ?? "SYSTEM");
-            return Ok(new { message = "Exam created", exam = ExamManagementService.ToExamDto(exam) });
+            try
+            {
+                var exam = await _examService.CreateExamAsync(request, GetCurrentUserId() ?? "SYSTEM");
+                return Ok(new { message = "Exam created", exam = ExamManagementService.ToExamDto(exam) });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
         }
 
         [HttpGet("{examId}")]
@@ -386,9 +393,14 @@ namespace ExamService.Controllers.V1
             if (authError != null) return authError;
 
             var success = await _examService.SetExamCourseAsync(examId, request?.CourseId);
-            return success
-                ? Ok(new { message = string.IsNullOrWhiteSpace(request?.CourseId) ? "Exam unlinked from course" : "Exam linked to course" })
-                : NotFound(new { message = "Exam not found" });
+            if (!success)
+            {
+                var exam = await _examService.GetExamByIdAsync(examId);
+                if (exam != null && !string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+                    return BadRequest(new { message = "Exams belonging to an Exam Series cannot be attached to a Course." });
+                return NotFound(new { message = "Exam not found" });
+            }
+            return Ok(new { message = string.IsNullOrWhiteSpace(request?.CourseId) ? "Exam unlinked from course" : "Exam linked to course" });
         }
 
         public sealed record LinkExamCourseRequest(string? CourseId);

@@ -2,6 +2,7 @@ using System.Net;
 using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Messaging;
 using ExamPlatform.BuildingBlocks.Persistence;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
 using ExamPlatform.BuildingBlocks.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -29,6 +30,7 @@ public static class BuildingBlocksServiceCollectionExtensions
         SecretConfigurationValidator.ValidateHostConfiguration(configuration, environment);
 
         services.AddHttpContextAccessor();
+        services.AddDataProtection();
         services.AddSingleton<IDateTimeProvider, SystemDateTimeProvider>();
         services.AddScoped<ICurrentUser, HttpContextCurrentUser>();
         services.AddScoped<IResourceAuthorizationService, ResourceOwnershipAuthorizationService>();
@@ -67,6 +69,12 @@ public static class BuildingBlocksServiceCollectionExtensions
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ResilientRedisCache>>(),
             sp.GetService<StackExchange.Redis.IConnectionMultiplexer>()));
 
+        services.AddSingleton<RedisFeatureStore>(sp => new RedisFeatureStore(
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RedisFeatureStore>>(),
+            sp.GetService<StackExchange.Redis.IConnectionMultiplexer>()));
+
+        services.AddExamPlatformRelationalDatabase(configuration);
+
         services.AddSingleton<MongoBackgroundJobQueue>();
         services.AddSingleton<IBackgroundJobQueue>(sp => sp.GetRequiredService<MongoBackgroundJobQueue>());
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<MongoBackgroundJobQueue>());
@@ -77,6 +85,7 @@ public static class BuildingBlocksServiceCollectionExtensions
         services.AddHealthChecks()
             .AddCheck("live", () => HealthCheckResult.Healthy("API host alive"), tags: new[] { "live" })
             .AddCheck<MongoReadinessHealthCheck>("mongodb_ready", tags: new[] { "ready" })
+            .AddCheck<RelationalDbReadinessHealthCheck>("relational_db_ready", tags: new[] { "ready" })
             .AddCheck<RedisReadinessHealthCheck>("redis_cache", failureStatus: HealthStatus.Degraded, tags: new[] { "ready", "cache" });
 
         services.Configure<ForwardedHeadersOptions>(options =>
@@ -184,5 +193,40 @@ public sealed class RedisReadinessHealthCheck : IHealthCheck
 
         return Task.FromResult(HealthCheckResult.Degraded(
             $"Redis unavailable; degraded gracefully to local cache/MongoDB (errors={stats.RedisErrors}, fallbacks={stats.FallbackServed})."));
+    }
+}
+
+public sealed class RelationalDbReadinessHealthCheck : IHealthCheck
+{
+    private readonly Microsoft.EntityFrameworkCore.IDbContextFactory<PlatformRelationalDbContext> _factory;
+    private readonly RelationalDatabaseReadinessState _state;
+
+    public RelationalDbReadinessHealthCheck(
+        Microsoft.EntityFrameworkCore.IDbContextFactory<PlatformRelationalDbContext> factory,
+        RelationalDatabaseReadinessState state)
+    {
+        _factory = factory;
+        _state = state;
+    }
+
+    public async Task<HealthCheckResult> CheckHealthAsync(
+        HealthCheckContext context,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await using var db = await _factory.CreateDbContextAsync(cancellationToken);
+            var canConnect = await db.Database.CanConnectAsync(cancellationToken);
+            if (!canConnect)
+                return HealthCheckResult.Unhealthy($"Relational DB ({_state.Provider}) connection failed.");
+
+            return _state.IsReady
+                ? HealthCheckResult.Healthy($"Relational DB ready ({_state.Provider}).")
+                : HealthCheckResult.Degraded($"Relational DB reachable ({_state.Provider}), schema initialization pending: {_state.LastError}");
+        }
+        catch (Exception ex)
+        {
+            return HealthCheckResult.Unhealthy($"Relational DB check failed ({_state.Provider}).", ex);
+        }
     }
 }

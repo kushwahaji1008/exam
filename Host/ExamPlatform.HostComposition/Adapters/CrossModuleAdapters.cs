@@ -854,6 +854,10 @@ public sealed class ExamPurchaseCatalogAdapter : IExamPurchaseCatalog
             Title = series.Title,
             Price = series.Price,
             DiscountPrice = series.DiscountPrice,
+            IsArchived = series.IsArchived,
+            MaxEnrollments = series.MaxEnrollments,
+            AccessStartUtc = series.AccessStartUtc,
+            AccessEndUtc = series.AccessEndUtc,
             ExamIds = series.ExamIds ?? new List<string>()
         };
     }

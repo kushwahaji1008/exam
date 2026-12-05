@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AuthService.Domain;
 using AuthService.Models;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.IdentityModel.Tokens;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -23,6 +24,8 @@ namespace AuthService.Services
         private readonly AuditService? _auditService;
         private readonly IReferralRewardHandler? _referralRewardHandler;
         private readonly AuthSecurityStampService? _securityStampService;
+        private readonly AuthRelationalSyncService? _relationalSync;
+        private readonly IDataProtector? _mfaProtector;
 
         public AuthenticationService(
             MongoDbService mongoDb,
@@ -30,7 +33,9 @@ namespace AuthService.Services
             IEmailService emailService,
             AuditService? auditService = null,
             IReferralRewardHandler? referralRewardHandler = null,
-            AuthSecurityStampService? securityStampService = null)
+            AuthSecurityStampService? securityStampService = null,
+            AuthRelationalSyncService? relationalSync = null,
+            IDataProtectionProvider? dataProtectionProvider = null)
         {
             _mongoDb = mongoDb;
             _configuration = configuration;
@@ -38,6 +43,24 @@ namespace AuthService.Services
             _auditService = auditService;
             _referralRewardHandler = referralRewardHandler;
             _securityStampService = securityStampService;
+            _relationalSync = relationalSync;
+            _mfaProtector = dataProtectionProvider?.CreateProtector("ExamPlatform.AuthService.MfaSecret.v1");
+        }
+
+        private string ProtectMfaSecret(string base32Secret)
+        {
+            if (_mfaProtector == null || string.IsNullOrWhiteSpace(base32Secret))
+                return base32Secret;
+            return "dp:v1:" + _mfaProtector.Protect(base32Secret);
+        }
+
+        private string? UnprotectMfaSecret(string? storedSecret)
+        {
+            if (string.IsNullOrWhiteSpace(storedSecret))
+                return storedSecret;
+            if (storedSecret.StartsWith("dp:v1:", StringComparison.Ordinal) && _mfaProtector != null)
+                return _mfaProtector.Unprotect(storedSecret[6..]);
+            return storedSecret;
         }
 
         private async Task<User?> FindActiveUserByEmailAsync(string rawEmail, bool includePending = false)
@@ -80,7 +103,7 @@ namespace AuthService.Services
 
             string generatedOtp = GenerateOtp();
             DateTime expiryTime = DateTime.UtcNow.AddMinutes(10);
-            string hashedPassword = BCrypt.Net.BCrypt.HashPassword(request.Password);
+            string hashedPassword = AuthRelationalSyncService.HashPassword(request.Password);
             bool isApproved = (request.Role == UserRole.Student);
 
             User? referrer = null;
@@ -152,6 +175,8 @@ namespace AuthService.Services
                     Sessions = new List<ActiveSession>()
                 };
                 await _mongoDb.Users.InsertOneAsync(user);
+                if (_relationalSync != null)
+                    await _relationalSync.SyncUserAsync(user);
             }
 
             await SendOtpEmailAsync(normalizedEmail, generatedOtp);
@@ -227,6 +252,8 @@ namespace AuthService.Services
             if (!user.IsApproved || !user.IsActive || user.MfaEnabled)
             {
                 await _mongoDb.Users.UpdateOneAsync(u => u.UserId == user.UserId, Builders<User>.Update.Combine(updates));
+            if (_relationalSync != null)
+                await _relationalSync.SyncUserByIdAsync(user.UserId);
                 if (!isPendingEmailChange && user.IsActive)
                     await TryAwardSignupReferralAsync(user);
 
@@ -247,6 +274,8 @@ namespace AuthService.Services
             updates.Add(Builders<User>.Update.Set(u => u.Sessions, activeSessions));
 
             await _mongoDb.Users.UpdateOneAsync(u => u.UserId == user.UserId, Builders<User>.Update.Combine(updates));
+            if (_relationalSync != null)
+                await _relationalSync.SyncUserByIdAsync(user.UserId);
 
             if (!isPendingEmailChange)
                 await TryAwardSignupReferralAsync(user);
@@ -273,10 +302,19 @@ namespace AuthService.Services
                 return (false, $"Account locked until {user.LockoutEnd:u}. Try again later.", string.Empty, string.Empty, null);
             }
 
-            if (user == null || !BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
+            if (user == null || !AuthRelationalSyncService.VerifyPassword(request.Password, user.PasswordHash, out var needsArgonUpgrade))
             {
                 if (user != null) await HandleFailedLoginAttempt(user);
                 return (false, "Invalid email or password", string.Empty, string.Empty, null);
+            }
+
+            if (needsArgonUpgrade)
+            {
+                var upgradedHash = AuthRelationalSyncService.HashPassword(request.Password);
+                await _mongoDb.Users.UpdateOneAsync(
+                    u => u.UserId == user.UserId,
+                    Builders<User>.Update.Set(u => u.PasswordHash, upgradedHash));
+                user.PasswordHash = upgradedHash;
             }
 
             if (!user.IsEmailVerified) return (false, "Please verify your email address before logging in.", string.Empty, string.Empty, null);
@@ -311,6 +349,8 @@ namespace AuthService.Services
                 .Set(u => u.Sessions, activeSessions);
 
             await _mongoDb.Users.UpdateOneAsync(u => u.UserId == user.UserId, update);
+            if (_relationalSync != null)
+                await _relationalSync.SyncUserByIdAsync(user.UserId);
 
             if (_auditService != null)
                 await _auditService.LogAuditAsync(user.UserId, "UserLoggedIn", $"User logged in (session {newSession.SessionId}).");
@@ -322,7 +362,7 @@ namespace AuthService.Services
         public string IssueMfaChallengeToken(string userId) =>
             IdentityDomainRules.CreateMfaChallengeToken(userId, GetRequiredJwtKey());
 
-        public async Task<bool> LogoutAsync(string userId, string? refreshToken = null)
+        public async Task<bool> LogoutAsync(string userId, string? refreshToken = null, string? jti = null, DateTime? accessExpiryUtc = null)
         {
             UpdateResult result;
             if (!string.IsNullOrWhiteSpace(refreshToken))
@@ -332,8 +372,17 @@ namespace AuthService.Services
             }
             else
             {
-                var clearUpdate = Builders<User>.Update.Set(u => u.Sessions, new List<ActiveSession>());
+                var clearUpdate = Builders<User>.Update
+                    .Set(u => u.Sessions, new List<ActiveSession>())
+                    .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp());
                 result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, clearUpdate);
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+            }
+
+            if (_relationalSync != null && !string.IsNullOrWhiteSpace(jti))
+            {
+                await _relationalSync.RevokeJtiAsync(jti, userId, accessExpiryUtc ?? DateTime.UtcNow.AddHours(2), "Logout");
             }
 
             if (result.MatchedCount > 0 && _auditService != null)
@@ -389,7 +438,7 @@ namespace AuthService.Services
                 return (false, "Invalid or expired verification code.");
             }
 
-            string hashedPassword = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
+            string hashedPassword = AuthRelationalSyncService.HashPassword(request.NewPassword);
 
             var update = Builders<User>.Update
                 .Set(u => u.PasswordHash, hashedPassword)
@@ -416,9 +465,9 @@ namespace AuthService.Services
         {
             var user = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
             if (user == null) return (false, "User not found.");
-            if (!BCrypt.Net.BCrypt.Verify(request.OldPassword, user.PasswordHash)) return (false, "Incorrect current password.");
+            if (!AuthRelationalSyncService.VerifyPassword(request.OldPassword, user.PasswordHash, out _)) return (false, "Incorrect current password.");
 
-            string hashedPassword = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
+            string hashedPassword = AuthRelationalSyncService.HashPassword(request.NewPassword);
             var update = Builders<User>.Update
                 .Set(u => u.PasswordHash, hashedPassword)
                 .Set(u => u.RequiresPasswordReset, false)
@@ -522,6 +571,8 @@ namespace AuthService.Services
             }
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
+            if (result.MatchedCount > 0 && _relationalSync != null)
+                await _relationalSync.SyncUserByIdAsync(userId);
             if (result.MatchedCount > 0 && _auditService != null)
                 await _auditService.LogAuditAsync(userId, "ProfileUpdated", "User updated profile fields.");
 
@@ -541,6 +592,8 @@ namespace AuthService.Services
             {
                 if (_securityStampService != null)
                     await _securityStampService.InvalidateUserAsync(userId);
+                if (_relationalSync != null)
+                    await _relationalSync.SyncUserByIdAsync(userId);
                 if (_auditService != null)
                     await _auditService.LogAuditAsync(userId, "AccountDeleted", "User deleted own account.");
             }
@@ -571,7 +624,7 @@ namespace AuthService.Services
         {
             var user = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
             if (user == null) return (false, "User not found");
-            if (!BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash)) return (false, "Incorrect password");
+            if (!AuthRelationalSyncService.VerifyPassword(request.Password, user.PasswordHash, out _)) return (false, "Incorrect password");
 
             var newEmail = request.NewEmail.Trim().ToLowerInvariant();
             var emailExists = await CheckEmailExistsAsync(newEmail);
@@ -669,6 +722,8 @@ namespace AuthService.Services
                 .Set(u => u.LastTotpTimeStep, null);
 
             var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
+            if (result.MatchedCount > 0 && _relationalSync != null)
+                await _relationalSync.SyncUserByIdAsync(userId);
             if (result.MatchedCount > 0 && _auditService != null)
                 await _auditService.LogSecurityEventAsync(userId, "MfaDisabled", "Warning", "MFA disabled on account.");
             return result.MatchedCount > 0 ? (true, "MFA disabled") : (false, "Failed to disable MFA");
@@ -701,7 +756,7 @@ namespace AuthService.Services
             string secret = TotpHelper.GenerateBase32Secret(20);
             string qrCodeUrl = $"otpauth://totp/ExamApp:{Uri.EscapeDataString(user.Email)}?secret={secret}&issuer=ExamApp&digits=6&period=30";
 
-            var update = Builders<User>.Update.Set(u => u.MfaSecret, secret);
+            var update = Builders<User>.Update.Set(u => u.MfaSecret, ProtectMfaSecret(secret));
             await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId, update);
 
             return (true, "MFA setup initialized", secret, qrCodeUrl);
@@ -710,18 +765,20 @@ namespace AuthService.Services
         public async Task<(bool Success, string Message)> VerifyMfaSetupAsync(string userId, string code)
         {
             var user = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
-            if (user == null || string.IsNullOrEmpty(user.MfaSecret)) return (false, "MFA setup not initialized");
+            var mfaSecret = UnprotectMfaSecret(user?.MfaSecret);
+            if (user == null || string.IsNullOrEmpty(mfaSecret)) return (false, "MFA setup not initialized");
 
-            bool isValidCode = TotpHelper.VerifyCode(user.MfaSecret, code);
+            bool isValidCode = TotpHelper.VerifyCode(mfaSecret, code);
             return isValidCode ? (true, "MFA setup verified") : (false, "Invalid authenticator code");
         }
 
         public async Task<(bool Success, string Message)> EnableMfaAsync(string userId, string code)
         {
             var user = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
-            if (user == null || string.IsNullOrEmpty(user.MfaSecret)) return (false, "MFA setup not initialized");
+            var mfaSecret = UnprotectMfaSecret(user?.MfaSecret);
+            if (user == null || string.IsNullOrEmpty(mfaSecret)) return (false, "MFA setup not initialized");
 
-            bool isValidCode = TotpHelper.VerifyCode(user.MfaSecret, code);
+            bool isValidCode = TotpHelper.VerifyCode(mfaSecret, code);
             if (!isValidCode) return (false, "Invalid authenticator code");
 
             var recoveryCodes = GenerateRecoveryCodes();
@@ -743,7 +800,8 @@ namespace AuthService.Services
             if (user == null) return (false, "User not found");
             if (!user.MfaEnabled) return (false, "MFA is not enabled");
 
-            bool isValidCode = TotpHelper.VerifyCode(user.MfaSecret, code) ||
+            var mfaSecret = UnprotectMfaSecret(user.MfaSecret);
+            bool isValidCode = TotpHelper.VerifyCode(mfaSecret, code) ||
                                (!string.IsNullOrWhiteSpace(code) && user.MfaRecoveryCodes.Contains(code.Trim().ToUpperInvariant()));
             if (!isValidCode) return (false, "Invalid authenticator code");
 
@@ -772,7 +830,7 @@ namespace AuthService.Services
             if (user.IsLocked && user.LockoutEnd > DateTime.UtcNow)
                 return (false, $"Account locked until {user.LockoutEnd:u}. Try again later.", string.Empty, string.Empty, null);
 
-            if (!TotpHelper.VerifyCodeWithStep(user.MfaSecret, code, out var matchedStep))
+            if (!TotpHelper.VerifyCodeWithStep(UnprotectMfaSecret(user.MfaSecret), code, out var matchedStep))
             {
                 await HandleFailedLoginAttempt(user, "MfaFailed");
                 return (false, "Invalid authenticator code", string.Empty, string.Empty, null);

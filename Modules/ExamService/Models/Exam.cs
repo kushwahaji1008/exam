@@ -20,6 +20,7 @@ namespace ExamService.Models
         public string ExamId { get; set; } = string.Empty;
 
         public string CourseId { get; set; } = string.Empty;
+        public string ExamSeriesId { get; set; } = string.Empty;
 
         [Required]
         public string Title { get; set; } = string.Empty;
@@ -145,6 +146,7 @@ namespace ExamService.Models
     public class CreateExamRequest
     {
         public string CourseId { get; set; } = string.Empty;
+        public string? ExamSeriesId { get; set; }
 
         [Required]
         public string Title { get; set; } = string.Empty;
@@ -240,6 +242,7 @@ namespace ExamService.Models
         public string Id { get; set; } = string.Empty;
         public string ExamId { get; set; } = string.Empty;
         public string CourseId { get; set; } = string.Empty;
+        public string ExamSeriesId { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public string ThumbnailUrl { get; set; } = string.Empty;
@@ -382,12 +385,15 @@ namespace ExamService.Models
     public class AutoCreateExamRequest : AutoGenerateExamQuestionsRequest
     {
         public string CourseId { get; set; } = string.Empty;
+        public string? ExamSeriesId { get; set; }
         [Required]
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public string ThumbnailUrl { get; set; } = string.Empty;
         [Range(1, 1440)]
         public int DurationMinutes { get; set; } = 60;
+        public DateTime? ScheduledStartTime { get; set; }
+        public DateTime? ScheduledEndTime { get; set; }
         public ExamType Type { get; set; } = ExamType.MCQ;
         public ExamStatus Status { get; set; } = ExamStatus.Draft;
         public double? PassingMarks { get; set; }

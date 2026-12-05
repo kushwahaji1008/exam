@@ -46,6 +46,10 @@ public class MongoDbService : IMongoIndexDefinitionProvider
             Builders<Exam>.IndexKeys.Ascending(e => e.ParentExamId).Ascending(e => e.Version),
             new CreateIndexOptions { Sparse = true, Name = "idx_exams_parent_version" }), _logger, cancellationToken);
 
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.ExamSeriesId).Descending(e => e.CreatedAt),
+            new CreateIndexOptions { Sparse = true, Name = "idx_exams_seriesId" }), _logger, cancellationToken);
+
         await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
             Builders<ExamSeries>.IndexKeys.Ascending(s => s.SeriesId),
             new CreateIndexOptions { Unique = true, Name = "idx_exam_series_id_unique" }), _logger, cancellationToken);
@@ -53,8 +57,21 @@ public class MongoDbService : IMongoIndexDefinitionProvider
         await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
             Builders<ExamSeries>.IndexKeys.Ascending(s => s.IsPublished).Descending(s => s.CreatedAt),
             new CreateIndexOptions { Name = "idx_exam_series_published" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
+            Builders<ExamSeries>.IndexKeys.Ascending(s => s.IsArchived).Descending(s => s.CreatedAt),
+            new CreateIndexOptions { Name = "idx_exam_series_archived" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(SeriesPracticeTestSessions, new CreateIndexModel<ExamSeriesPracticeSession>(
+            Builders<ExamSeriesPracticeSession>.IndexKeys
+                .Ascending(s => s.SeriesId)
+                .Ascending(s => s.UserId)
+                .Descending(s => s.StartedAtUtc),
+            new CreateIndexOptions { Name = "idx_series_practice_user_started" }), _logger, cancellationToken);
     }
 
     public IMongoCollection<Exam> Exams => _database.GetCollection<Exam>("exams");
     public IMongoCollection<ExamSeries> ExamSeries => _database.GetCollection<ExamSeries>("exam_series");
+    public IMongoCollection<ExamSeriesPracticeSession> SeriesPracticeTestSessions =>
+        _database.GetCollection<ExamSeriesPracticeSession>("exam_series_practice_tests");
 }

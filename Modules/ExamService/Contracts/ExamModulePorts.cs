@@ -34,6 +34,59 @@ namespace ExamService.Services
             bool publishResults = false,
             CancellationToken cancellationToken = default);
     }
+
+    public sealed record SeriesPracticeSubjectInfo(string Id, string Name, string CategoryId, int QuestionCount);
+    public sealed record SeriesPracticeTopicInfo(string Id, string Name, string SubjectId, int QuestionCount);
+    public sealed record SeriesPracticeOptionSource(string Id, string Text);
+    public sealed record SeriesPracticeSourceQuestion(
+        string QuestionId,
+        string QuestionText,
+        string Type,
+        List<SeriesPracticeOptionSource> Options,
+        string? CodeSnippet,
+        string? ImageUrl,
+        string? CorrectAnswer,
+        List<string> CorrectOptions,
+        string? Explanation);
+
+    public sealed record SeriesPracticeCatalogDto(
+        int TotalPracticeQuestions,
+        List<SeriesPracticeSubjectInfo> Subjects,
+        List<SeriesPracticeTopicInfo> Topics);
+
+    public sealed record SeriesAnalyticsSummaryDto(
+        string SeriesId,
+        string Title,
+        int TotalExams,
+        int PublishedExams,
+        int MaterialsCount,
+        int EnrolledStudents,
+        int TotalAttempts,
+        int UniqueAttemptingStudents,
+        double AverageScorePercentage,
+        double ParticipationRatePercentage);
+
+    public interface IExamSeriesAccessAndContentPort
+    {
+        Task<bool> HasSeriesAccessAsync(string userId, string seriesId, CancellationToken cancellationToken = default);
+        Task<int> GetSeriesEnrollmentCountAsync(string seriesId, CancellationToken cancellationToken = default);
+        string SignMediaUrl(string rawUrl, string userId);
+        bool IsLocalPlatformMedia(string rawUrl);
+        Task SyncSeriesCatalogSqlAsync(ExamSeries series, CancellationToken cancellationToken = default);
+        Task SyncExamSeriesMappingSqlAsync(Exam exam, CancellationToken cancellationToken = default);
+        Task RemoveExamSeriesMappingSqlAsync(string examId, CancellationToken cancellationToken = default);
+        Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(CancellationToken cancellationToken = default);
+        Task<List<SeriesPracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+            string? subjectId,
+            string? topicId,
+            string? difficultyId,
+            int count,
+            CancellationToken cancellationToken = default);
+        Task<SeriesAnalyticsSummaryDto> GetSeriesAnalyticsAsync(
+            ExamSeries series,
+            List<Exam> exams,
+            CancellationToken cancellationToken = default);
+    }
 }
 
 namespace ExamService.Controllers.V1

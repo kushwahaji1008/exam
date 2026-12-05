@@ -50,17 +50,20 @@ namespace ResultService.Services
         private readonly IAttemptEvaluationSource? _evaluationSource;
         private readonly IBackgroundJobQueue? _backgroundJobQueue;
         private readonly IResultDisplayLookup? _displayLookup;
+        private readonly IStudyActivityRecorderPort? _studyRecorder;
 
         public EvaluationService(
             MongoDbService mongoDb,
             IAttemptEvaluationSource? evaluationSource = null,
             IBackgroundJobQueue? backgroundJobQueue = null,
-            IResultDisplayLookup? displayLookup = null)
+            IResultDisplayLookup? displayLookup = null,
+            IStudyActivityRecorderPort? studyRecorder = null)
         {
             _mongoDb = mongoDb;
             _evaluationSource = evaluationSource;
             _backgroundJobQueue = backgroundJobQueue;
             _displayLookup = displayLookup;
+            _studyRecorder = studyRecorder;
         }
 
         private async Task EnqueuePostEvaluationJobsAsync(
@@ -350,6 +353,18 @@ namespace ResultService.Services
                     result.Id,
                     result.AttemptId,
                     result.IsPassed);
+
+                if (_studyRecorder != null && result.IsPassed && !string.IsNullOrWhiteSpace(result.UserId))
+                {
+                    await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
+                        UserId: result.UserId,
+                        EventType: "ExamPassed",
+                        SourceModule: "ResultService",
+                        SourceEntityId: result.ExamId,
+                        QuestionsCount: result.Breakdown?.Count ?? 1,
+                        CorrectCount: result.Breakdown?.Count(b => b.IsCorrect) ?? 1,
+                        DedupeKey: $"exam_pass:{result.Id}"));
+                }
             }
 
             return res.MatchedCount > 0;
@@ -816,9 +831,11 @@ namespace ResultService.Services
             return await _mongoDb.Results.Find(filter).SortByDescending(r => r.TotalScore).ToListAsync();
         }
 
-        public async Task<byte[]> ExportResultsCsvAsync(ExportFilterRequest req)
+        public async Task<byte[]> ExportResultsCsvAsync(ExportFilterRequest req) =>
+            FormatResultsCsv(await QueryFilteredResultsAsync(req));
+
+        public static byte[] FormatResultsCsv(IEnumerable<ExamResult> results)
         {
-            var results = await QueryFilteredResultsAsync(req);
             var sb = new StringBuilder();
             sb.AppendLine("ResultId,AttemptId,ExamId,UserId,TotalScore,MaxScore,Percentage,IsPassed,Status,CalculatedAt");
             foreach (var r in results)
@@ -839,14 +856,16 @@ namespace ResultService.Services
             return Encoding.UTF8.GetBytes(sb.ToString());
         }
 
-        public async Task<byte[]> ExportResultsPdfAsync(ExportFilterRequest req)
+        public async Task<byte[]> ExportResultsPdfAsync(ExportFilterRequest req) =>
+            FormatResultsPdf(await QueryFilteredResultsAsync(req), req.ExamId);
+
+        public static byte[] FormatResultsPdf(IReadOnlyCollection<ExamResult> results, string? examIdFilter = null)
         {
-            var results = await QueryFilteredResultsAsync(req);
             var lines = new List<string>
             {
                 $"Generated At (UTC): {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}",
                 $"Total Records: {results.Count}",
-                $"Filter ExamId: {req.ExamId ?? "ALL"}",
+                $"Filter ExamId: {examIdFilter ?? "ALL"}",
                 "----------------------------------------------------------------"
             };
 

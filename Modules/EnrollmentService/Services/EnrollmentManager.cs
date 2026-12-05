@@ -232,8 +232,19 @@ namespace EnrollmentService.Services
 
             var series = await _examCatalog.GetSeriesInfoAsync(seriesId);
             if (series == null) return (false, "Exam series not found.");
+            if (series.IsArchived) return (false, "This exam series is archived and closed for new enrollments.");
+            if (series.AccessEndUtc.HasValue && DateTime.UtcNow > series.AccessEndUtc.Value)
+                return (false, "Enrollment window for this exam series has ended.");
             if (!series.HasValidPricing)
                 return (false, "Exam series pricing configuration is invalid.");
+
+            if (series.MaxEnrollments.HasValue && series.MaxEnrollments.Value > 0)
+            {
+                var currentActiveCount = await _seriesEnrollments
+                    .CountDocumentsAsync(e => e.SeriesId == series.SeriesId && e.Status == EnrollmentStatus.Active);
+                if (currentActiveCount >= series.MaxEnrollments.Value)
+                    return (false, "This exam series has reached its maximum enrollment capacity.");
+            }
 
             decimal truePrice = RoundCoins(series.EffectivePrice);
 

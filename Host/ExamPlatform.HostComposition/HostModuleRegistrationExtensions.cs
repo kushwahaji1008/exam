@@ -22,6 +22,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<AuthService.Services.MongoDbService>();
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<AuthService.Services.MongoDbService>());
         services.AddScoped<AuthService.Services.AuthSecurityStampService>();
+        services.AddScoped<AuthService.Services.AuthRelationalSyncService>();
         services.AddScoped<ITokenSecurityValidator>(sp => sp.GetRequiredService<AuthService.Services.AuthSecurityStampService>());
         services.AddScoped<AuthService.Services.IReferralRewardHandler, AuthReferralRewardAdapter>();
         services.AddScoped<AuthService.Services.AuthenticationService>();
@@ -37,6 +38,8 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<ExamService.Controllers.V1.IExamQuestionDetailResolver, ExamQuestionDetailResolver>();
         services.AddScoped<ExamService.Services.IExamQuestionAutomation, ExamQuestionAutomationAdapter>();
         services.AddScoped<ExamService.Services.IExamAnswerKeyEvaluationPort, ExamAnswerKeyEvaluationAdapter>();
+        services.AddScoped<ExamService.Services.IExamSeriesAccessAndContentPort, ExamSeriesAccessAndContentAdapter>();
+        services.AddScoped<ExamPlatform.BuildingBlocks.Abstractions.IStaffScopeAuthorizationPort, StaffScopeAuthorizationAdapter>();
         services.AddScoped<ExamService.Services.ExamManagementService>();
         services.AddScoped<ExamService.Services.ExamSeriesManagementService>();
 
@@ -127,6 +130,15 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<CourseService.Services.ICourseMediaSigner, PlatformMediaSignerAdapter>();
         services.AddScoped<VideoClassesService.Services.IVideoMediaSigner, PlatformMediaSignerAdapter>();
 
+        // --- PlatformEngagementService ---
+        services.AddScoped<PlatformEngagementService.Contracts.IEngagementDirectoryAndCatalogPort, EngagementDirectoryAdapter>();
+        services.AddScoped<IRealtimeNotificationDispatcher, RealtimeNotificationDispatcherAdapter>();
+        services.AddScoped<PlatformEngagementService.Services.TeacherConnectionService>();
+        services.AddScoped<PlatformEngagementService.Services.LeaderboardAndPointsService>();
+        services.AddScoped<PlatformEngagementService.Services.StudyTrackingService>();
+        services.AddScoped<IStudyActivityRecorderPort>(sp => sp.GetRequiredService<PlatformEngagementService.Services.StudyTrackingService>());
+        services.AddScoped<PlatformEngagementService.Services.PresenceAndMonitoringService>();
+
         // --- Domain Integration Event Consumers ---
         services.AddScoped<AnalyticsIntegrationEventHandler>();
         services.AddScoped<IIntegrationEventHandler<EnrollmentActivatedIntegrationEvent>>(sp =>
@@ -148,6 +160,7 @@ public static class HostModuleRegistrationExtensions
         services.AddHostedService<OutboxProcessorWorker>();
         services.AddHostedService<AttemptExpirationWorker>();
         services.AddHostedService<BackgroundJobWorker>();
+        services.AddHostedService<PlatformEngagementService.Services.PresenceAndLeaderboardWorker>();
         return services;
     }
 }

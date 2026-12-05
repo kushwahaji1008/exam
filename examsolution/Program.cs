@@ -266,6 +266,7 @@ app.MapRazorPages();
 app.MapHub<ProctoringService.Hubs.ProctoringHub>("/hubs/proctoring");
 app.MapHub<NotificationService.Hubs.NotificationHub>("/hubs/notifications");
 app.MapHub<VideoClassesService.Hubs.LiveClassHub>("/hubs/liveclass");
+app.MapHub<PlatformEngagementService.Hubs.PresenceHub>("/hubs/presence");
 
 // Health check endpoints (/health & /health/live for fast liveness; /health/ready verifies MongoDB & index readiness)
 app.MapHealthChecks("/health", new HealthCheckOptions

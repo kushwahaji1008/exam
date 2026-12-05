@@ -72,7 +72,13 @@ namespace AuthService.Controllers.V1
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
 
-            await _authService.LogoutAsync(userId, body?.RefreshToken ?? refreshToken);
+            var jti = User.FindFirst(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Jti)?.Value;
+            DateTime? expUtc = null;
+            var expRaw = User.FindFirst(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Exp)?.Value;
+            if (long.TryParse(expRaw, out var expSeconds))
+                expUtc = DateTimeOffset.FromUnixTimeSeconds(expSeconds).UtcDateTime;
+
+            await _authService.LogoutAsync(userId, body?.RefreshToken ?? refreshToken, jti, expUtc);
             return Ok(new { message = "Logged out successfully" });
         }
 

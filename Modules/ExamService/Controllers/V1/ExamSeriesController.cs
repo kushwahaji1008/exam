@@ -34,10 +34,11 @@ namespace ExamService.Controllers.V1
 
         [HttpGet]
         [AllowAnonymous]
-        public async Task<IActionResult> GetAllSeries([FromQuery] string? search = null)
+        public async Task<IActionResult> GetAllSeries([FromQuery] string? search = null, [FromQuery] bool includeArchived = false)
         {
             var publishedOnly = !ExamAuthorizationHelper.IsStaff(User);
-            var series = await _seriesService.GetAllSeriesAsync(publishedOnly, search);
+            bool showArchived = includeArchived && ExamAuthorizationHelper.IsStaff(User);
+            var series = await _seriesService.GetAllSeriesFilteredAsync(publishedOnly, showArchived, search);
             if (ExamAuthorizationHelper.IsStaff(User) && !ExamAuthorizationHelper.IsAdmin(User))
             {
                 var userId = ExamAuthorizationHelper.GetUserId(User);
@@ -69,7 +70,7 @@ namespace ExamService.Controllers.V1
             if (!series.IsPublished && !ExamAuthorizationHelper.CanManage(User, series.CreatedBy))
                 return User.Identity?.IsAuthenticated == true ? Forbid() : Unauthorized();
 
-            var rawExams = await _examService.GetExamsByIdsAsync(series.ExamIds);
+            var rawExams = await _seriesService.GetSeriesExamsScopedAsync(series);
             bool isStaff = ExamAuthorizationHelper.IsStaff(User);
             var userId = ExamAuthorizationHelper.GetUserId(User);
 
@@ -165,7 +166,7 @@ namespace ExamService.Controllers.V1
             if (series == null) return NotFound(new { message = "Exam series not found." });
             if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
 
-            var result = await _seriesService.RemoveExamFromSeriesAsync(seriesId, examId);
+            var result = await _seriesService.ClearExamSeriesAssociationOnRemoveAsync(seriesId, examId);
             if (!result.Success) return NotFound(new { message = result.Message });
             return Ok(new { message = result.Message });
         }

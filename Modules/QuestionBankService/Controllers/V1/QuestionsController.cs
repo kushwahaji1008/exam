@@ -56,6 +56,109 @@ namespace QuestionBankService.Controllers.V1
             return Ok(questions.Select(QuestionService.ToQuestionDto).ToList());
         }
 
+        [HttpGet("paged")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetPagedQuestions(
+            [FromQuery] string? categoryId = null,
+            [FromQuery] string? difficultyId = null,
+            [FromQuery] string? subjectId = null,
+            [FromQuery] string? topicId = null,
+            [FromQuery] string? subtopicId = null,
+            [FromQuery] string? chapterId = null,
+            [FromQuery] string? examSeriesId = null,
+            [FromQuery] string? courseId = null,
+            [FromQuery] string? language = null,
+            [FromQuery] QuestionStatus? status = null,
+            [FromQuery] QuestionType? type = null,
+            [FromQuery] string? search = null,
+            [FromQuery] int page = 1,
+            [FromQuery] int pageSize = 25,
+            CancellationToken cancellationToken = default)
+        {
+            var (items, totalCount, safePage, safeSize) = await _questionService.GetQuestionsPagedAsync(
+                categoryId, difficultyId, subjectId, topicId, subtopicId, chapterId,
+                examSeriesId, courseId, language, status, type, search,
+                includeArchived: status == QuestionStatus.Archived,
+                page: page, pageSize: pageSize,
+                ownerFilterUserId: IsAdmin() ? null : GetUserId(),
+                ct: cancellationToken);
+
+            return Ok(new
+            {
+                items = items.Select(QuestionService.ToQuestionDto).ToList(),
+                totalCount,
+                page = safePage,
+                pageSize = safeSize,
+                totalPages = (int)Math.Ceiling(totalCount / (double)safeSize)
+            });
+        }
+
+        [HttpPost("check-duplicate")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> CheckDuplicateQuestion(
+            [FromBody] CreateQuestionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            var candidate = new Question
+            {
+                QuestionText = request.QuestionText,
+                Type = request.Type,
+                Options = request.Options ?? new List<QuestionOption>(),
+                Language = string.IsNullOrWhiteSpace(request.Language) ? "en" : request.Language.Trim(),
+                MatchPairs = request.MatchPairs ?? new List<MatchPair>(),
+                AssertionText = request.AssertionText,
+                ReasonText = request.ReasonText,
+                NumericalAnswer = request.NumericalAnswer
+            };
+            var (isDuplicate, matchingIds, contentHash) = await _questionService.CheckDuplicateQuestionAsync(candidate, cancellationToken);
+            return Ok(new { isDuplicate, matchingIds, contentHash });
+        }
+
+        [HttpGet("partitions")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetPartitionStatistics(CancellationToken cancellationToken = default) =>
+            Ok(await _questionService.GetPartitionStatisticsAsync(cancellationToken));
+
+        [HttpGet("~/api/v{version:apiVersion}/subtopics")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetSubtopics([FromQuery] string? topicId = null) =>
+            Ok(await _questionService.GetSubtopicsAsync(topicId));
+
+        [HttpPost("~/api/v{version:apiVersion}/subtopics")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> CreateSubtopic([FromBody] Subtopic request)
+        {
+            var created = await _questionService.CreateSubtopicAsync(request);
+            return Ok(new { message = "Subtopic created", subtopic = created });
+        }
+
+        [HttpDelete("~/api/v{version:apiVersion}/subtopics/{subtopicId}")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> DeleteSubtopic(string subtopicId) =>
+            await _questionService.DeleteSubtopicAsync(subtopicId)
+                ? Ok(new { message = "Subtopic deleted" })
+                : NotFound(new { message = "Subtopic not found" });
+
+        [HttpGet("~/api/v{version:apiVersion}/chapters")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetChapters([FromQuery] string? subjectId = null, [FromQuery] string? topicId = null) =>
+            Ok(await _questionService.GetChaptersAsync(subjectId, topicId));
+
+        [HttpPost("~/api/v{version:apiVersion}/chapters")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> CreateChapter([FromBody] Chapter request)
+        {
+            var created = await _questionService.CreateChapterAsync(request);
+            return Ok(new { message = "Chapter created", chapter = created });
+        }
+
+        [HttpDelete("~/api/v{version:apiVersion}/chapters/{chapterId}")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> DeleteChapter(string chapterId) =>
+            await _questionService.DeleteChapterAsync(chapterId)
+                ? Ok(new { message = "Chapter deleted" })
+                : NotFound(new { message = "Chapter not found" });
+
         [HttpPost]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> CreateQuestion([FromBody] CreateQuestionRequest request)

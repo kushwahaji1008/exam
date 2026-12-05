@@ -19,6 +19,7 @@ namespace ExamAttemptService.Services
         private readonly IUnitOfWork? _unitOfWork;
         private readonly ILogger<AttemptManagementService>? _logger;
         private readonly IOutboxWakeupSignal? _wakeupSignal;
+        private readonly IStudyActivityRecorderPort? _studyRecorder;
 
         public AttemptManagementService(
             MongoDbService mongoDb,
@@ -28,7 +29,8 @@ namespace ExamAttemptService.Services
             IUnitOfWork? unitOfWork = null,
             ILogger<AttemptManagementService>? logger = null,
             IAttemptReopenedHandler? reopenedHandler = null,
-            IOutboxWakeupSignal? wakeupSignal = null)
+            IOutboxWakeupSignal? wakeupSignal = null,
+            IStudyActivityRecorderPort? studyRecorder = null)
         {
             _mongoDb = mongoDb;
             _examProvider = examProvider;
@@ -38,6 +40,7 @@ namespace ExamAttemptService.Services
             _unitOfWork = unitOfWork;
             _logger = logger;
             _wakeupSignal = wakeupSignal;
+            _studyRecorder = studyRecorder;
         }
 
         #region 1. Attempts (CRUD & Validation)
@@ -390,6 +393,19 @@ namespace ExamAttemptService.Services
 
             var eventType = autoSubmit ? EventType.ForceSubmitted : EventType.Submitted;
             await LogActivityEventAsync(attemptId, eventType, autoSubmit ? "Exam force/auto submitted" : "Exam submitted", null, claimed.ExamId, claimed.StudentId);
+
+            if (_studyRecorder != null && !string.IsNullOrWhiteSpace(claimed.StudentId))
+            {
+                await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
+                    UserId: claimed.StudentId,
+                    EventType: "ExamAttempted",
+                    SourceModule: "ExamAttemptService",
+                    SourceEntityId: claimed.ExamId,
+                    DurationSeconds: (int)Math.Clamp(timeSpent * 60, 60, 10800),
+                    QuestionsCount: Math.Max(1, claimed.Answers?.Count ?? 0),
+                    CorrectCount: 0,
+                    DedupeKey: $"exam_attempt:{claimed.Id}"));
+            }
 
             if (_submittedHandler != null)
             {

@@ -32,12 +32,30 @@ namespace QuestionBankService.Models
         public string? ImageUrl { get; set; }
         public string? CodeSnippet { get; set; }
 
-        // Metadata (Classification)
+        // Metadata (Classification & Partitioning)
         public string DifficultyId { get; set; } = string.Empty; // Changed to support dynamic Difficulty CRUD
         public string? CategoryId { get; set; }
         public string? SubjectId { get; set; }
         public string? TopicId { get; set; }
+        public string? SubtopicId { get; set; }
+        public string? ChapterId { get; set; }
+        public string? ExamSeriesId { get; set; }
+        public string? CourseId { get; set; }
+        public string Language { get; set; } = "en";
+        public double DefaultMarks { get; set; } = 1.0;
+        public double DefaultNegativeMarks { get; set; } = 0.0;
+        public string? ContentHash { get; set; }
         public List<string> Tags { get; set; } = new();
+
+        // Specialized Question-Type Payloads
+        public List<MatchPair> MatchPairs { get; set; } = new();
+        public string? AssertionText { get; set; }
+        public string? ReasonText { get; set; }
+        public double? NumericalAnswer { get; set; }
+        public double? NumericalTolerance { get; set; }
+        public string? NumericalUnit { get; set; }
+        public string? PassageId { get; set; }
+        public string? PassageText { get; set; }
 
         // Lifecycle, Review & Versioning
         public QuestionStatus Status { get; set; } = QuestionStatus.Draft;
@@ -76,6 +94,64 @@ namespace QuestionBankService.Models
         public string Id { get; set; } = Guid.NewGuid().ToString();
         public string Text { get; set; } = string.Empty;
         public string? ImageUrl { get; set; }
+    }
+
+    public class MatchPair
+    {
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+        public string LeftText { get; set; } = string.Empty;
+        public string RightText { get; set; } = string.Empty;
+    }
+
+    [BsonIgnoreExtraElements]
+    public class QuestionBankMetadataPartition
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = string.Empty;
+        public QuestionType Type { get; set; }
+        public string PartitionCollection { get; set; } = "question_bank_mcq";
+        public string? CategoryId { get; set; }
+        public string? SubjectId { get; set; }
+        public string? TopicId { get; set; }
+        public string? SubtopicId { get; set; }
+        public string? ChapterId { get; set; }
+        public string? ExamSeriesId { get; set; }
+        public string? CourseId { get; set; }
+        public string DifficultyId { get; set; } = string.Empty;
+        public string Language { get; set; } = "en";
+        public double DefaultMarks { get; set; } = 1.0;
+        public double DefaultNegativeMarks { get; set; } = 0.0;
+        public string? ContentHash { get; set; }
+        public List<string> Tags { get; set; } = new();
+        public QuestionStatus Status { get; set; }
+        public bool IsExamExclusive { get; set; }
+        public string? ExclusiveExamId { get; set; }
+        public string CreatedBy { get; set; } = string.Empty;
+        public bool IsActive { get; set; } = true;
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    [BsonIgnoreExtraElements]
+    public class QuestionTypePartitionDocument
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = string.Empty;
+        public string QuestionText { get; set; } = string.Empty;
+        public QuestionType Type { get; set; }
+        public List<QuestionOption> Options { get; set; } = new();
+        public List<MatchPair> MatchPairs { get; set; } = new();
+        public string? AssertionText { get; set; }
+        public string? ReasonText { get; set; }
+        public double? NumericalAnswer { get; set; }
+        public double? NumericalTolerance { get; set; }
+        public string? NumericalUnit { get; set; }
+        public string? PassageId { get; set; }
+        public string? PassageText { get; set; }
+        public string? CodeSnippet { get; set; }
+        public string? ImageUrl { get; set; }
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }
 
     public class ReviewLog
@@ -118,6 +194,28 @@ namespace QuestionBankService.Models
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }
 
+    public class Subtopic
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+        public string TopicId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    public class Chapter
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+        public string SubjectId { get; set; } = string.Empty;
+        public string? TopicId { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public int OrderIndex { get; set; } = 0;
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+
     public class Tag
     {
         [BsonId]
@@ -147,7 +245,11 @@ namespace QuestionBankService.Models
         Subjective,       // Short Answer
         LongAnswer,       // Essay Type
         CodeEvaluation,   // Programming Questions
-        FillInTheBlanks
+        FillInTheBlanks,
+        MatchFollowing,
+        AssertionReason,
+        Numerical,
+        PassageBased
     }
 
     // Note: Replaced your old static DifficultyLevel enum with dynamic Difficulty entity above, 
@@ -185,6 +287,17 @@ namespace QuestionBankService.Models
         public string? CategoryId { get; set; }
         public string? SubjectId { get; set; }
         public string? TopicId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SubtopicId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ChapterId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ExamSeriesId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CourseId { get; set; }
+        public string Language { get; set; } = "en";
+        public double DefaultMarks { get; set; } = 1.0;
+        public double DefaultNegativeMarks { get; set; } = 0.0;
         public List<string> Tags { get; set; } = new();
 
         public string? ImageUrl { get; set; }
@@ -194,6 +307,22 @@ namespace QuestionBankService.Models
         public List<string> CorrectOptions { get; set; } = new();
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Explanation { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<MatchPair>? MatchPairs { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? AssertionText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ReasonText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? NumericalAnswer { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? NumericalTolerance { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? NumericalUnit { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PassageId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PassageText { get; set; }
     }
 
     public class OptionRequest
@@ -232,6 +361,17 @@ namespace QuestionBankService.Models
         public string? CategoryId { get; set; }
         public string? SubjectId { get; set; }
         public string? TopicId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SubtopicId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ChapterId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ExamSeriesId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CourseId { get; set; }
+        public string Language { get; set; } = "en";
+        public double DefaultMarks { get; set; } = 1.0;
+        public double DefaultNegativeMarks { get; set; } = 0.0;
         public List<string> Tags { get; set; } = new();
 
         public string? ImageUrl { get; set; }
@@ -241,6 +381,22 @@ namespace QuestionBankService.Models
         public List<string> CorrectOptions { get; set; } = new();
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Explanation { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<MatchPair>? MatchPairs { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? AssertionText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ReasonText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? NumericalAnswer { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? NumericalTolerance { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? NumericalUnit { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PassageId { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PassageText { get; set; }
 
         public QuestionStatus Status { get; set; }
         public int Version { get; set; }

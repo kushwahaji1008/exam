@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using ResultService.Models;
@@ -13,14 +14,27 @@ namespace ResultService.Controllers
     public class ResultsController : ControllerBase
     {
         private readonly EvaluationService _evalService;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ResultsController(EvaluationService evalService)
+        public ResultsController(
+            EvaluationService evalService,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _evalService = evalService;
+            _scopeAuth = scopeAuth;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
+        private string? GetUserRole() => User.FindFirst(ClaimTypes.Role)?.Value ?? User.FindFirst("role")?.Value;
         private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+
+        private async Task<IActionResult?> AuthorizeStaffExamAsync(string examId)
+        {
+            if (_scopeAuth == null || User.IsInRole("SuperAdmin")) return null;
+            return await _scopeAuth.CanAccessExamAsync(examId, GetUserId(), GetUserRole())
+                ? null
+                : Forbid();
+        }
 
         // ==========================================
         // 1. CORE & LIFECYCLE
@@ -29,7 +43,27 @@ namespace ResultService.Controllers
         public async Task<IActionResult> GetAllResults()
         {
             if (IsStaff())
-                return Ok(await _evalService.GetAllResultsAsync());
+            {
+                var all = await _evalService.GetAllResultsAsync();
+                if (_scopeAuth != null && !User.IsInRole("SuperAdmin"))
+                {
+                    var uid = GetUserId();
+                    var role = GetUserRole();
+                    var cache = new Dictionary<string, bool>(StringComparer.Ordinal);
+                    var scoped = new List<ExamResult>();
+                    foreach (var r in all)
+                    {
+                        if (!cache.TryGetValue(r.ExamId, out var ok))
+                        {
+                            ok = await _scopeAuth.CanAccessExamAsync(r.ExamId, uid, role);
+                            cache[r.ExamId] = ok;
+                        }
+                        if (ok) scoped.Add(r);
+                    }
+                    all = scoped;
+                }
+                return Ok(all);
+            }
 
             var userId = GetUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
@@ -43,7 +77,12 @@ namespace ResultService.Controllers
         {
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
-            if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (result.UserId != GetUserId()) return Forbid();
             if (!IsStaff() && result.Status != ResultStatus.Published)
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
@@ -55,6 +94,11 @@ namespace ResultService.Controllers
         public async Task<IActionResult> EvaluateAttempt(string attemptId, [FromQuery] bool recalculate = false)
         {
             var evaluated = await _evalService.EvaluateAttemptAsync(attemptId, recalculate);
+            if (evaluated != null && !User.IsInRole("System") && !User.IsInRole("SuperAdmin"))
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(evaluated.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
             return evaluated != null ? Ok(evaluated) : NotFound(new { message = "Attempt could not be evaluated or was not found." });
         }
 
@@ -62,6 +106,12 @@ namespace ResultService.Controllers
         {
             var existing = await _evalService.GetResultByIdAsync(resultId);
             if (existing == null) return NotFound(new { success = false, message = "Result not found." });
+
+            if (!User.IsInRole("System"))
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(existing.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
 
             var success = await _evalService.ChangeStatusAsync(resultId, targetStatus);
             return success
@@ -102,6 +152,16 @@ namespace ResultService.Controllers
             if (request?.ResultIds == null || request.ResultIds.Count == 0)
                 return BadRequest(new { success = false, message = "At least one resultId is required." });
 
+            if (_scopeAuth != null && !User.IsInRole("SuperAdmin"))
+            {
+                foreach (var rid in request.ResultIds)
+                {
+                    var res = await _evalService.GetResultByIdAsync(rid);
+                    if (res != null && !await _scopeAuth.CanAccessExamAsync(res.ExamId, GetUserId(), GetUserRole()))
+                        return Forbid();
+                }
+            }
+
             var success = await _evalService.BulkPublishAsync(request.ResultIds);
             return success
                 ? Ok(new { success = true })
@@ -117,6 +177,8 @@ namespace ResultService.Controllers
         {
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound();
+            var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+            if (scopeErr != null) return scopeErr;
             return Ok(result.Breakdown.Where(q => q.NeedsManualGrading));
         }
 
@@ -126,6 +188,8 @@ namespace ResultService.Controllers
         {
             var existing = await _evalService.GetResultByIdAsync(resultId);
             if (existing == null) return NotFound(new { message = "Result not found" });
+            var scopeErr = await AuthorizeStaffExamAsync(existing.ExamId);
+            if (scopeErr != null) return scopeErr;
 
             var success = await _evalService.FinalizeManualReviewAsync(resultId);
             return success
@@ -139,6 +203,10 @@ namespace ResultService.Controllers
         {
             var userId = GetUserId();
             if (string.IsNullOrEmpty(userId)) return Forbid();
+            var existing = await _evalService.GetResultByIdAsync(resultId);
+            if (existing == null) return NotFound(new { success = false, message = "Result not found." });
+            var scopeErr = await AuthorizeStaffExamAsync(existing.ExamId);
+            if (scopeErr != null) return scopeErr;
 
             var success = await _evalService.GradeQuestionAsync(resultId, questionId, req.Score, userId);
             return success
@@ -152,6 +220,10 @@ namespace ResultService.Controllers
         {
             var userId = GetUserId();
             if (string.IsNullOrEmpty(userId)) return Forbid();
+            var existing = await _evalService.GetResultByIdAsync(resultId);
+            if (existing == null) return NotFound(new { success = false, message = "Result not found." });
+            var scopeErr = await AuthorizeStaffExamAsync(existing.ExamId);
+            if (scopeErr != null) return scopeErr;
 
             var success = await _evalService.GradeQuestionAsync(resultId, questionId, req.NewScore, userId, req.Reason);
             return success
@@ -167,7 +239,12 @@ namespace ResultService.Controllers
         {
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
-            if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (result.UserId != GetUserId()) return Forbid();
             if (!IsStaff() && result.Status != ResultStatus.Published)
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
@@ -180,7 +257,12 @@ namespace ResultService.Controllers
         {
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
-            if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (result.UserId != GetUserId()) return Forbid();
             if (!IsStaff() && result.Status != ResultStatus.Published)
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
@@ -206,7 +288,12 @@ namespace ResultService.Controllers
         {
             var result = await _evalService.GetResultByIdAsync(resultId);
             if (result == null) return NotFound(new { message = "Result not found" });
-            if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (result.UserId != GetUserId()) return Forbid();
             if (!IsStaff() && result.Status != ResultStatus.Published)
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
 
@@ -226,15 +313,48 @@ namespace ResultService.Controllers
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
         public async Task<IActionResult> ExportCsv([FromBody] ExportFilterRequest req)
         {
-            var fileBytes = await _evalService.ExportResultsCsvAsync(req);
+            if (!string.IsNullOrWhiteSpace(req?.ExamId))
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(req.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            var filtered = await QueryScopedExportResultsAsync(req ?? new ExportFilterRequest());
+            var fileBytes = EvaluationService.FormatResultsCsv(filtered);
             return File(fileBytes, "text/csv", $"results_{DateTime.UtcNow:yyyyMMddHHmmss}.csv");
+        }
+
+        private async Task<List<ExamResult>> QueryScopedExportResultsAsync(ExportFilterRequest req)
+        {
+            var results = await _evalService.QueryFilteredResultsAsync(req);
+            if (_scopeAuth == null || User.IsInRole("SuperAdmin"))
+                return results;
+
+            var uid = GetUserId();
+            var role = GetUserRole();
+            var cache = new Dictionary<string, bool>(StringComparer.Ordinal);
+            var scoped = new List<ExamResult>();
+            foreach (var r in results)
+            {
+                if (!cache.TryGetValue(r.ExamId, out var ok))
+                {
+                    ok = await _scopeAuth.CanAccessExamAsync(r.ExamId, uid, role);
+                    cache[r.ExamId] = ok;
+                }
+                if (ok) scoped.Add(r);
+            }
+            return scoped;
         }
 
         [HttpPost("export/excel")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
         public async Task<IActionResult> ExportExcel([FromBody] ExportFilterRequest req)
         {
-            var csvBytes = await _evalService.ExportResultsCsvAsync(req);
+            if (!string.IsNullOrWhiteSpace(req?.ExamId))
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(req.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            var csvBytes = EvaluationService.FormatResultsCsv(await QueryScopedExportResultsAsync(req ?? new ExportFilterRequest()));
             // Prefix UTF-8 BOM for clean Microsoft Excel compatibility
             var bom = new byte[] { 0xEF, 0xBB, 0xBF };
             var payload = new byte[bom.Length + csvBytes.Length];
@@ -247,7 +367,12 @@ namespace ResultService.Controllers
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
         public async Task<IActionResult> ExportPdf([FromBody] ExportFilterRequest req)
         {
-            var pdfBytes = await _evalService.ExportResultsPdfAsync(req);
+            if (!string.IsNullOrWhiteSpace(req?.ExamId))
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(req.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            var pdfBytes = EvaluationService.FormatResultsPdf(await QueryScopedExportResultsAsync(req ?? new ExportFilterRequest()), req?.ExamId);
             return File(pdfBytes, "application/pdf", $"results_report_{DateTime.UtcNow:yyyyMMddHHmmss}.pdf");
         }
     }

@@ -22,6 +22,7 @@ namespace ExamService.Services
         private readonly IPlatformCache? _cache;
         private readonly IExamQuestionDetailResolver? _questionResolver;
         private readonly IExamAnswerKeyEvaluationPort? _answerKeyEvalPort;
+        private readonly IExamSeriesAccessAndContentPort? _seriesPort;
 
         public ExamManagementService(
             MongoDbService mongoDb,
@@ -29,7 +30,8 @@ namespace ExamService.Services
             IExamQuestionAutomation? questionAutomation = null,
             IPlatformCache? cache = null,
             IExamQuestionDetailResolver? questionResolver = null,
-            IExamAnswerKeyEvaluationPort? answerKeyEvalPort = null)
+            IExamAnswerKeyEvaluationPort? answerKeyEvalPort = null,
+            IExamSeriesAccessAndContentPort? seriesPort = null)
         {
             _mongoDb = mongoDb;
             _analyticsProvider = analyticsProvider;
@@ -37,6 +39,7 @@ namespace ExamService.Services
             _cache = cache;
             _questionResolver = questionResolver;
             _answerKeyEvalPort = answerKeyEvalPort;
+            _seriesPort = seriesPort;
         }
 
         private static string ExamCacheKey(string key) => $"exam:def:{key}";
@@ -136,11 +139,25 @@ namespace ExamService.Services
         {
             double defaultMpq = request.DefaultMarksPerQuestion > 0 ? request.DefaultMarksPerQuestion : 1.0;
             var normalizedSections = NormalizeSections(request.Sections, defaultMpq);
+            var cleanSeriesId = request.ExamSeriesId?.Trim() ?? string.Empty;
+            // Enforce isolation: an exam created inside an Exam Series never appears inside Courses.
+            var cleanCourseId = string.IsNullOrWhiteSpace(cleanSeriesId) ? (request.CourseId ?? string.Empty) : string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(cleanSeriesId))
+            {
+                var targetSeries = await _mongoDb.ExamSeries
+                    .Find(s => (s.SeriesId == cleanSeriesId || s.Id == cleanSeriesId) && !s.IsArchived)
+                    .FirstOrDefaultAsync();
+                if (targetSeries == null)
+                    throw new InvalidOperationException($"Exam Series '{cleanSeriesId}' was not found or is archived.");
+                cleanSeriesId = targetSeries.SeriesId;
+            }
 
             var exam = new Exam
             {
                 ExamId = await GenerateUniqueExamIdAsync(),
-                CourseId = request.CourseId ?? string.Empty,
+                CourseId = cleanCourseId,
+                ExamSeriesId = cleanSeriesId,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
                 ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
@@ -170,6 +187,16 @@ namespace ExamService.Services
 
             await _mongoDb.Exams.InsertOneAsync(exam);
             await BindExamExclusiveQuestionsAsync(exam);
+            if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+            {
+                await _mongoDb.ExamSeries.UpdateOneAsync(
+                    s => s.SeriesId == exam.ExamSeriesId,
+                    Builders<ExamSeries>.Update
+                        .AddToSet(s => s.ExamIds, exam.ExamId)
+                        .Set(s => s.UpdatedAt, DateTime.UtcNow));
+                if (_seriesPort != null)
+                    await _seriesPort.SyncExamSeriesMappingSqlAsync(exam);
+            }
             return exam;
         }
 
@@ -243,7 +270,11 @@ namespace ExamService.Services
             if (string.IsNullOrWhiteSpace(courseId)) return new List<Exam>();
 
             var builder = Builders<Exam>.Filter;
-            var filter = builder.Eq(e => e.CourseId, courseId.Trim());
+            var filter = builder.And(
+                builder.Eq(e => e.CourseId, courseId.Trim()),
+                builder.Or(
+                    builder.Eq(e => e.ExamSeriesId, null),
+                    builder.Eq(e => e.ExamSeriesId, string.Empty)));
 
             if (role is "Admin" or "SuperAdmin")
             {
@@ -293,6 +324,9 @@ namespace ExamService.Services
             if (existing == null) return false;
 
             var cleanCourseId = courseId?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(cleanCourseId) && !string.IsNullOrWhiteSpace(existing.ExamSeriesId))
+                return false; // Series-bound exams remain isolated from courses
+
             var update = Builders<Exam>.Update
                 .Set(e => e.CourseId, cleanCourseId)
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
@@ -325,7 +359,10 @@ namespace ExamService.Services
 
             updatedExam.Id = existing.Id;
             updatedExam.ExamId = existing.ExamId;
-            updatedExam.CourseId ??= string.Empty;
+            updatedExam.CourseId = string.IsNullOrWhiteSpace(existing.ExamSeriesId)
+                ? (updatedExam.CourseId ?? string.Empty)
+                : string.Empty;
+            updatedExam.ExamSeriesId = existing.ExamSeriesId ?? string.Empty;
             updatedExam.Title = string.IsNullOrWhiteSpace(updatedExam.Title) ? existing.Title : updatedExam.Title.Trim();
             updatedExam.Description ??= string.Empty;
             updatedExam.ThumbnailUrl = updatedExam.ThumbnailUrl?.Trim() ?? string.Empty;
@@ -463,6 +500,17 @@ namespace ExamService.Services
             AutoCreateExamRequest request,
             string createdBy)
         {
+            var cleanSeriesId = request.ExamSeriesId?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(cleanSeriesId))
+            {
+                var targetSeries = await _mongoDb.ExamSeries
+                    .Find(s => (s.SeriesId == cleanSeriesId || s.Id == cleanSeriesId) && !s.IsArchived)
+                    .FirstOrDefaultAsync();
+                if (targetSeries == null)
+                    return (false, $"Exam Series '{cleanSeriesId}' was not found or is archived.", null, new AutoGenerateExamQuestionsResponse { Success = false, Message = "Exam Series not found or archived." });
+                cleanSeriesId = targetSeries.SeriesId;
+            }
+
             var generation = await AutoGenerateQuestionsAsync(request);
             if (!generation.Success || generation.TotalQuestions == 0)
                 return (false, generation.Message, null, generation);
@@ -486,11 +534,14 @@ namespace ExamService.Services
             var exam = new Exam
             {
                 ExamId = await GenerateUniqueExamIdAsync(),
-                CourseId = request.CourseId ?? string.Empty,
+                CourseId = string.IsNullOrWhiteSpace(cleanSeriesId) ? (request.CourseId ?? string.Empty) : string.Empty,
+                ExamSeriesId = cleanSeriesId,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
                 ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
                 DurationMinutes = Math.Max(1, request.DurationMinutes),
+                ScheduledStartTime = request.ScheduledStartTime,
+                ScheduledEndTime = request.ScheduledEndTime,
                 Type = request.Type,
                 Status = request.Status,
                 Sections = sections,
@@ -510,11 +561,22 @@ namespace ExamService.Services
             exam.PassingMarks = request.PassingMarks ?? Math.Round(exam.TotalMarks * 0.4, 2, MidpointRounding.AwayFromZero);
 
             var (validRules, ruleError) = ExamDomainRules.ValidateScheduleAndScoring(
-                null, null, exam.TotalMarks, Math.Max(0, exam.PassingMarks), exam.Sections, exam.DefaultMarksPerQuestion, exam.DefaultNegativeMarksPerQuestion);
+                exam.ScheduledStartTime, exam.ScheduledEndTime, exam.TotalMarks, Math.Max(0, exam.PassingMarks), exam.Sections, exam.DefaultMarksPerQuestion, exam.DefaultNegativeMarksPerQuestion);
             if (!validRules)
                 return (false, ruleError ?? "Invalid exam configuration.", null, generation);
 
             await _mongoDb.Exams.InsertOneAsync(exam);
+            await BindExamExclusiveQuestionsAsync(exam);
+            if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+            {
+                await _mongoDb.ExamSeries.UpdateOneAsync(
+                    s => s.SeriesId == exam.ExamSeriesId,
+                    Builders<ExamSeries>.Update
+                        .AddToSet(s => s.ExamIds, exam.ExamId)
+                        .Set(s => s.UpdatedAt, DateTime.UtcNow));
+                if (_seriesPort != null)
+                    await _seriesPort.SyncExamSeriesMappingSqlAsync(exam);
+            }
             return (true, $"Exam '{exam.Title}' created automatically with {generation.TotalQuestions} random question(s).", exam, generation);
         }
 
@@ -614,6 +676,18 @@ namespace ExamService.Services
         {
             var deleted = await _mongoDb.Exams.FindOneAndDeleteAsync(e => e.ExamId == examId || e.Id == examId);
             if (deleted == null) return false;
+
+            await _mongoDb.ExamSeries.UpdateManyAsync(
+                Builders<ExamSeries>.Filter.Or(
+                    Builders<ExamSeries>.Filter.AnyEq(s => s.ExamIds, deleted.ExamId),
+                    Builders<ExamSeries>.Filter.AnyEq(s => s.ExamIds, deleted.Id)),
+                Builders<ExamSeries>.Update
+                    .PullAll(s => s.ExamIds, new[] { deleted.ExamId, deleted.Id })
+                    .Set(s => s.UpdatedAt, DateTime.UtcNow));
+
+            if (_seriesPort != null)
+                await _seriesPort.RemoveExamSeriesMappingSqlAsync(deleted.ExamId);
+
             await InvalidateExamCacheAsync(examId, deleted);
             return true;
         }
@@ -630,7 +704,12 @@ namespace ExamService.Services
 
             var result = await _mongoDb.Exams.UpdateOneAsync(e => e.ExamId == examId || e.Id == examId, update);
             if (result.MatchedCount > 0)
+            {
                 await InvalidateExamCacheAsync(examId);
+                var updated = await GetExamByIdAsync(examId);
+                if (updated != null && !string.IsNullOrWhiteSpace(updated.ExamSeriesId) && _seriesPort != null)
+                    await _seriesPort.SyncExamSeriesMappingSqlAsync(updated);
+            }
             return result.MatchedCount > 0;
         }
 
@@ -1093,6 +1172,7 @@ namespace ExamService.Services
                 Id = exam.Id,
                 ExamId = exam.ExamId,
                 CourseId = exam.CourseId,
+                ExamSeriesId = exam.ExamSeriesId ?? string.Empty,
                 Title = exam.Title,
                 Description = exam.Description,
                 ThumbnailUrl = exam.ThumbnailUrl ?? string.Empty,

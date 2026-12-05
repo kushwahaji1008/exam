@@ -84,7 +84,7 @@ public class ModularArchitectureTests
             "AuthService", "ExamService", "QuestionBankService", "ExamAttemptService",
             "ResultService", "ProctoringService", "WalletService", "EnrollmentService",
             "CourseService", "VideoClassesService", "StorageService", "NotificationService",
-            "AnalyticsService"
+            "AnalyticsService", "PlatformEngagementService"
         };
 
         var moduleSet = moduleNames.ToHashSet(StringComparer.OrdinalIgnoreCase);

@@ -29,8 +29,15 @@ namespace ExamService.Models
         public decimal DiscountPrice { get; set; } = 0.0m;
 
         public bool IsPublished { get; set; } = false;
+        public bool IsArchived { get; set; } = false;
+
+        public int? MaxEnrollments { get; set; }
+        public DateTime? AccessStartUtc { get; set; }
+        public DateTime? AccessEndUtc { get; set; }
+        public bool RequireEnrollment { get; set; } = true;
 
         public List<string> ExamIds { get; set; } = new(); // Linked Exams (Tests)
+        public List<ExamSeriesMaterial> Materials { get; set; } = new();
 
         [Required]
         public string CreatedBy { get; set; } = string.Empty;

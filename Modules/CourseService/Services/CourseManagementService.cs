@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using CourseService.Domain;
 using CourseService.Models.V1;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using MongoDB.Bson;
 using MongoDB.Driver;
 
@@ -54,13 +55,16 @@ namespace CourseService.Services
     {
         private readonly MongoDbService _mongoDb;
         private readonly ICoursePracticeQuestionPort? _practicePort;
+        private readonly IStudyActivityRecorderPort? _studyRecorder;
 
         public CourseManagementService(
             MongoDbService mongoDb,
-            ICoursePracticeQuestionPort? practicePort = null)
+            ICoursePracticeQuestionPort? practicePort = null,
+            IStudyActivityRecorderPort? studyRecorder = null)
         {
             _mongoDb = mongoDb;
             _practicePort = practicePort;
+            _studyRecorder = studyRecorder;
         }
 
         // ==========================================
@@ -713,6 +717,19 @@ namespace CourseService.Services
             session.SubmittedAtUtc = DateTime.UtcNow;
 
             await _mongoDb.PracticeTestSessions.ReplaceOneAsync(s => s.Id == session.Id, session, cancellationToken: ct);
+            if (_studyRecorder != null)
+            {
+                await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
+                    UserId: userId,
+                    EventType: "PracticeTestCompleted",
+                    SourceModule: "CourseService",
+                    SourceEntityId: session.SessionId,
+                    CourseId: courseId,
+                    DurationSeconds: (int)Math.Clamp((session.SubmittedAtUtc.Value - session.StartedAtUtc).TotalSeconds, 30, 3600),
+                    QuestionsCount: session.TotalQuestions,
+                    CorrectCount: correct,
+                    DedupeKey: $"course_practice:{session.SessionId}"), ct);
+            }
             return (true, false, ToPracticeSessionView(session, includeAnswers: true));
         }
 

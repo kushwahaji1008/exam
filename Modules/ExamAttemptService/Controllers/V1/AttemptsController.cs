@@ -16,17 +16,20 @@ namespace ExamAttemptService.Controllers
         private readonly ILogger<AttemptsController> _logger;
         private readonly IDateTimeProvider _dateTimeProvider;
         private readonly ICurrentUser? _currentUser;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public AttemptsController(
             AttemptManagementService attemptService,
             ILogger<AttemptsController> logger,
             IDateTimeProvider? dateTimeProvider = null,
-            ICurrentUser? currentUser = null)
+            ICurrentUser? currentUser = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _attemptService = attemptService;
             _logger = logger;
             _dateTimeProvider = dateTimeProvider ?? new SystemDateTimeProvider();
             _currentUser = currentUser;
+            _scopeAuth = scopeAuth;
         }
 
         private string? GetUserId() =>
@@ -34,9 +37,21 @@ namespace ExamAttemptService.Controllers
             ?? User.FindFirst("userId")?.Value
             ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
+        private string? GetUserRole() =>
+            User.FindFirst(ClaimTypes.Role)?.Value
+            ?? User.FindFirst("role")?.Value;
+
         private bool IsStaff() =>
             _currentUser?.IsStaff
             ?? (User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin"));
+
+        private async Task<IActionResult?> AuthorizeStaffExamAsync(string examId)
+        {
+            if (!IsStaff() || _scopeAuth == null || User.IsInRole("SuperAdmin")) return null;
+            return await _scopeAuth.CanAccessExamAsync(examId, GetUserId(), GetUserRole())
+                ? null
+                : Forbid();
+        }
 
         private async Task<(ExamAttempt? Attempt, IActionResult? Error)> LoadAuthorizedAttemptMetaAsync(
             string attemptId, bool allowStaff = true, bool hydrateAnswers = false)
@@ -49,8 +64,13 @@ namespace ExamAttemptService.Controllers
             var userId = GetUserId();
             if (string.IsNullOrEmpty(userId)) return (null, Unauthorized());
 
-            if (allowStaff ? (!IsStaff() && attempt.StudentId != userId) : attempt.StudentId != userId)
-                return (null, Forbid());
+            if (attempt.StudentId != userId)
+            {
+                if (!allowStaff || !IsStaff())
+                    return (null, Forbid());
+                var scopeErr = await AuthorizeStaffExamAsync(attempt.ExamId);
+                if (scopeErr != null) return (null, scopeErr);
+            }
 
             return (attempt, null);
         }
@@ -62,6 +82,23 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> GetAllAttempts()
         {
             var attempts = await _attemptService.GetAllAttemptsAsync();
+            if (_scopeAuth != null && !User.IsInRole("SuperAdmin"))
+            {
+                var userId = GetUserId();
+                var role = GetUserRole();
+                var cache = new Dictionary<string, bool>(StringComparer.Ordinal);
+                var filtered = new List<ExamAttempt>();
+                foreach (var a in attempts)
+                {
+                    if (!cache.TryGetValue(a.ExamId, out var allowed))
+                    {
+                        allowed = await _scopeAuth.CanAccessExamAsync(a.ExamId, userId, role);
+                        cache[a.ExamId] = allowed;
+                    }
+                    if (allowed) filtered.Add(a);
+                }
+                attempts = filtered;
+            }
             return Ok(await _attemptService.ToAttemptDtosAsync(attempts));
         }
 
@@ -166,8 +203,8 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ForceSubmitExam(string attemptId)
         {
-            var attempt = await _attemptService.GetAttemptMetadataOnlyAsync(attemptId);
-            if (attempt == null) return NotFound(new { message = "Attempt not found" });
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
 
             var success = await _attemptService.SubmitExamAsync(attemptId, autoSubmit: true);
             return success ? Ok(new { message = "Exam force-submitted" }) : BadRequest(new { message = "Attempt already in a terminal state" });
@@ -177,6 +214,9 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> TerminateExam(string attemptId, [FromQuery] string? reason = null)
         {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var success = await _attemptService.TerminateAttemptAsync(attemptId, reason ?? "Terminated by proctor/admin");
             return success ? Ok(new { message = "Exam terminated" }) : NotFound(new { message = "Attempt not found" });
         }
@@ -378,6 +418,9 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> ExtendTime(string attemptId, [FromBody] ExtendTimeRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var success = await _attemptService.ExtendTimeAsync(attemptId, request.ExtraMinutes, request.Reason);
             return success ? Ok(new { message = $"Added {request.ExtraMinutes} minutes" }) : NotFound(new { message = "Attempt not found" });
         }
@@ -393,6 +436,23 @@ namespace ExamAttemptService.Controllers
             if (!IsStaff() && GetUserId() != userId) return Forbid();
 
             var attempts = await _attemptService.GetStudentAttemptsAsync(userId);
+            if (IsStaff() && _scopeAuth != null && !User.IsInRole("SuperAdmin"))
+            {
+                var callerId = GetUserId();
+                var role = GetUserRole();
+                var cache = new Dictionary<string, bool>(StringComparer.Ordinal);
+                var filtered = new List<ExamAttempt>();
+                foreach (var a in attempts)
+                {
+                    if (!cache.TryGetValue(a.ExamId, out var allowed))
+                    {
+                        allowed = await _scopeAuth.CanAccessExamAsync(a.ExamId, callerId, role);
+                        cache[a.ExamId] = allowed;
+                    }
+                    if (allowed) filtered.Add(a);
+                }
+                attempts = filtered;
+            }
             return Ok(await _attemptService.ToAttemptDtosAsync(attempts));
         }
 
@@ -400,6 +460,9 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetExamAttempts(string examId)
         {
+            var scopeErr = await AuthorizeStaffExamAsync(examId);
+            if (scopeErr != null) return scopeErr;
+
             var attempts = await _attemptService.GetExamAttemptsAsync(examId);
             return Ok(await _attemptService.ToAttemptDtosAsync(attempts));
         }
@@ -408,6 +471,9 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetAttemptEvents(string attemptId)
         {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var events = await _attemptService.GetAttemptEventsAsync(attemptId);
             if (events == null) return NotFound(new { message = "Attempt not found" });
             return Ok(events);
@@ -514,6 +580,9 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> ReopenAttempt(string attemptId)
         {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var success = await _attemptService.ReopenAttemptAsync(attemptId);
             return success ? Ok(new { message = "Attempt reopened for modifications" }) : NotFound(new { message = "Attempt not found" });
         }
@@ -523,6 +592,9 @@ namespace ExamAttemptService.Controllers
         public async Task<IActionResult> GrantExtraTime(string attemptId, [FromBody] ExtendTimeRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var success = await _attemptService.ExtendTimeAsync(attemptId, request.ExtraMinutes, request.Reason);
             return success ? Ok(new { message = $"Granted {request.ExtraMinutes} extra minutes" }) : NotFound(new { message = "Attempt not found" });
         }

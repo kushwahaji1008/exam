@@ -17,7 +17,7 @@ namespace QuestionBankService.Services
         public List<Question> Items { get; set; } = new();
     }
 
-    public class QuestionService
+    public partial class QuestionService
     {
         private static readonly TimeSpan QuestionBundleCacheTtl = TimeSpan.FromMinutes(2);
 
@@ -84,17 +84,34 @@ namespace QuestionBankService.Services
                 CategoryId = request.CategoryId,
                 SubjectId = request.SubjectId,
                 TopicId = request.TopicId,
-                Tags = new List<string>(),
+                SubtopicId = request.SubtopicId,
+                ChapterId = request.ChapterId,
+                ExamSeriesId = request.ExamSeriesId,
+                CourseId = request.CourseId,
+                Language = string.IsNullOrWhiteSpace(request.Language) ? "en" : request.Language.Trim(),
+                DefaultMarks = request.DefaultMarks > 0 ? request.DefaultMarks : 1.0,
+                DefaultNegativeMarks = Math.Max(0, request.DefaultNegativeMarks),
+                Tags = request.Tags ?? new List<string>(),
                 ImageUrl = request.ImageUrl,
                 CodeSnippet = request.CodeSnippet,
+                MatchPairs = request.MatchPairs ?? new List<MatchPair>(),
+                AssertionText = request.AssertionText,
+                ReasonText = request.ReasonText,
+                NumericalAnswer = request.NumericalAnswer,
+                NumericalTolerance = request.NumericalTolerance,
+                NumericalUnit = request.NumericalUnit,
+                PassageId = request.PassageId,
+                PassageText = request.PassageText,
                 CreatedBy = createdBy,
                 CreatedAt = DateTime.UtcNow,
                 Status = QuestionStatus.Draft,
                 Version = 1,
                 IsActive = true
             };
+            question.ContentHash = ComputeContentHash(question);
 
             await _mongoDb.Questions.InsertOneAsync(question);
+            await SyncPartitionDocumentsAsync(new[] { question });
             return question;
         }
 
@@ -169,10 +186,14 @@ namespace QuestionBankService.Services
             updatedQuestion.CreatedAt = existing.CreatedAt;
             updatedQuestion.UpdatedBy = updatedBy ?? existing.UpdatedBy;
             updatedQuestion.UpdatedAt = DateTime.UtcNow;
+            updatedQuestion.ContentHash = ComputeContentHash(updatedQuestion);
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, updatedQuestion);
             if (result.MatchedCount > 0)
+            {
+                await SyncPartitionDocumentsAsync(new[] { updatedQuestion });
                 await InvalidateQuestionBundleCacheAsync();
+            }
             return result.MatchedCount > 0;
         }
 
@@ -227,6 +248,27 @@ namespace QuestionBankService.Services
                         case "topicid":
                             updates.Add(Builders<Question>.Update.Set(q => q.TopicId, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
                             break;
+                        case "subtopicid":
+                            updates.Add(Builders<Question>.Update.Set(q => q.SubtopicId, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "chapterid":
+                            updates.Add(Builders<Question>.Update.Set(q => q.ChapterId, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "examseriesid":
+                            updates.Add(Builders<Question>.Update.Set(q => q.ExamSeriesId, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "courseid":
+                            updates.Add(Builders<Question>.Update.Set(q => q.CourseId, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "language" when v.ValueKind == JsonValueKind.String:
+                            updates.Add(Builders<Question>.Update.Set(q => q.Language, v.GetString() ?? "en"));
+                            break;
+                        case "defaultmarks" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dm):
+                            updates.Add(Builders<Question>.Update.Set(q => q.DefaultMarks, Math.Max(0.25, dm)));
+                            break;
+                        case "defaultnegativemarks" when v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var dnm):
+                            updates.Add(Builders<Question>.Update.Set(q => q.DefaultNegativeMarks, Math.Max(0, dnm)));
+                            break;
                         case "tags" when v.ValueKind == JsonValueKind.Array:
                             updates.Add(Builders<Question>.Update.Set(q => q.Tags,
                                 v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()));
@@ -253,7 +295,11 @@ namespace QuestionBankService.Services
 
                 var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, Builders<Question>.Update.Combine(updates));
                 if (result.MatchedCount > 0)
+                {
+                    var latest = await GetQuestionByIdAsync(questionId);
+                    if (latest != null) await SyncPartitionDocumentsAsync(new[] { latest });
                     await InvalidateQuestionBundleCacheAsync();
+                }
                 return result.MatchedCount > 0;
             }
             catch
@@ -648,7 +694,9 @@ namespace QuestionBankService.Services
 
             if (toInsert.Count > 0)
             {
+                foreach (var q in toInsert) q.ContentHash ??= ComputeContentHash(q);
                 await _mongoDb.Questions.InsertManyAsync(toInsert);
+                await SyncPartitionDocumentsAsync(toInsert);
             }
 
             return (toInsert.Count, toInsert);
@@ -1340,7 +1388,9 @@ namespace QuestionBankService.Services
                         await _mongoDb.Topics.InsertManyAsync(pendingTopics);
                 }
 
+                foreach (var q in validQuestions) q.ContentHash ??= ComputeContentHash(q);
                 await _mongoDb.Questions.InsertManyAsync(validQuestions);
+                await SyncPartitionDocumentsAsync(validQuestions);
             }
 
             result.ImportedCount = validQuestions.Count;
@@ -2168,9 +2218,24 @@ namespace QuestionBankService.Services
                 CategoryId = question.CategoryId,
                 SubjectId = question.SubjectId,
                 TopicId = question.TopicId,
+                SubtopicId = question.SubtopicId,
+                ChapterId = question.ChapterId,
+                ExamSeriesId = question.ExamSeriesId,
+                CourseId = question.CourseId,
+                Language = string.IsNullOrWhiteSpace(question.Language) ? "en" : question.Language,
+                DefaultMarks = question.DefaultMarks,
+                DefaultNegativeMarks = question.DefaultNegativeMarks,
                 Tags = question.Tags,
                 ImageUrl = question.ImageUrl,
                 CodeSnippet = question.CodeSnippet,
+                MatchPairs = question.MatchPairs != null && question.MatchPairs.Count > 0 ? question.MatchPairs : null,
+                AssertionText = question.AssertionText,
+                ReasonText = question.ReasonText,
+                NumericalAnswer = question.NumericalAnswer,
+                NumericalTolerance = question.NumericalTolerance,
+                NumericalUnit = question.NumericalUnit,
+                PassageId = question.PassageId,
+                PassageText = question.PassageText,
                 Status = question.Status,
                 Version = question.Version,
                 IsExamExclusive = question.IsExamExclusive,

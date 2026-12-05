@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using ProctoringService.Models;
@@ -13,17 +14,29 @@ namespace ProctoringService.Controllers
     {
         private readonly ProctoringManagementService _proctoringService;
         private readonly ILogger<ProctoringController> _logger;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public ProctoringController(
             ProctoringManagementService proctoringService,
-            ILogger<ProctoringController> logger)
+            ILogger<ProctoringController> logger,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _proctoringService = proctoringService;
             _logger = logger;
+            _scopeAuth = scopeAuth;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
+        private string? GetUserRole() => User.FindFirst(ClaimTypes.Role)?.Value ?? User.FindFirst("role")?.Value;
         private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+
+        private async Task<IActionResult?> AuthorizeStaffExamAsync(string examId)
+        {
+            if (_scopeAuth == null || User.IsInRole("SuperAdmin")) return null;
+            return await _scopeAuth.CanAccessExamAsync(examId, GetUserId(), GetUserRole())
+                ? null
+                : Forbid();
+        }
 
         [HttpPost("start")]
         [Authorize]
@@ -90,6 +103,8 @@ namespace ProctoringService.Controllers
 
             var session = await _proctoringService.GetSessionAsync(sessionId);
             if (session == null) return NotFound(new { message = "Session not found" });
+            var scopeErr = await AuthorizeStaffExamAsync(session.ExamId);
+            if (scopeErr != null) return scopeErr;
 
             var (items, totalCount) = await _proctoringService.GetSessionSnapshotsAsync(sessionId, page, pageSize, userId);
             return Ok(new { items, totalCount, page = Math.Max(1, page), pageSize = Math.Clamp(pageSize, 1, 100) });
@@ -104,7 +119,12 @@ namespace ProctoringService.Controllers
 
             var session = await _proctoringService.GetActiveSessionByAttemptAsync(attemptId, userId);
             if (session == null) return NotFound(new { message = "No active proctoring session found" });
-            if (!IsStaff() && session.StudentId != userId) return Forbid();
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(session.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (session.StudentId != userId) return Forbid();
 
             return Ok(session);
         }
@@ -113,6 +133,9 @@ namespace ProctoringService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetExamSessions(string examId, [FromQuery] int page = 1, [FromQuery] int pageSize = 100)
         {
+            var scopeErr = await AuthorizeStaffExamAsync(examId);
+            if (scopeErr != null) return scopeErr;
+
             var userId = GetUserId();
             var sessions = await _proctoringService.GetSessionsByExamAsync(examId, page, pageSize, userId);
             return Ok(sessions);
@@ -179,6 +202,11 @@ namespace ProctoringService.Controllers
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> SuspendSession(string sessionId, [FromQuery] string? reason = null)
         {
+            var session = await _proctoringService.GetSessionAsync(sessionId);
+            if (session == null) return NotFound(new { message = "Session not found" });
+            var scopeErr = await AuthorizeStaffExamAsync(session.ExamId);
+            if (scopeErr != null) return scopeErr;
+
             var success = await _proctoringService.SuspendSessionAsync(sessionId, reason ?? "Suspended by proctor");
             return success ? Ok(new { message = "Proctoring session suspended" }) : NotFound(new { message = "Session not found" });
         }

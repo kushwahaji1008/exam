@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>ExamPlatform.HostComposition</RootNamespace>
@@ -32,5 +32,6 @@
     <ProjectReference Include="..\..\Modules\EnrollmentService\EnrollmentService.csproj" />
     <ProjectReference Include="..\..\Modules\WalletService\WalletService.csproj" />
     <ProjectReference Include="..\..\Modules\StorageService\StorageService.csproj" />
+    <ProjectReference Include="..\..\Modules\PlatformEngagementService\PlatformEngagementService.csproj" />
   </ItemGroup>
 </Project>

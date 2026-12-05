@@ -3,6 +3,7 @@ using CourseService.Domain;
 using CourseService.Models.V1;
 using CourseService.Security;
 using CourseService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -17,15 +18,18 @@ namespace CourseService.Controllers.V1
         private readonly CourseManagementService _courseService;
         private readonly ICourseEnrollmentLookup? _enrollmentLookup;
         private readonly ICourseMediaSigner? _mediaSigner;
+        private readonly IStudyActivityRecorderPort? _studyRecorder;
 
         public CoursesController(
             CourseManagementService courseService,
             ICourseEnrollmentLookup? enrollmentLookup = null,
-            ICourseMediaSigner? mediaSigner = null)
+            ICourseMediaSigner? mediaSigner = null,
+            IStudyActivityRecorderPort? studyRecorder = null)
         {
             _courseService = courseService;
             _enrollmentLookup = enrollmentLookup;
             _mediaSigner = mediaSigner;
+            _studyRecorder = studyRecorder;
         }
 
         private string? GetCurrentUserId() => CourseAuthorizationHelper.GetUserId(User);
@@ -139,6 +143,18 @@ namespace CourseService.Controllers.V1
             var identityLabel = User.FindFirst(ClaimTypes.Email)?.Value
                 ?? User.FindFirst(ClaimTypes.Name)?.Value
                 ?? userId;
+
+            if (_studyRecorder != null && !CourseAuthorizationHelper.CanManageCourse(course, User))
+            {
+                await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
+                    UserId: userId,
+                    EventType: item.Type == CurriculumType.Video ? "VideoWatched" : "MaterialAccessed",
+                    SourceModule: "CourseService",
+                    SourceEntityId: item.Id,
+                    CourseId: course.CourseId,
+                    DurationSeconds: Math.Clamp(item.DurationSeconds, 60, 600),
+                    DedupeKey: $"course_media:{userId}:{course.CourseId}:{item.Id}:{DateTime.UtcNow:yyyyMMddHH}"));
+            }
 
             if (item.Type == CurriculumType.Video)
             {

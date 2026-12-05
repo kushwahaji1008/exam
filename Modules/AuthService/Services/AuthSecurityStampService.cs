@@ -1,5 +1,7 @@
 using AuthService.Models;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Driver;
 
 namespace AuthService.Services;
@@ -32,11 +34,16 @@ public sealed class AuthSecurityStampService : ITokenSecurityValidator
 
     private readonly MongoDbService _mongoDb;
     private readonly IPlatformCache? _cache;
+    private readonly IDbContextFactory<PlatformRelationalDbContext>? _dbFactory;
 
-    public AuthSecurityStampService(MongoDbService mongoDb, IPlatformCache? cache = null)
+    public AuthSecurityStampService(
+        MongoDbService mongoDb,
+        IPlatformCache? cache = null,
+        IDbContextFactory<PlatformRelationalDbContext>? dbFactory = null)
     {
         _mongoDb = mongoDb;
         _cache = cache;
+        _dbFactory = dbFactory;
     }
 
     public static string NewStamp() => Guid.NewGuid().ToString("N");
@@ -123,6 +130,27 @@ public sealed class AuthSecurityStampService : ITokenSecurityValidator
             !string.Equals(snapshot.SecurityStamp, securityStamp, StringComparison.Ordinal))
         {
             return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(jti))
+        {
+            if (_cache != null)
+            {
+                var revokedCached = await _cache.GetAsync<string>($"auth:revoked_jti:{jti}", cancellationToken);
+                if (!string.IsNullOrEmpty(revokedCached))
+                    return false;
+            }
+
+            if (_dbFactory != null)
+            {
+                await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken);
+                if (await db.RevokedTokens.AnyAsync(r => r.Jti == jti, cancellationToken))
+                {
+                    if (_cache != null)
+                        await _cache.SetAsync($"auth:revoked_jti:{jti}", "1", TimeSpan.FromMinutes(30), cancellationToken);
+                    return false;
+                }
+            }
         }
 
         return true;

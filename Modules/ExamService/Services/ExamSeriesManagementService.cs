@@ -6,13 +6,20 @@ using ExamService.Models;
 
 namespace ExamService.Services
 {
-    public class ExamSeriesManagementService
+    public partial class ExamSeriesManagementService
     {
         private readonly MongoDbService _mongoDb;
+        private readonly IExamSeriesAccessAndContentPort? _seriesPort;
+        private readonly ExamPlatform.BuildingBlocks.Abstractions.IStudyActivityRecorderPort? _studyRecorder;
 
-        public ExamSeriesManagementService(MongoDbService mongoDb)
+        public ExamSeriesManagementService(
+            MongoDbService mongoDb,
+            IExamSeriesAccessAndContentPort? seriesPort = null,
+            ExamPlatform.BuildingBlocks.Abstractions.IStudyActivityRecorderPort? studyRecorder = null)
         {
             _mongoDb = mongoDb;
+            _seriesPort = seriesPort;
+            _studyRecorder = studyRecorder;
         }
 
         public async Task<ExamSeries> CreateSeriesAsync(CreateExamSeriesRequest request, string userId)
@@ -45,6 +52,8 @@ namespace ExamService.Services
             };
 
             await _mongoDb.ExamSeries.InsertOneAsync(series);
+            if (_seriesPort != null)
+                await _seriesPort.SyncSeriesCatalogSqlAsync(series);
             return series;
         }
 
@@ -98,6 +107,11 @@ namespace ExamService.Services
             }
 
             var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);
+            if (result.MatchedCount > 0 && _seriesPort != null)
+            {
+                var updated = await GetSeriesByIdAsync(seriesId);
+                if (updated != null) await _seriesPort.SyncSeriesCatalogSqlAsync(updated);
+            }
             return result.MatchedCount > 0;
         }
 
@@ -107,6 +121,11 @@ namespace ExamService.Services
                 .Set(s => s.IsPublished, isPublished)
                 .Set(s => s.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);
+            if (result.MatchedCount > 0 && _seriesPort != null)
+            {
+                var updated = await GetSeriesByIdAsync(seriesId);
+                if (updated != null) await _seriesPort.SyncSeriesCatalogSqlAsync(updated);
+            }
             return result.MatchedCount > 0;
         }
 
@@ -128,20 +147,50 @@ namespace ExamService.Services
         {
             var series = await GetSeriesByIdAsync(seriesId);
             if (series == null) return (false, "Exam Series not found.");
+            if (series.IsArchived) return (false, "Cannot add exams to an archived Exam Series.");
 
             var exam = await _mongoDb.Exams.Find(e => e.ExamId == examId || e.Id == examId).FirstOrDefaultAsync();
             if (exam == null) return (false, "Exam not found.");
 
             var canonicalExamId = string.IsNullOrWhiteSpace(exam.ExamId) ? exam.Id : exam.ExamId;
+
+            if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId) &&
+                !string.Equals(exam.ExamSeriesId, series.SeriesId, StringComparison.Ordinal))
+            {
+                return (false, $"Exam '{canonicalExamId}' already belongs to Exam Series '{exam.ExamSeriesId}'. An exam must belong to exactly one Exam Series.");
+            }
+
+            var conflictingOtherSeries = await _mongoDb.ExamSeries
+                .Find(s => s.SeriesId != series.SeriesId &&
+                           (s.ExamIds.Contains(canonicalExamId) || s.ExamIds.Contains(exam.Id) || s.ExamIds.Contains(examId)))
+                .Project(s => s.SeriesId)
+                .FirstOrDefaultAsync();
+            if (!string.IsNullOrWhiteSpace(conflictingOtherSeries))
+            {
+                return (false, $"Exam '{canonicalExamId}' is already linked to Exam Series '{conflictingOtherSeries}'.");
+            }
+
             if (series.ExamIds.Contains(canonicalExamId) || series.ExamIds.Contains(examId))
                 return (false, "Exam is already added to this series.");
 
-            var update = Builders<ExamSeries>.Update
-                .AddToSet(s => s.ExamIds, canonicalExamId)
-                .Set(s => s.UpdatedAt, DateTime.UtcNow);
+            await _mongoDb.Exams.UpdateOneAsync(
+                e => e.Id == exam.Id,
+                Builders<Exam>.Update
+                    .Set(e => e.ExamSeriesId, series.SeriesId)
+                    .Set(e => e.UpdatedAt, DateTime.UtcNow));
 
-            var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);
-            return (result.MatchedCount > 0, result.MatchedCount > 0 ? "Exam added successfully." : "Failed to add exam.");
+            exam.ExamSeriesId = series.SeriesId;
+
+            await _mongoDb.ExamSeries.UpdateOneAsync(
+                s => s.Id == series.Id,
+                Builders<ExamSeries>.Update
+                    .AddToSet(s => s.ExamIds, canonicalExamId)
+                    .Set(s => s.UpdatedAt, DateTime.UtcNow));
+
+            if (_seriesPort != null)
+                await _seriesPort.SyncExamSeriesMappingSqlAsync(exam);
+
+            return (true, "Exam added to series successfully.");
         }
 
         public async Task<(bool Success, string Message)> RemoveExamFromSeriesAsync(string seriesId, string examId)

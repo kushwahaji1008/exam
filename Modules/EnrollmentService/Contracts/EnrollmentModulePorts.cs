@@ -49,6 +49,10 @@ namespace EnrollmentService.Services
         public decimal DiscountPrice { get; set; }
         public decimal EffectivePrice => DiscountPrice > 0 && DiscountPrice < Price ? DiscountPrice : Price;
         public bool HasValidPricing => Price >= 0 && DiscountPrice >= 0 && DiscountPrice <= Price;
+        public bool IsArchived { get; set; }
+        public int? MaxEnrollments { get; set; }
+        public DateTime? AccessStartUtc { get; set; }
+        public DateTime? AccessEndUtc { get; set; }
         public List<string> ExamIds { get; set; } = new();
     }
 

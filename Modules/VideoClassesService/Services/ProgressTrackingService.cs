@@ -1,3 +1,4 @@
+using ExamPlatform.BuildingBlocks.Abstractions;
 using MongoDB.Driver;
 using VideoClassesService.Models;
 
@@ -14,15 +15,18 @@ namespace VideoClassesService.Services
         private readonly MongoDbService _mongoDb;
         private readonly ILogger<ProgressTrackingService> _logger;
         private readonly IVideoCoursePaymentHandler? _paymentHandler;
+        private readonly IStudyActivityRecorderPort? _studyRecorder;
 
         public ProgressTrackingService(
             MongoDbService mongoDb,
             ILogger<ProgressTrackingService> logger,
-            IVideoCoursePaymentHandler? paymentHandler = null)
+            IVideoCoursePaymentHandler? paymentHandler = null,
+            IStudyActivityRecorderPort? studyRecorder = null)
         {
             _mongoDb = mongoDb;
             _logger = logger;
             _paymentHandler = paymentHandler;
+            _studyRecorder = studyRecorder;
         }
 
         private async Task<int> CountCourseLessonsAsync(string courseId)
@@ -133,6 +137,18 @@ namespace VideoClassesService.Services
             {
                 lessonProgress.IsCompleted = true;
                 lessonProgress.CompletedAt = DateTime.UtcNow;
+
+                if (_studyRecorder != null && !string.IsNullOrWhiteSpace(studentId))
+                {
+                    await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
+                        UserId: studentId,
+                        EventType: "VideoWatched",
+                        SourceModule: "VideoClassesService",
+                        SourceEntityId: lessonId,
+                        CourseId: courseId,
+                        DurationSeconds: Math.Clamp(watchedSeconds, 60, 7200),
+                        DedupeKey: $"video_lesson_done:{studentId}:{courseId}:{lessonId}"));
+                }
             }
 
             progress.LessonProgress[lessonId] = lessonProgress;

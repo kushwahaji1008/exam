@@ -11,6 +11,7 @@ volumes:
   mongo1_data:
   mongo2_data:
   mongo3_data:
+  postgres_data:
   redis_data:
   storage_uploads:
   prometheus_data:
@@ -34,6 +35,7 @@ x-backend-env: &backend_env
   MongoDb__StorageDatabase: "exam_storage_db"
   MongoDb__WorkerDatabase: "exam_worker_db"
   MongoDb__UseMajorityWriteConcern: "true"
+  Postgres__ConnectionString: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-examplatform_sql};Username=${POSTGRES_USER:-examplatform};Password=${POSTGRES_PASSWORD}"
   Redis__ConnectionString: "redis:6379,password=${REDIS_PASSWORD},abortConnect=false"
   Jwt__Key: "${JWT_SIGNING_KEY}"
   Jwt__Issuer: "ExamSystem"
@@ -138,6 +140,30 @@ services:
     entrypoint: ["sh", "/init-rs.sh"]
 
   # ============================================================
+  # PostgreSQL 16 Relational Database (Internal Network Only)
+  # ============================================================
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks:
+      - exam_internal
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-examplatform_sql}"
+      POSTGRES_USER: "${POSTGRES_USER:-examplatform}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../db/migrations/postgres/V001__hybrid_relational_foundation.sql:/docker-entrypoint-initdb.d/01_foundation.sql:ro
+      - ../db/migrations/postgres/V002__indexes_partitioning_and_views.sql:/docker-entrypoint-initdb.d/02_indexes_views.sql:ro
+      - ../db/migrations/postgres/V003__seed_default_point_rules.sql:/docker-entrypoint-initdb.d/03_seed_rules.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-examplatform} -d $${POSTGRES_DB:-examplatform_sql}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ============================================================
   # Redis 7 Cache, Rate-Limiter & SignalR Backplane (Internal Only)
   # ============================================================
   redis:
@@ -176,6 +202,8 @@ services:
     depends_on:
       mongo-rs-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
     networks:
@@ -202,6 +230,8 @@ services:
     depends_on:
       mongo-rs-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
     networks:
@@ -231,6 +261,8 @@ services:
     depends_on:
       mongo-rs-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
     networks:
