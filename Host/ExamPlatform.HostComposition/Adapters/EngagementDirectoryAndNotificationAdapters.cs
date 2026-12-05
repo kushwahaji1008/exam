@@ -167,7 +167,7 @@ public sealed class EngagementDirectoryAdapter : IEngagementDirectoryAndCatalogP
                 s.IsPublished,
                 s.IsArchived,
                 s.ExamIds,
-                MaterialsCount = s.Materials.Count
+                Materials = s.Materials
             })
             .ToListAsync(ct);
 
@@ -250,7 +250,7 @@ public sealed class EngagementDirectoryAdapter : IEngagementDirectoryAndCatalogP
             s.IsPublished,
             s.IsArchived,
             s.ExamIds?.Count ?? 0,
-            s.MaterialsCount,
+            s.Materials?.Count ?? 0,
             s.ExamIds ?? new List<string>())).ToList();
 
         var exams = (await examsTask).Select(e => new CatalogExamSummary(

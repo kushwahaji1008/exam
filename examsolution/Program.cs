@@ -118,6 +118,7 @@ builder.Services.AddExamPlatformOpenTelemetry(builder.Configuration, "ExamSoluti
 // ==========================================
 // 2. REGISTER CORE SERVICES & CONTROLLERS
 // ==========================================
+builder.Services.AddHttpLogging();
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
@@ -223,10 +224,17 @@ if (builder.Configuration.GetValue<bool?>("Worker:RunBackgroundWorkersInApiHost"
 
 var app = builder.Build();
 
+app.Use(async (context, next) =>
+{
+    Console.WriteLine($"[API HIT] {DateTime.Now:HH:mm:ss} {context.Request.Method} {context.Request.Path}");
+    await next();
+    Console.WriteLine($"[API DONE] Status: {context.Response.StatusCode}");
+});
+
 app.UseForwardedHeaders();
 app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseMiddleware<UnifiedExceptionMiddleware>();
-app.UseMiddleware<StructuredRequestLoggingMiddleware>();
+// app.UseMiddleware<StructuredRequestLoggingMiddleware>();
 app.UseExamPlatformSecurityHeaders(app.Environment);
 
 // ==========================================
