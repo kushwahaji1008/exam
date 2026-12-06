@@ -496,7 +496,9 @@ namespace QuestionBankService.Models
         public bool DryRun { get; set; }
         public string? JobId { get; set; }
         public int TotalRows { get; set; }
+        public int TotalDetected => TotalRows;
         public int ImportedCount { get; set; }
+        public int ValidCount => ImportedCount;
         public int FailedCount { get; set; }
         public int DuplicateCount { get; set; }
         public int MissingTranslationCount { get; set; }

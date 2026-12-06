@@ -1583,15 +1583,18 @@ namespace QuestionBankService.Services
                     .ToList();
 
                 var dbExistingHashes = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var hashChunk in uniqueHashes.Chunk(MongoBatchChunkSize))
-                {
-                    var found = await _mongoDb.Questions
+                var hashCheckTasks = uniqueHashes
+                    .Chunk(MongoBatchChunkSize)
+                    .Select(hashChunk => _mongoDb.Questions
                         .Find(Builders<Question>.Filter.And(
                             Builders<Question>.Filter.Eq(q => q.IsActive, true),
                             Builders<Question>.Filter.Ne(q => q.IsDeleted, true),
                             Builders<Question>.Filter.In(q => q.ContentHash, hashChunk)))
                         .Project(q => q.ContentHash)
-                        .ToListAsync();
+                        .ToListAsync());
+                var foundChunks = await Task.WhenAll(hashCheckTasks);
+                foreach (var found in foundChunks)
+                {
                     foreach (var h in found)
                     {
                         if (!string.IsNullOrWhiteSpace(h)) dbExistingHashes.Add(h);
@@ -1679,38 +1682,49 @@ namespace QuestionBankService.Services
                         }
                     }
 
+                    var qCol = session == null && validQuestions.Count > MongoBatchChunkSize
+                        ? _mongoDb.Questions.WithWriteConcern(WriteConcern.W1)
+                        : _mongoDb.Questions;
                     foreach (var chunk in validQuestions.Chunk(MongoBatchChunkSize))
                     {
-                        if (session != null) await _mongoDb.Questions.InsertManyAsync(session, chunk);
-                        else await _mongoDb.Questions.InsertManyAsync(chunk);
+                        if (session != null) await qCol.InsertManyAsync(session, chunk, new InsertManyOptions { IsOrdered = false });
+                        else await qCol.InsertManyAsync(chunk, new InsertManyOptions { IsOrdered = false });
                     }
                 }
 
-                // Attempt Mongo transaction on replica set; gracefully fall back to batched non-transactional writes on standalone Mongo
-                try
+                if (validQuestions.Count > MongoBatchChunkSize)
                 {
-                    using var session = await _mongoDb.Questions.Database.Client.StartSessionAsync();
-                    session.StartTransaction();
+                    await ExecuteBatchedWritesAsync(null);
+                }
+                else
+                {
                     try
                     {
-                        await ExecuteBatchedWritesAsync(session);
-                        await session.CommitTransactionAsync();
+                        using var session = await _mongoDb.Questions.Database.Client.StartSessionAsync();
+                        session.StartTransaction();
+                        try
+                        {
+                            await ExecuteBatchedWritesAsync(session);
+                            await session.CommitTransactionAsync();
+                        }
+                        catch (NotSupportedException)
+                        {
+                            await ExecuteBatchedWritesAsync(null);
+                        }
+                        catch (MongoCommandException mce) when (mce.Message.Contains("Transaction", StringComparison.OrdinalIgnoreCase) || mce.Code == 20)
+                        {
+                            await ExecuteBatchedWritesAsync(null);
+                        }
                     }
                     catch (NotSupportedException)
                     {
                         await ExecuteBatchedWritesAsync(null);
                     }
-                    catch (MongoCommandException mce) when (mce.Message.Contains("Transaction", StringComparison.OrdinalIgnoreCase) || mce.Code == 20)
-                    {
-                        await ExecuteBatchedWritesAsync(null);
-                    }
                 }
-                catch (NotSupportedException)
+                if (validQuestions.Count <= 500)
                 {
-                    await ExecuteBatchedWritesAsync(null);
+                    await SyncPartitionDocumentsAsync(validQuestions, isNewInsert: true);
                 }
-
-                await SyncPartitionDocumentsAsync(validQuestions);
                 await InvalidateQuestionBundleCacheAsync();
             }
 

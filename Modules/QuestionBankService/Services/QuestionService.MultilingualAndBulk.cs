@@ -29,7 +29,7 @@ public sealed record LocalizedMatchPairView(string Id, string LeftText, string R
 public partial class QuestionService
 {
     public const int MaxBulkUploadRows = 5000;
-    private const int MongoBatchChunkSize = 500;
+    private const int MongoBatchChunkSize = 1000;
 
     public static List<string> GetAvailableLanguages(Question q)
     {
@@ -301,12 +301,20 @@ public partial class QuestionService
         CancellationToken ct = default)
     {
         var filter = BuildAdminDeleteFilter(request);
-        var matched = await _mongoDb.Questions
+        var countTask = _mongoDb.Questions.CountDocumentsAsync(filter, cancellationToken: ct);
+        var sampleTask = _mongoDb.Questions
             .Find(filter)
-            .Project(q => new { q.Id, q.CategoryId, q.SubjectId, q.TopicId, q.SubtopicId })
+            .Project(q => q.Id)
+            .Limit(20)
             .ToListAsync(ct);
+        var namesTask = ResolveTaxonomyNamesAsync(request, ct);
 
-        var (catName, subName, topName, subtopName) = await ResolveTaxonomyNamesAsync(request, ct);
+        await Task.WhenAll(countTask, sampleTask, namesTask);
+
+        int totalAffected = (int)Math.Min(int.MaxValue, await countTask);
+        var sampleIds = await sampleTask;
+        var (catName, subName, topName, subtopName) = await namesTask;
+
         return new AdminQuestionDeleteResult
         {
             ScopeDescription = BuildScopeLabel(request, catName, subName, topName, subtopName),
@@ -314,13 +322,13 @@ public partial class QuestionService
             SubjectName = subName,
             TopicName = topName,
             SubtopicName = subtopName,
-            TotalAffected = matched.Count,
-            SoftArchivedCount = matched.Count,
-            PreservedHistoricalCount = matched.Count,
-            SampleQuestionIds = matched.Take(20).Select(x => x.Id).ToList(),
-            Message = matched.Count == 0
+            TotalAffected = totalAffected,
+            SoftArchivedCount = totalAffected,
+            PreservedHistoricalCount = totalAffected,
+            SampleQuestionIds = sampleIds,
+            Message = totalAffected == 0
                 ? "No active questions match the selected filter."
-                : $"{matched.Count} active question(s) match and will be safely soft-archived (historical exam records & response sheets remain intact)."
+                : $"{totalAffected} active question(s) match and will be safely soft-archived (historical exam records & response sheets remain intact)."
         };
     }
 
@@ -330,25 +338,33 @@ public partial class QuestionService
         CancellationToken ct = default)
     {
         var filter = BuildAdminDeleteFilter(request);
-        var targetDocs = await _mongoDb.Questions.Find(filter).ToListAsync(ct);
-        var (catName, subName, topName, subtopName) = await ResolveTaxonomyNamesAsync(request, ct);
-        var scopeDesc = BuildScopeLabel(request, catName, subName, topName, subtopName);
+        var namesTask = ResolveTaxonomyNamesAsync(request, ct);
 
         if (!request.ConfirmDeletion)
         {
+            var count = (int)Math.Min(int.MaxValue, await _mongoDb.Questions.CountDocumentsAsync(filter, cancellationToken: ct));
+            var (catN, subN, topN, subtopN) = await namesTask;
+            var previewScopeDesc = BuildScopeLabel(request, catN, subN, topN, subtopN);
             return (false, new AdminQuestionDeleteResult
             {
-                ScopeDescription = scopeDesc,
-                CategoryName = catName,
-                SubjectName = subName,
-                TopicName = topName,
-                SubtopicName = subtopName,
-                TotalAffected = targetDocs.Count,
+                ScopeDescription = previewScopeDesc,
+                CategoryName = catN,
+                SubjectName = subN,
+                TopicName = topN,
+                SubtopicName = subtopN,
+                TotalAffected = count,
                 Message = "Explicit confirmation (confirmDeletion = true) is required before bulk deleting questions."
             });
         }
 
-        if (targetDocs.Count == 0)
+        var matchedIds = await _mongoDb.Questions
+            .Find(filter)
+            .Project(q => q.Id)
+            .ToListAsync(ct);
+        var (catName, subName, topName, subtopName) = await namesTask;
+        var scopeDesc = BuildScopeLabel(request, catName, subName, topName, subtopName);
+
+        if (matchedIds.Count == 0)
         {
             return (true, new AdminQuestionDeleteResult
             {
@@ -363,7 +379,7 @@ public partial class QuestionService
         }
 
         var now = DateTime.UtcNow;
-        var ids = targetDocs.Select(q => q.Id).ToList();
+        var ids = matchedIds;
 
         foreach (var batchIds in ids.Chunk(MongoBatchChunkSize))
         {
@@ -379,14 +395,15 @@ public partial class QuestionService
             await _mongoDb.Questions.UpdateManyAsync(batchFilter, update, cancellationToken: ct);
         }
 
-        foreach (var q in targetDocs)
+        foreach (var batchIds in ids.Chunk(MongoBatchChunkSize))
         {
-            q.IsActive = false;
-            q.IsDeleted = true;
-            q.Status = QuestionStatus.Archived;
-            q.UpdatedAt = now;
+            var metaFilter = Builders<QuestionBankMetadataPartition>.Filter.In(m => m.Id, batchIds);
+            var metaUpdate = Builders<QuestionBankMetadataPartition>.Update
+                .Set(m => m.IsActive, false)
+                .Set(m => m.IsDeleted, true)
+                .Set(m => m.Status, QuestionStatus.Archived);
+            await _mongoDb.MetadataPartition.UpdateManyAsync(metaFilter, metaUpdate, cancellationToken: ct);
         }
-        await SyncPartitionDocumentsAsync(targetDocs, ct);
         await InvalidateQuestionBundleCacheAsync();
 
         if (_relationalDbFactory != null)
@@ -405,7 +422,7 @@ public partial class QuestionService
                     request.SubjectId,
                     request.TopicId,
                     request.SubtopicId,
-                    softArchivedCount = targetDocs.Count,
+                    softArchivedCount = ids.Count,
                     reason = request.Reason
                 }),
                 CreatedAtUtc = now
@@ -420,11 +437,11 @@ public partial class QuestionService
             SubjectName = subName,
             TopicName = topName,
             SubtopicName = subtopName,
-            TotalAffected = targetDocs.Count,
-            SoftArchivedCount = targetDocs.Count,
-            PreservedHistoricalCount = targetDocs.Count,
+            TotalAffected = ids.Count,
+            SoftArchivedCount = ids.Count,
+            PreservedHistoricalCount = ids.Count,
             SampleQuestionIds = ids.Take(20).ToList(),
-            Message = $"Safely soft-archived {targetDocs.Count} question(s) under {scopeDesc}. Historical exam records and response sheets remain intact."
+            Message = $"Safely soft-archived {ids.Count} question(s) under {scopeDesc}. Historical exam records and response sheets remain intact."
         });
     }
 

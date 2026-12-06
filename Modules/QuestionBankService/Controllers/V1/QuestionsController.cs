@@ -645,6 +645,10 @@ namespace QuestionBankService.Controllers.V1
                 return BadRequest(new { message = "Only .csv, .xlsx, and .xls files are supported." });
             }
 
+            defaultCategoryId ??= Request.HasFormContentType ? Request.Form["defaultCategoryId"].FirstOrDefault() : null;
+            defaultSubjectId ??= Request.HasFormContentType ? Request.Form["defaultSubjectId"].FirstOrDefault() : null;
+            defaultTopicId ??= Request.HasFormContentType ? Request.Form["defaultTopicId"].FirstOrDefault() : null;
+
             byte[] fileBytes;
             using (var ms = new MemoryStream())
             {

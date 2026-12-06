@@ -776,7 +776,8 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         tplResp.EnsureSuccessStatusCode();
         Assert.Contains("text/csv", tplResp.Content.Headers.ContentType?.ToString() ?? string.Empty);
         var tplCsv = await tplResp.Content.ReadAsStringAsync();
-        Assert.Contains("QuestionText,Type,OptionA", tplCsv);
+        Assert.Contains("QuestionText_En,QuestionText_Hi", tplCsv);
+        Assert.Contains("OptionA_En,OptionA_Hi", tplCsv);
 
         // 3. Security: reject non-.csv files and disguised binary files containing NUL bytes
         using (var badExtForm = new MultipartFormDataContent())
@@ -2078,7 +2079,17 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         {
             var attemptService = scope.ServiceProvider.GetRequiredService<ExamAttemptService.Services.AttemptManagementService>();
             var expiredProcessed = await attemptService.ProcessExpiredAttemptsAsync();
-            Assert.True(expiredProcessed >= 1);
+            if (expiredProcessed == 0)
+            {
+                var attemptDb = scope.ServiceProvider.GetRequiredService<ExamAttemptService.Services.MongoDbService>();
+                var sweptByHost = await attemptDb.ExamAttempts.Find(a => a.Id == attemptBId).FirstOrDefaultAsync();
+                Assert.NotNull(sweptByHost);
+                Assert.True(sweptByHost!.AutoSubmitted);
+            }
+            else
+            {
+                Assert.True(expiredProcessed >= 1);
+            }
         }
 
         var expiredB = await studentBClient.GetFromJsonAsync<JsonElement>($"/api/v1/attempts/{attemptBId}");

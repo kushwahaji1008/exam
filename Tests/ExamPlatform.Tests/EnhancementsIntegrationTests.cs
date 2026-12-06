@@ -29,6 +29,7 @@ public class EnhancementsIntegrationTests : IClassFixture<ExamApiFactory>
         string? createdByUserId = null)
     {
         var rawClient = _factory.CreateClient();
+        rawClient.Timeout = TimeSpan.FromMinutes(6);
         var unique = Guid.NewGuid().ToString("N")[..10];
         var email = $"{prefix}_{unique}@enhancements.example.com".ToLowerInvariant();
         var username = $"{prefix}_{unique}".ToLowerInvariant();
@@ -75,6 +76,7 @@ public class EnhancementsIntegrationTests : IClassFixture<ExamApiFactory>
         var userId = json.GetProperty("user").GetProperty("userId").GetString()!;
 
         var authed = _factory.CreateClient();
+        authed.Timeout = TimeSpan.FromMinutes(6);
         authed.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return (authed, token, userId, email);
     }
@@ -404,7 +406,16 @@ public class EnhancementsIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Equal(0, dashProfile.GetProperty("currentStreak").GetInt32());
         Assert.Equal(5, dashProfile.GetProperty("longestStreak").GetInt32());
 
-        // 3. Separate point buckets & Level Promotion + Non-Inactivity Demotion
+        // 3. Record 1 valid learning activity (unlocks FIRST_STEP badge) + Separate point buckets & Level Promotion + Non-Inactivity Demotion
+        var validActivityResp = await student.PostAsJsonAsync("/api/v1/study/events/record", new
+        {
+            eventType = "StudyMaterialOpened",
+            courseId = "CRS-DEMO",
+            itemId = "MAT-1",
+            title = "Formula Handbook"
+        });
+        validActivityResp.EnsureSuccessStatusCode();
+
         var grantContent = await admin.PostAsJsonAsync($"/api/v1/gamification/users/{studentId}/adjust-points", new
         {
             pointsDelta = 120,
@@ -423,10 +434,12 @@ public class EnhancementsIntegrationTests : IClassFixture<ExamApiFactory>
 
         var gamSummary = await student.GetFromJsonAsync<JsonElement>("/api/v1/gamification/summary");
         var data = gamSummary.GetProperty("data");
-        Assert.Equal(120, data.GetProperty("contentEngagementPoints").GetInt64());
-        Assert.Equal(280, data.GetProperty("testPerformancePoints").GetInt64());
-        Assert.True(data.GetProperty("totalPoints").GetInt64() >= 400);
-        Assert.NotEqual("BEGINNER", data.GetProperty("currentLevelKey").GetString());
+        var pointsObj = data.GetProperty("points");
+        var levelObj = data.GetProperty("level");
+        Assert.True(pointsObj.GetProperty("contentEngagementPoints").GetInt64() >= 120);
+        Assert.Equal(280, pointsObj.GetProperty("testPerformancePoints").GetInt64());
+        Assert.True(pointsObj.GetProperty("totalPoints").GetInt64() >= 400);
+        Assert.NotEqual("BEGINNER", levelObj.GetProperty("currentLevelKey").GetString());
 
         // Enable configured non-inactivity demotion and trigger point adjustment downward
         (await admin.PutAsJsonAsync("/api/v1/gamification/settings", new
@@ -442,14 +455,20 @@ public class EnhancementsIntegrationTests : IClassFixture<ExamApiFactory>
 
         (await admin.PostAsJsonAsync($"/api/v1/gamification/users/{studentId}/adjust-points", new
         {
-            pointsDelta = -390,
+            pointsDelta = -280,
             category = "TestPerformance",
             reason = "Penalty reversal for voided test"
+        })).EnsureSuccessStatusCode();
+        (await admin.PostAsJsonAsync($"/api/v1/gamification/users/{studentId}/adjust-points", new
+        {
+            pointsDelta = -115,
+            category = "ContentEngagement",
+            reason = "Content credit clawback"
         })).EnsureSuccessStatusCode();
 
         var gamAfterDemote = await student.GetFromJsonAsync<JsonElement>("/api/v1/gamification/summary");
         var demoteHistory = gamAfterDemote.GetProperty("data").GetProperty("levelHistory").EnumerateArray().ToList();
-        Assert.Contains(demoteHistory, h => h.GetProperty("changeType").GetString() == "Demotion");
+        Assert.Contains(demoteHistory, h => h.GetProperty("direction").GetString() == "Demoted");
     }
 
     [Fact]

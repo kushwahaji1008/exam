@@ -325,7 +325,9 @@ public class Phase7IntegrationTests : IClassFixture<ExamApiFactory>
         using (var scope = factory.Services.CreateScope())
         {
             var notifDb = scope.ServiceProvider.GetRequiredService<NotificationService.Services.MongoDbService>();
-            var notif = await notifDb.Notifications.Find(n => n.UserId == studentId).FirstOrDefaultAsync();
+            var notif = await notifDb.Notifications
+                .Find(n => n.UserId == studentId && n.Category == NotificationCategory.ResultPublished)
+                .FirstOrDefaultAsync();
             Assert.NotNull(notif);
             Assert.Equal(DeliveryStatus.Pending, notif!.EmailStatus);
 

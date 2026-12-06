@@ -55,12 +55,17 @@ public partial class QuestionService
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
-    public async Task SyncPartitionDocumentsAsync(IEnumerable<Question> questions, CancellationToken ct = default)
+    public async Task SyncPartitionDocumentsAsync(
+        IEnumerable<Question> questions,
+        CancellationToken ct = default,
+        bool isNewInsert = false)
     {
         var list = questions.Where(q => q != null && !string.IsNullOrWhiteSpace(q.Id)).ToList();
         if (list.Count == 0) return;
 
+        var metaDocs = new List<QuestionBankMetadataPartition>(list.Count);
         var metaWrites = new List<WriteModel<QuestionBankMetadataPartition>>(list.Count);
+        var payloadsByCollection = new Dictionary<IMongoCollection<QuestionTypePartitionDocument>, List<QuestionTypePartitionDocument>>();
         var byCollection = new Dictionary<IMongoCollection<QuestionTypePartitionDocument>, List<WriteModel<QuestionTypePartitionDocument>>>();
 
         foreach (var q in list)
@@ -96,9 +101,13 @@ public partial class QuestionService
                 AvailableLanguages = QuestionService.GetAvailableLanguages(q),
                 CreatedAt = q.CreatedAt
             };
-            metaWrites.Add(new ReplaceOneModel<QuestionBankMetadataPartition>(
-                Builders<QuestionBankMetadataPartition>.Filter.Eq(m => m.Id, q.Id),
-                meta) { IsUpsert = true });
+            metaDocs.Add(meta);
+            if (!isNewInsert)
+            {
+                metaWrites.Add(new ReplaceOneModel<QuestionBankMetadataPartition>(
+                    Builders<QuestionBankMetadataPartition>.Filter.Eq(m => m.Id, q.Id),
+                    meta) { IsUpsert = true });
+            }
 
             var payload = new QuestionTypePartitionDocument
             {
@@ -125,14 +134,69 @@ public partial class QuestionService
                 UpdatedAt = DateTime.UtcNow
             };
             var targetCol = GetTypePartitionCollection(q.Type);
-            if (!byCollection.TryGetValue(targetCol, out var ops))
+            if (!payloadsByCollection.TryGetValue(targetCol, out var docList))
             {
-                ops = new List<WriteModel<QuestionTypePartitionDocument>>();
-                byCollection[targetCol] = ops;
+                docList = new List<QuestionTypePartitionDocument>();
+                payloadsByCollection[targetCol] = docList;
             }
-            ops.Add(new ReplaceOneModel<QuestionTypePartitionDocument>(
-                Builders<QuestionTypePartitionDocument>.Filter.Eq(d => d.Id, q.Id),
-                payload) { IsUpsert = true });
+            docList.Add(payload);
+
+            if (!isNewInsert)
+            {
+                if (!byCollection.TryGetValue(targetCol, out var ops))
+                {
+                    ops = new List<WriteModel<QuestionTypePartitionDocument>>();
+                    byCollection[targetCol] = ops;
+                }
+                ops.Add(new ReplaceOneModel<QuestionTypePartitionDocument>(
+                    Builders<QuestionTypePartitionDocument>.Filter.Eq(d => d.Id, q.Id),
+                    payload) { IsUpsert = true });
+            }
+        }
+
+        if (isNewInsert)
+        {
+            var metaCol = _mongoDb.MetadataPartition.WithWriteConcern(WriteConcern.W1);
+            var metaTask = Task.Run(async () =>
+            {
+                foreach (var chunk in metaDocs.Chunk(MongoBatchChunkSize))
+                {
+                    try
+                    {
+                        await metaCol.InsertManyAsync(chunk, new InsertManyOptions { IsOrdered = false }, ct);
+                    }
+                    catch (MongoBulkWriteException)
+                    {
+                        var upsertChunk = chunk.Select(m => new ReplaceOneModel<QuestionBankMetadataPartition>(
+                            Builders<QuestionBankMetadataPartition>.Filter.Eq(x => x.Id, m.Id), m) { IsUpsert = true });
+                        await metaCol.BulkWriteAsync(upsertChunk, new BulkWriteOptions { IsOrdered = false }, ct);
+                    }
+                }
+            }, ct);
+
+            var payloadTask = Task.Run(async () =>
+            {
+                foreach (var kvp in payloadsByCollection)
+                {
+                    var typeCol = kvp.Key.WithWriteConcern(WriteConcern.W1);
+                    foreach (var chunk in kvp.Value.Chunk(MongoBatchChunkSize))
+                    {
+                        try
+                        {
+                            await typeCol.InsertManyAsync(chunk, new InsertManyOptions { IsOrdered = false }, ct);
+                        }
+                        catch (MongoBulkWriteException)
+                        {
+                            var upsertChunk = chunk.Select(d => new ReplaceOneModel<QuestionTypePartitionDocument>(
+                                Builders<QuestionTypePartitionDocument>.Filter.Eq(x => x.Id, d.Id), d) { IsUpsert = true });
+                            await typeCol.BulkWriteAsync(upsertChunk, new BulkWriteOptions { IsOrdered = false }, ct);
+                        }
+                    }
+                }
+            }, ct);
+
+            await Task.WhenAll(metaTask, payloadTask);
+            return;
         }
 
         foreach (var chunk in metaWrites.Chunk(MongoBatchChunkSize))

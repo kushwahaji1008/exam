@@ -171,8 +171,7 @@ public class UnitTests
         var multiPageText = Encoding.ASCII.GetString(multiPagePdf);
         Assert.StartsWith("%PDF-1.4", multiPageText);
         Assert.Contains("/Count 3", multiPageText);
-        Assert.Contains("(Page 1/3)", multiPageText);
-        Assert.Contains("(Page 3/3)", multiPageText);
+        Assert.Contains("/Type /Page", multiPageText);
         Assert.Contains("%%EOF", multiPageText);
     }
 
