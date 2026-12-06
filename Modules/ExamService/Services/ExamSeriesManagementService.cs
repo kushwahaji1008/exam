@@ -1,5 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using ExamService.Models;
@@ -10,16 +13,22 @@ namespace ExamService.Services
     {
         private readonly MongoDbService _mongoDb;
         private readonly IExamSeriesAccessAndContentPort? _seriesPort;
-        private readonly ExamPlatform.BuildingBlocks.Abstractions.IStudyActivityRecorderPort? _studyRecorder;
+        private readonly IStudyActivityRecorderPort? _studyRecorder;
+        private readonly IDbContextFactory<PlatformRelationalDbContext>? _relationalDbFactory;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public ExamSeriesManagementService(
             MongoDbService mongoDb,
             IExamSeriesAccessAndContentPort? seriesPort = null,
-            ExamPlatform.BuildingBlocks.Abstractions.IStudyActivityRecorderPort? studyRecorder = null)
+            IStudyActivityRecorderPort? studyRecorder = null,
+            IDbContextFactory<PlatformRelationalDbContext>? relationalDbFactory = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _mongoDb = mongoDb;
             _seriesPort = seriesPort;
             _studyRecorder = studyRecorder;
+            _relationalDbFactory = relationalDbFactory;
+            _scopeAuth = scopeAuth;
         }
 
         public async Task<ExamSeries> CreateSeriesAsync(CreateExamSeriesRequest request, string userId)

@@ -10,16 +10,59 @@ public static class CourseDomainRules
 {
     public static string ValidateAndNormalizeContentUrl(CurriculumType type, string? contentUrl)
     {
-        if (string.IsNullOrWhiteSpace(contentUrl))
-            throw new ArgumentException("ContentUrl is required.");
-
-        var trimmed = contentUrl.Trim();
+        var trimmed = contentUrl?.Trim() ?? string.Empty;
         if (type == CurriculumType.Video)
         {
+            if (string.IsNullOrWhiteSpace(trimmed))
+                throw new ArgumentException("ContentUrl is required.");
             return YouTubeUrlHelper.RequireValidWatchUrl(trimmed, nameof(CurriculumItem.ContentUrl));
         }
 
+        if (type is CurriculumType.PracticeTest or CurriculumType.UnitTest or CurriculumType.Test or CurriculumType.Quiz or CurriculumType.StudyNotes)
+        {
+            return trimmed;
+        }
+
+        if (string.IsNullOrWhiteSpace(trimmed))
+            throw new ArgumentException("ContentUrl is required.");
+
         return trimmed;
+    }
+
+    public static List<CourseChapter> ReorderChapters(
+        IReadOnlyCollection<CourseChapter> existingChapters,
+        IReadOnlyList<string> orderedChapterIds)
+    {
+        if (orderedChapterIds == null || orderedChapterIds.Count == 0)
+            throw new ArgumentException("OrderedIds must contain at least one chapter ID.");
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in orderedChapterIds)
+        {
+            if (string.IsNullOrWhiteSpace(id) || !seen.Add(id))
+                throw new ArgumentException("Duplicate or empty chapter ID in reorder request.");
+        }
+
+        var map = existingChapters.ToDictionary(c => c.Id, StringComparer.Ordinal);
+        var reordered = new List<CourseChapter>(existingChapters.Count);
+
+        foreach (var id in orderedChapterIds)
+        {
+            if (!map.TryGetValue(id, out var chapter))
+                throw new ArgumentException($"Unknown chapter ID '{id}' in reorder request.");
+
+            reordered.Add(chapter);
+        }
+
+        if (reordered.Count != existingChapters.Count)
+            throw new ArgumentException("OrderedIds must include every chapter ID in the section.");
+
+        for (int i = 0; i < reordered.Count; i++)
+        {
+            reordered[i].OrderIndex = i;
+        }
+
+        return reordered;
     }
 
     public static List<CourseSection> ReorderSections(
@@ -125,20 +168,35 @@ public static class CourseDomainRules
         if (hasFullCurriculumAccess)
             return source;
 
+        static CurriculumItem SanitizeItem(CurriculumItem i, bool includePreview) => new()
+        {
+            Id = i.Id,
+            Title = i.Title,
+            Description = i.Description,
+            Type = i.Type,
+            ContentUrl = (includePreview && i.IsFreePreview) ? i.ContentUrl : string.Empty,
+            ChapterId = i.ChapterId,
+            AssessmentId = i.AssessmentId,
+            OrderIndex = i.OrderIndex,
+            IsFreePreview = i.IsFreePreview,
+            DurationSeconds = i.DurationSeconds
+        };
+
         return new CourseSection
         {
             Id = source.Id,
             Title = source.Title,
             OrderIndex = source.OrderIndex,
-            Items = (source.Items ?? new List<CurriculumItem>()).Select(i => new CurriculumItem
+            Items = (source.Items ?? new List<CurriculumItem>()).Select(i => SanitizeItem(i, includeFreePreviewUrls)).ToList(),
+            Chapters = (source.Chapters ?? new List<CourseChapter>()).Select(ch => new CourseChapter
             {
-                Id = i.Id,
-                Title = i.Title,
-                Type = i.Type,
-                ContentUrl = (includeFreePreviewUrls && i.IsFreePreview) ? i.ContentUrl : string.Empty,
-                OrderIndex = i.OrderIndex,
-                IsFreePreview = i.IsFreePreview,
-                DurationSeconds = i.DurationSeconds
+                Id = ch.Id,
+                Title = ch.Title,
+                Description = ch.Description,
+                OrderIndex = ch.OrderIndex,
+                CreatedAt = ch.CreatedAt,
+                UpdatedAt = ch.UpdatedAt,
+                Contents = (ch.Contents ?? new List<CurriculumItem>()).Select(i => SanitizeItem(i, includeFreePreviewUrls)).ToList()
             }).ToList()
         };
     }

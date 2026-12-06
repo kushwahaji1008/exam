@@ -12,20 +12,31 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
 {
     private static readonly int[] StreakMilestones = { 3, 7, 14, 30, 60, 100 };
 
+    private static readonly HashSet<string> ServerOnlyEventTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ExamPassed",
+        "ExamEvaluated",
+        "CourseCompleted",
+        "UnitTestSubmitted"
+    };
+
     private readonly IDbContextFactory<PlatformRelationalDbContext> _dbFactory;
     private readonly IEngagementDirectoryAndCatalogPort _directory;
     private readonly LeaderboardAndPointsService _leaderboard;
+    private readonly GamificationService _gamification;
     private readonly IRealtimeNotificationDispatcher? _notifier;
 
     public StudyTrackingService(
         IDbContextFactory<PlatformRelationalDbContext> dbFactory,
         IEngagementDirectoryAndCatalogPort directory,
         LeaderboardAndPointsService leaderboard,
+        GamificationService gamification,
         IRealtimeNotificationDispatcher? notifier = null)
     {
         _dbFactory = dbFactory;
         _directory = directory;
         _leaderboard = leaderboard;
+        _gamification = gamification;
         _notifier = notifier;
     }
 
@@ -55,15 +66,14 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             }
         }
 
-        // Automatically finalize stale idle sessions older than 5 minutes
-        var staleCutoff = now.AddMinutes(-5);
-        var staleSessions = await db.StudySessions
-            .Where(s => s.UserId == userId && s.IsActive && s.LastHeartbeatAtUtc < staleCutoff)
+        // Enforce single active session per student (auto-close any prior active sessions to avoid multi-tab multiplier inflation)
+        var activeSessions = await db.StudySessions
+            .Where(s => s.UserId == userId && s.IsActive)
             .ToListAsync(ct);
-        foreach (var stale in staleSessions)
+        foreach (var prev in activeSessions)
         {
-            stale.IsActive = false;
-            stale.EndedAtUtc = stale.LastHeartbeatAtUtc;
+            prev.IsActive = false;
+            prev.EndedAtUtc = prev.LastHeartbeatAtUtc > now.AddMinutes(-5) ? now : prev.LastHeartbeatAtUtc;
         }
 
         var session = new SqlStudySession
@@ -90,6 +100,7 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         AppendCourseId(summary, session.CourseId);
         summary.UpdatedAtUtc = now;
 
+        await ReconcileBrokenStreakAsync(profile, localDate, ct);
         await db.SaveChangesAsync(ct);
 
         return new
@@ -120,29 +131,35 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         }
 
         var profile = await GetOrCreateProfileAsync(db, userId, request.TimeZoneId ?? session.TimeZoneId, ct);
+        var localDate = EngagementSqlHelper.ToLocalDateString(now, profile.TimeZoneId);
+        await ReconcileBrokenStreakAsync(profile, localDate, ct);
 
         int addedSeconds = 0;
         if (request.IsTabVisible && request.IsUserActive)
         {
-            // Strict server-side anti-idle / anti-manipulation cap: max 90s per heartbeat delta
+            // Strict server-side elapsed bounding without positive fudge buffer
             var serverElapsed = (int)Math.Max(0, (now - session.LastHeartbeatAtUtc).TotalSeconds);
             var boundedClient = request.ClientElapsedSeconds > 0 ? request.ClientElapsedSeconds : serverElapsed;
-            addedSeconds = Math.Clamp(Math.Min(boundedClient, serverElapsed + 5), 0, 90);
+            addedSeconds = Math.Clamp(Math.Min(boundedClient, serverElapsed), 0, 90);
         }
 
         session.LastHeartbeatAtUtc = now;
         if (addedSeconds > 0)
         {
+            var summary = await GetOrCreateDailySummaryAsync(db, userId, localDate, profile.DailyGoalMinutes, ct);
+            int previousActiveSeconds = summary.TotalStudySeconds;
+
             session.ActiveSeconds += addedSeconds;
             profile.TotalStudySeconds += addedSeconds;
             profile.UpdatedAtUtc = now;
-
-            var localDate = EngagementSqlHelper.ToLocalDateString(now, profile.TimeZoneId);
-            var summary = await GetOrCreateDailySummaryAsync(db, userId, localDate, profile.DailyGoalMinutes, ct);
             summary.TotalStudySeconds += addedSeconds;
             AppendCourseId(summary, session.CourseId);
             summary.UpdatedAtUtc = now;
 
+            await db.SaveChangesAsync(ct);
+
+            // Award active learning block content engagement points strictly based on verified active time blocks
+            await AwardActiveStudyTimeBlocksIfEarnedAsync(db, profile, summary, session, previousActiveSeconds, localDate, ct);
             await EvaluateGoalAndStreakAsync(db, profile, summary, localDate, ct);
         }
 
@@ -177,7 +194,7 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
 
         var profile = await GetOrCreateProfileAsync(db, userId, session.TimeZoneId, ct);
         var serverElapsed = (int)Math.Max(0, (now - session.LastHeartbeatAtUtc).TotalSeconds);
-        var added = Math.Clamp(Math.Min(Math.Max(0, finalElapsedSeconds), serverElapsed + 5), 0, 90);
+        var added = Math.Clamp(Math.Min(Math.Max(0, finalElapsedSeconds), serverElapsed), 0, 90);
 
         session.ActiveSeconds += added;
         session.IsActive = false;
@@ -186,12 +203,19 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
 
         if (added > 0)
         {
+            var localDate = EngagementSqlHelper.ToLocalDateString(now, profile.TimeZoneId);
+            await ReconcileBrokenStreakAsync(profile, localDate, ct);
+            var summary = await GetOrCreateDailySummaryAsync(db, userId, localDate, profile.DailyGoalMinutes, ct);
+            int previousSeconds = summary.TotalStudySeconds;
+
             profile.TotalStudySeconds += added;
             profile.UpdatedAtUtc = now;
-            var localDate = EngagementSqlHelper.ToLocalDateString(now, profile.TimeZoneId);
-            var summary = await GetOrCreateDailySummaryAsync(db, userId, localDate, profile.DailyGoalMinutes, ct);
             summary.TotalStudySeconds += added;
+            AppendCourseId(summary, session.CourseId);
             summary.UpdatedAtUtc = now;
+
+            await db.SaveChangesAsync(ct);
+            await AwardActiveStudyTimeBlocksIfEarnedAsync(db, profile, summary, session, previousSeconds, localDate, ct);
             await EvaluateGoalAndStreakAsync(db, profile, summary, localDate, ct);
         }
 
@@ -221,6 +245,7 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             command.CorrectCount,
             null,
             command.DedupeKey,
+            trustedServerEvent: true,
             ct);
     }
 
@@ -229,9 +254,18 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         RecordStudyActivityRequest request,
         CancellationToken ct = default)
     {
-        var (accepted, duplicate, pts) = await RecordActivityInternalAsync(
+        var eventTypeTrimmed = request.EventType.Trim();
+        if (ServerOnlyEventTypes.Contains(eventTypeTrimmed))
+            return (false, false, 0);
+
+        // Deterministic hourly fallback dedupe key prevents accidental double-submission / refresh spam
+        var effectiveDedupe = !string.IsNullOrWhiteSpace(request.DedupeKey)
+            ? request.DedupeKey.Trim()
+            : $"client:{userId}:{eventTypeTrimmed.ToLowerInvariant()}:{request.ResourceId ?? request.CourseId ?? "general"}:{DateTime.UtcNow:yyyyMMddHH}";
+
+        return await RecordActivityInternalAsync(
             userId,
-            request.EventType,
+            eventTypeTrimmed,
             request.CourseId,
             request.ExamSeriesId,
             request.ResourceId,
@@ -239,9 +273,9 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             request.QuestionsCount,
             request.CorrectCount,
             request.TimeZoneId,
-            request.DedupeKey,
+            effectiveDedupe,
+            trustedServerEvent: false,
             ct);
-        return (accepted, duplicate, pts);
     }
 
     private async Task<(bool Accepted, bool Duplicate, int PointsAwarded)> RecordActivityInternalAsync(
@@ -255,6 +289,7 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         int correctCount,
         string? timeZoneId,
         string? dedupeKey,
+        bool trustedServerEvent,
         CancellationToken ct)
     {
         var now = DateTime.UtcNow;
@@ -269,8 +304,12 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
 
         var profile = await GetOrCreateProfileAsync(db, userId, timeZoneId, ct);
         var localDate = EngagementSqlHelper.ToLocalDateString(now, profile.TimeZoneId);
-        var boundedDuration = Math.Clamp(durationSeconds, 0, 3600);
+        await ReconcileBrokenStreakAsync(profile, localDate, ct);
 
+        int maxDurationAllowed = trustedServerEvent ? 10800 : 1800;
+        var boundedDuration = Math.Clamp(durationSeconds, 0, maxDurationAllowed);
+
+        var normType = eventType.Trim().ToLowerInvariant();
         var evt = new SqlStudyActivityEvent
         {
             Id = Guid.NewGuid(),
@@ -289,9 +328,10 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         db.StudyActivityEvents.Add(evt);
 
         var summary = await GetOrCreateDailySummaryAsync(db, userId, localDate, profile.DailyGoalMinutes, ct);
-        switch (eventType.Trim().ToLowerInvariant())
+        switch (normType)
         {
             case "lessoncompleted":
+            case "chaptercompleted":
                 summary.LessonsCompleted += 1;
                 break;
             case "videowatched":
@@ -302,18 +342,22 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
                 break;
             case "practicetestcompleted":
             case "practicecompleted":
-                summary.TestsAttempted += 1;
-                summary.QuestionsPracticed += Math.Max(0, questionsCount);
-                break;
+            case "unittestsubmitted":
+            case "unittestcompleted":
             case "examattempted":
                 summary.TestsAttempted += 1;
                 summary.QuestionsPracticed += Math.Max(0, questionsCount);
                 break;
         }
 
-        if (boundedDuration > 0 && evt.EventType is "PracticeTestCompleted" or "ExamAttempted")
+        // Case-insensitive duration tracking for actual completed assessments & trusted video/lesson learning
+        bool addDuration = boundedDuration > 0 && normType is
+            "practicetestcompleted" or "practicecompleted" or "examattempted" or
+            "unittestsubmitted" or "unittestcompleted" or "videowatched" or
+            "lessoncompleted" or "chaptercompleted" or "materialaccessed";
+
+        if (addDuration)
         {
-            // Add practice/exam study time only for assessment completions not tracked via lesson heartbeat
             summary.TotalStudySeconds += boundedDuration;
             profile.TotalStudySeconds += boundedDuration;
         }
@@ -333,7 +377,50 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         await EvaluateGoalAndStreakAsync(db, profile, summary, localDate, ct);
         await db.SaveChangesAsync(ct);
 
-        var ruleKey = MapEventTypeToPointRule(eventType, correctCount);
+        var ruleKey = MapEventTypeToPointRule(normType);
+        double? accuracyPct = null;
+        int? performanceCustomPts = null;
+
+        if (normType == "exampassed" && trustedServerEvent)
+        {
+            // When ResultService passes percentage inside DurationSeconds (0..100), calculate performance-scaled points
+            var config = await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
+                ?? new SqlGamificationConfig();
+            double pct = questionsCount > 0
+                ? Math.Clamp(correctCount * 100.0 / questionsCount, 0, 100)
+                : Math.Clamp(durationSeconds, 0, 100);
+            accuracyPct = pct;
+            if (config.ExamScorePointMultiplier > 0)
+            {
+                var baseRule = await db.PointRules.AsNoTracking().FirstOrDefaultAsync(r => r.RuleKey == "EXAM_PASS", ct);
+                int minPassPts = baseRule?.Points ?? 50;
+                performanceCustomPts = Math.Max(minPassPts, (int)Math.Round(pct * config.ExamScorePointMultiplier));
+            }
+        }
+        else if (normType == "examevaluated" && trustedServerEvent)
+        {
+            accuracyPct = questionsCount > 0 ? Math.Clamp(correctCount * 100.0 / questionsCount, 0, 100) : Math.Clamp(durationSeconds, 0, 100);
+            var config = await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
+                ?? new SqlGamificationConfig();
+            performanceCustomPts = Math.Max(5, (int)Math.Round(accuracyPct.Value * Math.Max(0.1, config.ExamScorePointMultiplier * 0.4)));
+            ruleKey = "EXAM_PASS";
+        }
+        else if (normType is "practicetestcompleted" or "practicecompleted" or "unittestsubmitted" or "unittestcompleted" && questionsCount > 0)
+        {
+            accuracyPct = Math.Clamp(correctCount * 100.0 / questionsCount, 0, 100);
+            var config = await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
+                ?? new SqlGamificationConfig();
+            if (accuracyPct.Value < config.MinPracticeScorePercentageForPoints)
+            {
+                performanceCustomPts = 2; // Minimal participation credit when accuracy is very low
+            }
+            else
+            {
+                int bonusForScore = (int)Math.Round(accuracyPct.Value / 5.0); // up to +20 performance-weighted points
+                performanceCustomPts = Math.Max(5, bonusForScore);
+            }
+        }
+
         int pts = 0;
         if (ruleKey != null)
         {
@@ -346,10 +433,47 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
                 seriesId,
                 !string.IsNullOrWhiteSpace(dedupeKey) ? $"pts:{dedupeKey}" : $"pts:{evt.Id}",
                 profile.TimeZoneId,
-                ct);
+                ct,
+                performanceCustomPts,
+                accuracyPct);
+        }
+        else
+        {
+            await _gamification.EvaluateBadgesAndLevelAsync(userId, accuracyPct, false, resourceId, ct);
         }
 
         return (true, false, pts);
+    }
+
+    private async Task AwardActiveStudyTimeBlocksIfEarnedAsync(
+        PlatformRelationalDbContext db,
+        SqlStudentStudyProfile profile,
+        SqlDailyStudySummary summary,
+        SqlStudySession session,
+        int previousDailySeconds,
+        string localDate,
+        CancellationToken ct)
+    {
+        var config = await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
+            ?? new SqlGamificationConfig();
+        int blockSec = Math.Max(60, config.ContentMinutesPerPointBlock * 60);
+        int prevBlocks = previousDailySeconds / blockSec;
+        int curBlocks = summary.TotalStudySeconds / blockSec;
+
+        for (int b = prevBlocks + 1; b <= curBlocks; b++)
+        {
+            await _leaderboard.AwardPointsAsync(
+                profile.UserId,
+                "ACTIVE_STUDY_TIME",
+                "ActiveStudyBlock",
+                $"{localDate}#block{b}",
+                session.CourseId,
+                session.ExamSeriesId,
+                $"pts:study_block:{profile.UserId}:{localDate}:{b}",
+                profile.TimeZoneId,
+                ct,
+                config.PointsPerContentBlock);
+        }
     }
 
     public async Task<object> UpdateCourseItemProgressAsync(
@@ -412,9 +536,40 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
                 1,
                 profile.TimeZoneId,
                 $"course_item_done:{userId}:{courseId}:{request.ItemId}",
+                trustedServerEvent: true,
                 ct);
 
-            // Check full course completion
+            // Check chapter completion & full course completion
+            var chapterNode = await db.CourseContents.AsNoTracking()
+                .Where(c => c.CourseId == courseId && c.ItemId == request.ItemId && !c.IsDeleted)
+                .Select(c => new { c.ChapterId })
+                .FirstOrDefaultAsync(ct);
+            if (chapterNode != null)
+            {
+                var chapterItemIds = await db.CourseContents.AsNoTracking()
+                    .Where(c => c.ChapterId == chapterNode.ChapterId && !c.IsDeleted)
+                    .Select(c => c.ItemId)
+                    .ToListAsync(ct);
+                if (chapterItemIds.Count > 0)
+                {
+                    var doneInChapter = await db.CourseProgressEntries
+                        .CountAsync(p => p.UserId == userId && p.CourseId == courseId && p.IsCompleted && chapterItemIds.Contains(p.ItemId), ct);
+                    if (doneInChapter >= chapterItemIds.Count)
+                    {
+                        await _leaderboard.AwardPointsAsync(
+                            userId,
+                            "CHAPTER_COMPLETE",
+                            "ChapterCompleted",
+                            chapterNode.ChapterId,
+                            courseId,
+                            null,
+                            $"pts:chapter_done:{userId}:{chapterNode.ChapterId}",
+                            profile.TimeZoneId,
+                            ct);
+                    }
+                }
+            }
+
             var catalog = await _directory.GetCatalogAnalyticsSnapshotAsync(ct);
             var course = catalog.Courses.FirstOrDefault(c => c.CourseId == courseId);
             if (course != null && course.TotalCurriculumItems > 0)
@@ -489,17 +644,32 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         await EngagementSqlHelper.EnsureUsersExistAsync(db, _directory, new[] { userId }, ct);
         var profile = await GetOrCreateProfileAsync(db, userId, resolved.Id, ct);
 
+        bool switchingBetweenNonUtc = !string.Equals(profile.TimeZoneId, "UTC", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(profile.TimeZoneId, resolved.Id, StringComparison.OrdinalIgnoreCase);
+
+        if (switchingBetweenNonUtc && profile.TimeZoneUpdatedAtUtc.HasValue &&
+            profile.TimeZoneUpdatedAtUtc.Value > DateTime.UtcNow.AddHours(-12))
+        {
+            // Keep existing timezone within 12h cooldown while still honoring goal minute updates
+        }
+        else if (!string.Equals(profile.TimeZoneId, resolved.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            profile.TimeZoneId = resolved.Id;
+            profile.TimeZoneUpdatedAtUtc = DateTime.UtcNow;
+        }
+
         profile.DailyGoalMinutes = request.DailyGoalMinutes;
         profile.MinStreakMinutes = request.MinStreakMinutes;
-        profile.TimeZoneId = resolved.Id;
         profile.UpdatedAtUtc = DateTime.UtcNow;
 
-        var localDate = EngagementSqlHelper.ToLocalDateString(DateTime.UtcNow, resolved.Id);
+        var localDate = EngagementSqlHelper.ToLocalDateString(DateTime.UtcNow, profile.TimeZoneId);
+        await ReconcileBrokenStreakAsync(profile, localDate, ct);
         var todaySummary = await db.DailyStudySummaries.FirstOrDefaultAsync(d => d.UserId == userId && d.LocalDate == localDate, ct);
         if (todaySummary != null)
         {
             todaySummary.DailyGoalMinutes = request.DailyGoalMinutes;
             todaySummary.GoalMet = todaySummary.TotalStudySeconds >= request.DailyGoalMinutes * 60;
+            await EvaluateGoalAndStreakAsync(db, profile, todaySummary, localDate, ct);
         }
 
         await db.SaveChangesAsync(ct);
@@ -507,7 +677,9 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         {
             profile.DailyGoalMinutes,
             profile.MinStreakMinutes,
-            profile.TimeZoneId
+            profile.TimeZoneId,
+            profile.CurrentStreak,
+            profile.LongestStreak
         });
     }
 
@@ -516,14 +688,29 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         days = Math.Clamp(days, 7, 120);
         await using var db = await _dbFactory.CreateDbContextAsync(ct);
 
-        var profile = await db.StudentStudyProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == userId, ct)
-            ?? new SqlStudentStudyProfile { UserId = userId, TimeZoneId = "UTC", DailyGoalMinutes = 30, MinStreakMinutes = 15 };
+        var profile = await db.StudentStudyProfiles.FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        if (profile == null)
+        {
+            var userPrefTz = await db.UserDirectory.AsNoTracking()
+                .Where(u => u.UserId == userId)
+                .Select(u => u.PreferredExamLanguage)
+                .FirstOrDefaultAsync(ct);
+            _ = userPrefTz;
+            profile = new SqlStudentStudyProfile { UserId = userId, TimeZoneId = "UTC", DailyGoalMinutes = 30, MinStreakMinutes = 15 };
+        }
 
         var tz = EngagementSqlHelper.ResolveTimeZone(profile.TimeZoneId);
         var localNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
         var todayLocal = DateOnly.FromDateTime(localNow.Date);
-        var cutoffLocal = todayLocal.AddDays(-(days - 1)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
+        // Fix broken streak cleanly before serving dashboard
+        if (await ReconcileBrokenStreakAsync(profile, todayStr, ct) && profile.UserId == userId && db.Entry(profile).State != EntityState.Detached)
+        {
+            await db.SaveChangesAsync(ct);
+        }
+
+        var cutoffLocal = todayLocal.AddDays(-(days - 1)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var summaries = await db.DailyStudySummaries
             .AsNoTracking()
             .Where(s => s.UserId == userId && string.Compare(s.LocalDate, cutoffLocal) >= 0)
@@ -531,7 +718,6 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             .ToListAsync(ct);
 
         var byDate = summaries.ToDictionary(s => s.LocalDate, StringComparer.Ordinal);
-        var todayStr = todayLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var weekCutoff = todayLocal.AddDays(-6).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var monthCutoff = todayLocal.AddDays(-29).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
@@ -542,7 +728,6 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         int weeklyActiveDays = summaries.Count(s => string.Compare(s.LocalDate, weekCutoff) >= 0 && s.TotalStudySeconds > 0);
         int monthlyActiveDays = summaries.Count(s => string.Compare(s.LocalDate, monthCutoff) >= 0 && s.TotalStudySeconds > 0);
 
-        // Build full contiguous calendar matrix
         var calendar = new List<object>(days);
         for (var d = todayLocal.AddDays(-(days - 1)); d <= todayLocal; d = d.AddDays(1))
         {
@@ -564,7 +749,6 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             });
         }
 
-        // Course-wise progress
         var courseProgressEntries = await db.CourseProgressEntries
             .AsNoTracking()
             .Where(p => p.UserId == userId)
@@ -609,6 +793,8 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         try { unlockedMilestones = JsonSerializer.Deserialize<List<int>>(profile.MilestonesUnlockedJson) ?? new(); }
         catch { unlockedMilestones = new(); }
 
+        var gamificationSummary = await _gamification.GetStudentGamificationSummaryAsync(userId, ct);
+
         return new
         {
             profile = new
@@ -620,7 +806,13 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
                 profile.LongestStreak,
                 profile.TotalActiveDays,
                 profile.LastQualifiedLocalDate,
-                milestonesUnlocked = unlockedMilestones
+                milestonesUnlocked = unlockedMilestones,
+                profile.ContentEngagementPoints,
+                profile.TestPerformancePoints,
+                profile.BonusPoints,
+                profile.TotalPoints,
+                profile.CurrentLevelKey,
+                profile.CurrentLevelName
             },
             totals = new
             {
@@ -644,8 +836,39 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             },
             calendar,
             courseProgress = courseProgressList,
-            recentActivities = recentEvents
+            recentActivities = recentEvents,
+            gamification = gamificationSummary
         };
+    }
+
+    private async Task<bool> ReconcileBrokenStreakAsync(
+        SqlStudentStudyProfile profile,
+        string currentLocalDate,
+        CancellationToken ct)
+    {
+        if (profile.CurrentStreak <= 0 || string.IsNullOrWhiteSpace(profile.LastQualifiedLocalDate))
+            return false;
+
+        if (!DateOnly.TryParseExact(currentLocalDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var today))
+            return false;
+        if (!DateOnly.TryParseExact(profile.LastQualifiedLocalDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var lastQual))
+            return false;
+
+        // If student neither studied today nor yesterday in their configured timezone, streak was missed and resets to 0
+        if (lastQual < today.AddDays(-1))
+        {
+            profile.CurrentStreak = 0;
+            profile.UpdatedAtUtc = DateTime.UtcNow;
+
+            List<int> unlocked;
+            try { unlocked = JsonSerializer.Deserialize<List<int>>(profile.MilestonesUnlockedJson) ?? new(); }
+            catch { unlocked = new(); }
+
+            await _leaderboard.SyncProfileStreakOnSnapshotsAsync(profile.UserId, 0, unlocked.Count, ct);
+            return true;
+        }
+
+        return false;
     }
 
     private async Task EvaluateGoalAndStreakAsync(
@@ -675,6 +898,13 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         {
             var today = DateOnly.ParseExact(localDate, "yyyy-MM-dd", CultureInfo.InvariantCulture);
             var yesterday = today.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            bool hasLast = DateOnly.TryParseExact(profile.LastQualifiedLocalDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var lastQualDate);
+            if (hasLast && lastQualDate > today)
+            {
+                // Avoid double qualification / clock rewind anomalies across timezone changes
+                return;
+            }
 
             profile.CurrentStreak = string.Equals(profile.LastQualifiedLocalDate, yesterday, StringComparison.Ordinal)
                 ? profile.CurrentStreak + 1
@@ -719,6 +949,7 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
             }
 
             await _leaderboard.SyncProfileStreakOnSnapshotsAsync(profile.UserId, profile.CurrentStreak, unlocked.Count, ct);
+            await _gamification.EvaluateBadgesAndLevelAsync(profile.UserId, null, false, localDate, ct);
         }
     }
 
@@ -790,16 +1021,18 @@ public sealed class StudyTrackingService : IStudyActivityRecorderPort
         }
     }
 
-    private static string? MapEventTypeToPointRule(string eventType, int correctCount) =>
-        eventType.Trim().ToLowerInvariant() switch
+    private static string? MapEventTypeToPointRule(string normEventType) =>
+        normEventType switch
         {
             "lessoncompleted" => "LESSON_COMPLETE",
+            "chaptercompleted" => "CHAPTER_COMPLETE",
             "videowatched" => "VIDEO_WATCH",
             "materialaccessed" => "MATERIAL_ACCESS",
             "coursecompleted" => "COURSE_COMPLETE",
             "examattempted" => "EXAM_ATTEMPT",
-            "exampassed" => "EXAM_PASS",
+            "exampassed" or "examevaluated" => "EXAM_PASS",
+            "unittestsubmitted" or "unittestcompleted" => "UNIT_TEST_SUBMIT",
             "practicetestcompleted" or "practicecompleted" => "PRACTICE_SUBMIT",
-            _ => correctCount > 0 ? "PRACTICE_SUBMIT" : null
+            _ => null
         };
 }

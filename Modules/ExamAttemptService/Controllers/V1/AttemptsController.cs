@@ -236,6 +236,40 @@ namespace ExamAttemptService.Controllers
             return Ok(questions);
         }
 
+        [HttpPut("{attemptId}/questions/{questionId}/language")]
+        [Authorize]
+        public async Task<IActionResult> SwitchQuestionLanguage(
+            string attemptId,
+            string questionId,
+            [FromBody] SwitchQuestionLanguageRequest request)
+        {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
+            var (success, normalized) = await _attemptService.SetQuestionLanguagePreferenceAsync(
+                attemptId, questionId, request.Language);
+            if (!success)
+                return BadRequest(new { success = false, message = "Cannot switch language on inactive or finalized attempt." });
+
+            return Ok(new { success = true, questionId, language = normalized });
+        }
+
+        [HttpPut("{attemptId}/language")]
+        [Authorize]
+        public async Task<IActionResult> SwitchDefaultLanguage(
+            string attemptId,
+            [FromBody] SwitchQuestionLanguageRequest request)
+        {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
+            var (success, normalized) = await _attemptService.SetDefaultLanguageAsync(attemptId, request.Language);
+            if (!success)
+                return BadRequest(new { success = false, message = "Cannot update attempt language." });
+
+            return Ok(new { success = true, defaultLanguage = normalized });
+        }
+
         [HttpGet("{attemptId}/questions/{questionId}")]
         [Authorize]
         public async Task<IActionResult> GetQuestion(string attemptId, string questionId)

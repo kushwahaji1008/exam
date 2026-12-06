@@ -38,6 +38,7 @@ namespace ExamService.Models
 
         public List<string> ExamIds { get; set; } = new(); // Linked Exams (Tests)
         public List<ExamSeriesMaterial> Materials { get; set; } = new();
+        public List<string> AssignedTeacherIds { get; set; } = new();
 
         [Required]
         public string CreatedBy { get; set; } = string.Empty;
@@ -47,6 +48,60 @@ namespace ExamService.Models
     }
 
     // --- DTOs ---
+    public class SeriesTeacherPermissionInput
+    {
+        [Required] public string TeacherUserId { get; set; } = string.Empty;
+        public bool CanManageExams { get; set; } = true;
+        public bool CanManageMaterials { get; set; } = true;
+        public bool CanEditSettings { get; set; } = false;
+    }
+
+    public class AssignSeriesTeacherRequest : SeriesTeacherPermissionInput
+    {
+        public string? Note { get; set; }
+    }
+
+    public class UpdateSeriesTeacherPermissionsRequest
+    {
+        public bool CanManageExams { get; set; } = true;
+        public bool CanManageMaterials { get; set; } = true;
+        public bool CanEditSettings { get; set; } = false;
+        public string? Note { get; set; }
+    }
+
+    public sealed record EligibleTeacherSummaryDto(
+        string UserId,
+        string Name,
+        string Email,
+        string? Username,
+        string? CreatedByUserId,
+        bool IsConnectedWithAdmin,
+        bool IsCreatedByAdmin);
+
+    public sealed record SeriesTeacherAssignmentDto(
+        string SeriesId,
+        string TeacherUserId,
+        string TeacherName,
+        string TeacherEmail,
+        string AssignedByUserId,
+        bool CanManageExams,
+        bool CanManageMaterials,
+        bool CanEditSettings,
+        bool IsActive,
+        DateTime AssignedAtUtc);
+
+    public sealed record SeriesTeacherHistoryDto(
+        Guid Id,
+        string TargetType,
+        string TargetId,
+        string TeacherUserId,
+        string TeacherName,
+        string ActorUserId,
+        string Action,
+        string PermissionsJson,
+        string? Note,
+        DateTime CreatedAtUtc);
+
     public class CreateExamSeriesRequest
     {
         [Required] public string Title { get; set; } = string.Empty;
@@ -56,6 +111,8 @@ namespace ExamService.Models
         [Range(0, 1000000)] public decimal DiscountPrice { get; set; }
         public bool? IsPublished { get; set; }
         public List<string>? ExamIds { get; set; }
+        public List<string>? AssignedTeacherIds { get; set; }
+        public List<SeriesTeacherPermissionInput>? TeacherAssignments { get; set; }
     }
 
     public class UpdateExamSeriesRequest
@@ -67,6 +124,8 @@ namespace ExamService.Models
         [Range(0, 1000000)] public decimal DiscountPrice { get; set; }
         public bool IsPublished { get; set; }
         public List<string>? ExamIds { get; set; }
+        public List<string>? AssignedTeacherIds { get; set; }
+        public List<SeriesTeacherPermissionInput>? TeacherAssignments { get; set; }
     }
 
     public class AddExamToSeriesRequest

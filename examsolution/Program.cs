@@ -4,6 +4,7 @@ using ExamPlatform.BuildingBlocks.Persistence;
 using ExamPlatform.HostComposition;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.AspNetCore.Mvc.Versioning;
@@ -119,6 +120,14 @@ builder.Services.AddExamPlatformOpenTelemetry(builder.Configuration, "ExamSoluti
 // 2. REGISTER CORE SERVICES & CONTROLLERS
 // ==========================================
 builder.Services.AddHttpLogging();
+builder.Services.Configure<FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = 25 * 1024 * 1024; // Support up to 5,000-row Excel/CSV question bank uploads
+});
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.Limits.MaxRequestBodySize = 25 * 1024 * 1024;
+});
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>

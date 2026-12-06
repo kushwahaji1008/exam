@@ -111,4 +111,13 @@ internal static class EngagementSqlHelper
         string monthKey = local.ToString("yyyy-MM", CultureInfo.InvariantCulture);
         return (localDate, isoYear, isoWeek, weekKey, monthKey);
     }
+
+    public static DateTime GetLocalDayStartUtc(DateTime utcNow, string? tzId)
+    {
+        var tz = ResolveTimeZone(tzId);
+        var utc = utcNow.Kind == DateTimeKind.Utc ? utcNow : DateTime.SpecifyKind(utcNow, DateTimeKind.Utc);
+        var localDate = TimeZoneInfo.ConvertTimeFromUtc(utc, tz).Date;
+        var localMidnight = DateTime.SpecifyKind(localDate, DateTimeKind.Unspecified);
+        return TimeZoneInfo.ConvertTimeToUtc(localMidnight, tz);
+    }
 }

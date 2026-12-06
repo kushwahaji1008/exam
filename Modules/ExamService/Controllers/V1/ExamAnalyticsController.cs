@@ -1,3 +1,4 @@
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamService.Models;
 using ExamService.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -12,17 +13,19 @@ namespace ExamService.Controllers.V1
     public class ExamAnalyticsController : ControllerBase
     {
         private readonly ExamManagementService _examService;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ExamAnalyticsController(ExamManagementService examService)
+        public ExamAnalyticsController(ExamManagementService examService, IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _examService = examService;
+            _scopeAuth = scopeAuth;
         }
 
         private async Task<IActionResult?> AuthorizeExamOwnerAsync(string examId)
         {
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return NotFound(new { message = "Exam not found" });
-            return ExamAuthorizationHelper.CanManage(User, exam.CreatedBy) ? null : Forbid();
+            return await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth) ? null : Forbid();
         }
 
         [HttpGet("statistics")]

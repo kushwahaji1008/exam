@@ -83,7 +83,7 @@ namespace AuthService.Services
             };
         }
 
-        public async Task<(bool Success, string Message, string? UserId)> CreateUserAsync(CreateUserAdminRequest request)
+        public async Task<(bool Success, string Message, string? UserId)> CreateUserAsync(CreateUserAdminRequest request, string? createdByUserId = null)
         {
             var trimmedEmail = (request.Email ?? string.Empty).Trim();
             var normalizedEmail = IdentityDomainRules.NormalizeIdentifier(trimmedEmail);
@@ -117,6 +117,9 @@ namespace AuthService.Services
                 PasswordHash = AuthRelationalSyncService.HashPassword(request.Password),
                 FullName = request.FullName,
                 Role = request.Role,
+                RollNumber = $"REG-{uniqueNineDigitId}",
+                PreferredExamLanguage = "en",
+                CreatedByUserId = createdByUserId,
                 IsActive = request.IsActive,
                 IsEmailVerified = request.IsEmailVerified,
                 IsApproved = true,

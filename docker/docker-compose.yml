@@ -156,6 +156,7 @@ services:
       - ../db/migrations/postgres/V001__hybrid_relational_foundation.sql:/docker-entrypoint-initdb.d/01_foundation.sql:ro
       - ../db/migrations/postgres/V002__indexes_partitioning_and_views.sql:/docker-entrypoint-initdb.d/02_indexes_views.sql:ro
       - ../db/migrations/postgres/V003__seed_default_point_rules.sql:/docker-entrypoint-initdb.d/03_seed_rules.sql:ro
+      - ../db/migrations/postgres/V004__multilingual_gamification_course_hierarchy.sql:/docker-entrypoint-initdb.d/04_enhancements.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-examplatform} -d $${POSTGRES_DB:-examplatform_sql}"]
       interval: 10s

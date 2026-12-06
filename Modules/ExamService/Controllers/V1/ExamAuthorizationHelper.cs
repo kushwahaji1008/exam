@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamService.Models;
 
 namespace ExamService.Controllers.V1
@@ -32,6 +33,24 @@ namespace ExamService.Controllers.V1
             return !string.IsNullOrWhiteSpace(userId)
                    && !string.IsNullOrWhiteSpace(createdBy)
                    && string.Equals(createdBy, userId, StringComparison.Ordinal);
+        }
+
+        public static async Task<bool> CanManageExamAsync(
+            ClaimsPrincipal user,
+            Exam exam,
+            IStaffScopeAuthorizationPort? scopeAuth,
+            CancellationToken ct = default)
+        {
+            if (CanManage(user, exam.CreatedBy)) return true;
+            if (!user.IsInRole("Teacher") || scopeAuth == null || string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+                return false;
+
+            return await scopeAuth.CanManageSeriesAsync(
+                exam.ExamSeriesId,
+                GetUserId(user),
+                GetUserRole(user),
+                "exams",
+                ct);
         }
 
         public static bool CanStudentView(Exam exam, string? userId)

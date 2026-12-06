@@ -49,10 +49,30 @@ namespace CourseService.Services
                     .Ascending(s => s.UserId)
                     .Descending(s => s.StartedAtUtc),
                 new CreateIndexOptions { Name = "idx_practice_course_user_started" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(CourseAssessments, new CreateIndexModel<CourseAssessment>(
+                Builders<CourseAssessment>.IndexKeys.Ascending(a => a.AssessmentId),
+                new CreateIndexOptions { Unique = true, Name = "idx_course_assessments_assessmentId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(CourseAssessments, new CreateIndexModel<CourseAssessment>(
+                Builders<CourseAssessment>.IndexKeys.Ascending(a => a.CourseId).Ascending(a => a.ChapterId),
+                new CreateIndexOptions { Name = "idx_course_assessments_course_chapter" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(CourseAssessmentAttempts, new CreateIndexModel<CourseAssessmentAttempt>(
+                Builders<CourseAssessmentAttempt>.IndexKeys.Ascending(a => a.AttemptId),
+                new CreateIndexOptions { Unique = true, Name = "idx_course_assessment_attempts_attemptId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(CourseAssessmentAttempts, new CreateIndexModel<CourseAssessmentAttempt>(
+                Builders<CourseAssessmentAttempt>.IndexKeys.Ascending(a => a.AssessmentId).Ascending(a => a.UserId),
+                new CreateIndexOptions { Name = "idx_course_assessment_attempts_user" }), _logger, cancellationToken);
         }
 
         public IMongoCollection<Course> Courses => _database.GetCollection<Course>("courses");
         public IMongoCollection<CoursePracticeTestSession> PracticeTestSessions =>
             _database.GetCollection<CoursePracticeTestSession>("course_practice_tests");
+        public IMongoCollection<CourseAssessment> CourseAssessments =>
+            _database.GetCollection<CourseAssessment>("course_assessments");
+        public IMongoCollection<CourseAssessmentAttempt> CourseAssessmentAttempts =>
+            _database.GetCollection<CourseAssessmentAttempt>("course_assessment_attempts");
     }
 }

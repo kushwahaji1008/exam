@@ -206,15 +206,15 @@ namespace QuestionBankService.Controllers.V1
         }
 
         [HttpDelete("{questionId}")]
-        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        [Authorize(Roles = "Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteQuestion(string questionId)
         {
-            var (_, authError) = await LoadOwnedQuestionAsync(questionId);
-            if (authError != null) return authError;
+            var existing = await _questionService.GetQuestionByIdAsync(questionId);
+            if (existing == null) return NotFound(new { message = "Question not found" });
 
-            var success = await _questionService.DeleteQuestionAsync(questionId);
+            var success = await _questionService.DeleteQuestionAsync(questionId, GetUserId());
             if (!success) return BadRequest(new { message = "Failed to delete question" });
-            return Ok(new { message = "Question deleted successfully" });
+            return Ok(new { message = "Question safely soft-archived (historical exam records preserved)." });
         }
 
         #endregion
@@ -599,17 +599,25 @@ namespace QuestionBankService.Controllers.V1
             return Ok(scoped);
         }
 
-        private const long MaxCsvUploadBytes = 10 * 1024 * 1024; // 10 MB
+        private const long MaxCsvUploadBytes = 25 * 1024 * 1024; // 25 MB (supports up to 5,000 bilingual questions in CSV/Excel)
 
         [HttpGet("~/api/v{version:apiVersion}/questions/import/template")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-        public IActionResult DownloadCsvTemplate()
+        public IActionResult DownloadCsvTemplate([FromQuery] string? format = "csv")
         {
-            var (bytes, contentType, fileName) = QuestionService.GenerateCsvTemplate();
+            var fmt = (format ?? "csv").Trim().ToLowerInvariant();
+            if (fmt is "xlsx" or "excel")
+            {
+                var (xBytes, xType, xName) = QuestionSpreadsheetReader.GenerateBilingualExcelTemplate();
+                return File(xBytes, xType, xName);
+            }
+
+            var (bytes, contentType, fileName) = QuestionSpreadsheetReader.GenerateBilingualCsvTemplate();
             return File(bytes, contentType, fileName);
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/import/csv")]
+        [HttpPost("~/api/v{version:apiVersion}/questions/import/file")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         [Consumes("multipart/form-data")]
         [RequestSizeLimit(MaxCsvUploadBytes)]
@@ -624,29 +632,38 @@ namespace QuestionBankService.Controllers.V1
             [FromQuery] bool asyncMode = false)
         {
             if (file == null || file.Length == 0)
-                return BadRequest(new { message = "Please upload a non-empty CSV file." });
+                return BadRequest(new { message = "Please upload a non-empty CSV or Excel (.xlsx/.xls) file." });
 
             if (file.Length > MaxCsvUploadBytes)
-                return BadRequest(new { message = "CSV file exceeds the 10 MB upload limit." });
+                return BadRequest(new { message = "Upload file exceeds the 25 MB upload limit." });
 
             var ext = Path.GetExtension(file.FileName);
-            if (!string.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase))
-                return BadRequest(new { message = "Only .csv files are supported." });
-
-            string csvContent;
-            using (var stream = file.OpenReadStream())
-            using (var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+            if (!ext.Equals(".csv", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".xls", StringComparison.OrdinalIgnoreCase))
             {
-                csvContent = await reader.ReadToEndAsync();
+                return BadRequest(new { message = "Only .csv, .xlsx, and .xls files are supported." });
             }
 
-            if (csvContent.Contains('\0'))
-                return BadRequest(new { message = "Invalid CSV file: binary content detected." });
+            byte[] fileBytes;
+            using (var ms = new MemoryStream())
+            {
+                await file.CopyToAsync(ms);
+                fileBytes = ms.ToArray();
+            }
+
+            if (ext.Equals(".csv", StringComparison.OrdinalIgnoreCase))
+            {
+                var csvContent = System.Text.Encoding.UTF8.GetString(fileBytes);
+                if (csvContent.Contains('\0'))
+                    return BadRequest(new { message = "Invalid CSV file: binary content detected." });
+            }
 
             if (asyncMode)
             {
-                var queuedJobId = await _questionService.EnqueueCsvImportJobAsync(
-                    csvContent,
+                var queuedJobId = await _questionService.EnqueueSpreadsheetImportJobAsync(
+                    fileBytes,
+                    file.FileName,
                     GetUserId() ?? "SYSTEM",
                     dryRun,
                     skipInvalidRows,
@@ -658,11 +675,12 @@ namespace QuestionBankService.Controllers.V1
                 if (string.IsNullOrEmpty(queuedJobId))
                     return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Background job queue is not configured." });
 
-                return Accepted(new { message = "CSV import queued for background processing.", jobId = queuedJobId, status = "Pending" });
+                return Accepted(new { message = "Question bank import queued for background processing.", jobId = queuedJobId, status = "Pending" });
             }
 
-            var result = await _questionService.ImportQuestionsFromCsvAsync(
-                csvContent,
+            var result = await _questionService.ImportQuestionsFromSpreadsheetAsync(
+                fileBytes,
+                file.FileName,
                 GetUserId() ?? "SYSTEM",
                 dryRun,
                 skipInvalidRows,
@@ -680,12 +698,75 @@ namespace QuestionBankService.Controllers.V1
             return Ok(result);
         }
 
+        [HttpPost("~/api/v{version:apiVersion}/questions/import/validate")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(MaxCsvUploadBytes)]
+        public Task<IActionResult> ValidateQuestionsSpreadsheet(
+            IFormFile? file,
+            [FromQuery] string? defaultCategoryId = null,
+            [FromQuery] string? defaultSubjectId = null,
+            [FromQuery] string? defaultTopicId = null,
+            [FromQuery] QuestionStatus? defaultStatus = null) =>
+            ImportQuestionsCsv(
+                file,
+                dryRun: true,
+                skipInvalidRows: true,
+                defaultCategoryId,
+                defaultSubjectId,
+                defaultTopicId,
+                defaultStatus,
+                asyncMode: false);
+
         [HttpGet("~/api/v{version:apiVersion}/questions/import/jobs/{jobId}")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetCsvImportJobStatus(string jobId)
         {
             var status = await _questionService.GetCsvImportJobStatusAsync(jobId);
             return status == null ? NotFound(new { message = "Import job not found." }) : Ok(status);
+        }
+
+        [HttpGet("~/api/v{version:apiVersion}/questions/import/jobs/{jobId}/error-report")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> DownloadImportJobErrorReport(string jobId)
+        {
+            var csv = await _questionService.GetImportErrorReportCsvAsync(jobId);
+            if (string.IsNullOrWhiteSpace(csv))
+                return NotFound(new { message = "No error report found for this import job." });
+            var bom = System.Text.Encoding.UTF8.GetPreamble();
+            var payload = bom.Concat(System.Text.Encoding.UTF8.GetBytes(csv)).ToArray();
+            return File(payload, "text/csv; charset=utf-8", $"import_errors_{jobId}.csv");
+        }
+
+        [HttpPost("~/api/v{version:apiVersion}/questions/admin-delete/preview")]
+        [Authorize(Roles = "Admin,SuperAdmin")]
+        public async Task<IActionResult> PreviewAdminDelete([FromBody] AdminQuestionDeletePreviewRequest request)
+        {
+            try
+            {
+                var preview = await _questionService.PreviewAdminDeleteAsync(request);
+                return Ok(preview);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpPost("~/api/v{version:apiVersion}/questions/admin-delete/execute")]
+        [Authorize(Roles = "Admin,SuperAdmin")]
+        public async Task<IActionResult> ExecuteAdminDelete([FromBody] AdminQuestionDeleteExecuteRequest request)
+        {
+            try
+            {
+                var (success, result) = await _questionService.ExecuteAdminDeleteAsync(request, GetUserId() ?? "SYSTEM");
+                if (!success) return BadRequest(result);
+                return Ok(result);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
         }
 
         [HttpPost("~/api/v{version:apiVersion}/questions/import")]

@@ -32,6 +32,20 @@ public sealed class PlatformRelationalDbContext : DbContext
     public DbSet<SqlDailyActiveUser> DailyActiveUsers => Set<SqlDailyActiveUser>();
     public DbSet<SqlExamSeriesCatalog> ExamSeriesCatalog => Set<SqlExamSeriesCatalog>();
     public DbSet<SqlExamSeriesExamMap> ExamSeriesExamMap => Set<SqlExamSeriesExamMap>();
+    public DbSet<SqlBadgeDefinition> BadgeDefinitions => Set<SqlBadgeDefinition>();
+    public DbSet<SqlStudentBadge> StudentBadges => Set<SqlStudentBadge>();
+    public DbSet<SqlLevelDefinition> LevelDefinitions => Set<SqlLevelDefinition>();
+    public DbSet<SqlStudentLevelHistory> StudentLevelHistory => Set<SqlStudentLevelHistory>();
+    public DbSet<SqlGamificationConfig> GamificationConfigs => Set<SqlGamificationConfig>();
+    public DbSet<SqlCourseCatalog> CourseCatalog => Set<SqlCourseCatalog>();
+    public DbSet<SqlCourseSectionNode> CourseSections => Set<SqlCourseSectionNode>();
+    public DbSet<SqlCourseChapterNode> CourseChapters => Set<SqlCourseChapterNode>();
+    public DbSet<SqlCourseContentNode> CourseContents => Set<SqlCourseContentNode>();
+    public DbSet<SqlCourseTeacherAssignment> CourseTeacherAssignments => Set<SqlCourseTeacherAssignment>();
+    public DbSet<SqlSeriesTeacherAssignment> SeriesTeacherAssignments => Set<SqlSeriesTeacherAssignment>();
+    public DbSet<SqlTeacherAssignmentHistory> TeacherAssignmentHistory => Set<SqlTeacherAssignmentHistory>();
+    public DbSet<SqlQuestionImportJobLog> QuestionImportJobLogs => Set<SqlQuestionImportJobLog>();
+    public DbSet<SqlResponseSheetDownloadLog> ResponseSheetDownloadLogs => Set<SqlResponseSheetDownloadLog>();
 
     private bool IsPostgres => Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
 
@@ -135,6 +149,66 @@ public sealed class PlatformRelationalDbContext : DbContext
         var seriesMap = MapTable<SqlExamSeriesExamMap>(modelBuilder, "series", "exam_series_exam_map");
         seriesMap.HasOne<SqlExamSeriesCatalog>().WithMany().HasForeignKey(m => m.SeriesId).OnDelete(DeleteBehavior.Cascade);
         seriesMap.HasIndex(m => m.SeriesId);
+
+        // gamification
+        var badgeDefs = MapTable<SqlBadgeDefinition>(modelBuilder, "gamification", "badge_definitions");
+        badgeDefs.HasIndex(b => new { b.IsActive, b.DisplayOrder });
+
+        var studentBadges = MapTable<SqlStudentBadge>(modelBuilder, "gamification", "student_badges");
+        studentBadges.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(b => b.UserId).OnDelete(DeleteBehavior.Cascade);
+        studentBadges.HasOne<SqlBadgeDefinition>().WithMany().HasForeignKey(b => b.BadgeKey).OnDelete(DeleteBehavior.Restrict);
+        studentBadges.HasIndex(b => new { b.UserId, b.BadgeKey }).IsUnique();
+        studentBadges.HasIndex(b => new { b.UserId, b.EarnedAtUtc });
+
+        var levelDefs = MapTable<SqlLevelDefinition>(modelBuilder, "gamification", "level_definitions");
+        levelDefs.HasIndex(l => new { l.IsActive, l.SortOrder });
+        levelDefs.HasIndex(l => l.MinPoints);
+
+        var levelHist = MapTable<SqlStudentLevelHistory>(modelBuilder, "gamification", "student_level_history");
+        levelHist.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(h => h.UserId).OnDelete(DeleteBehavior.Cascade);
+        levelHist.HasIndex(h => new { h.UserId, h.ChangedAtUtc });
+
+        MapTable<SqlGamificationConfig>(modelBuilder, "gamification", "progression_settings");
+
+        // courses hierarchy & collaborative assignments
+        var courses = MapTable<SqlCourseCatalog>(modelBuilder, "courses", "course_catalog");
+        courses.HasIndex(c => new { c.CreatedBy, c.Status });
+
+        var courseSecs = MapTable<SqlCourseSectionNode>(modelBuilder, "courses", "course_sections");
+        courseSecs.HasOne<SqlCourseCatalog>().WithMany().HasForeignKey(s => s.CourseId).OnDelete(DeleteBehavior.Cascade);
+        courseSecs.HasIndex(s => new { s.CourseId, s.OrderIndex });
+
+        var courseChaps = MapTable<SqlCourseChapterNode>(modelBuilder, "courses", "course_chapters");
+        courseChaps.HasOne<SqlCourseSectionNode>().WithMany().HasForeignKey(c => c.SectionId).OnDelete(DeleteBehavior.Cascade);
+        courseChaps.HasIndex(c => new { c.CourseId, c.SectionId, c.OrderIndex });
+
+        var courseContents = MapTable<SqlCourseContentNode>(modelBuilder, "courses", "course_contents");
+        courseContents.HasOne<SqlCourseChapterNode>().WithMany().HasForeignKey(c => c.ChapterId).OnDelete(DeleteBehavior.Cascade);
+        courseContents.HasIndex(c => new { c.CourseId, c.ChapterId, c.OrderIndex });
+        courseContents.HasIndex(c => c.AssessmentId);
+
+        var courseAssign = MapTable<SqlCourseTeacherAssignment>(modelBuilder, "courses", "course_teacher_assignments");
+        courseAssign.HasOne<SqlCourseCatalog>().WithMany().HasForeignKey(a => a.CourseId).OnDelete(DeleteBehavior.Cascade);
+        courseAssign.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(a => a.TeacherUserId).OnDelete(DeleteBehavior.Cascade);
+        courseAssign.HasIndex(a => new { a.CourseId, a.TeacherUserId }).IsUnique();
+        courseAssign.HasIndex(a => new { a.TeacherUserId, a.IsActive });
+
+        var seriesAssign = MapTable<SqlSeriesTeacherAssignment>(modelBuilder, "series", "series_teacher_assignments");
+        seriesAssign.HasOne<SqlExamSeriesCatalog>().WithMany().HasForeignKey(a => a.SeriesId).OnDelete(DeleteBehavior.Cascade);
+        seriesAssign.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(a => a.TeacherUserId).OnDelete(DeleteBehavior.Cascade);
+        seriesAssign.HasIndex(a => new { a.SeriesId, a.TeacherUserId }).IsUnique();
+        seriesAssign.HasIndex(a => new { a.TeacherUserId, a.IsActive });
+
+        var assignHist = MapTable<SqlTeacherAssignmentHistory>(modelBuilder, "connections", "teacher_assignment_history");
+        assignHist.HasIndex(h => new { h.TargetType, h.TargetId, h.CreatedAtUtc });
+        assignHist.HasIndex(h => new { h.TeacherUserId, h.CreatedAtUtc });
+
+        var importLogs = MapTable<SqlQuestionImportJobLog>(modelBuilder, "qbank", "import_job_logs");
+        importLogs.HasIndex(l => l.JobId).IsUnique();
+        importLogs.HasIndex(l => new { l.UploadedBy, l.CreatedAtUtc });
+
+        var sheetLogs = MapTable<SqlResponseSheetDownloadLog>(modelBuilder, "results", "response_sheet_logs");
+        sheetLogs.HasIndex(l => new { l.ResultId, l.UserId, l.DownloadedAtUtc });
     }
 }
 

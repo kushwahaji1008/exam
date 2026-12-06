@@ -229,9 +229,9 @@ public class MasterUpgradeComprehensiveTests : IClassFixture<ExamApiFactory>
         var crossAdd = await teacher.PostAsJsonAsync($"/api/v1/exam-series/{seriesB}/add-exam", new { examId = examA });
         Assert.Equal(HttpStatusCode.BadRequest, crossAdd.StatusCode);
 
-        // Linking Series A's exam to a Course MUST BE REJECTED
+        // Linking Exam to a Course has been removed -> 410 Gone
         var crossCourse = await teacher.PostAsJsonAsync($"/api/v1/exams/{examA}/course", new { courseId });
-        Assert.Equal(HttpStatusCode.BadRequest, crossCourse.StatusCode);
+        Assert.Equal(HttpStatusCode.Gone, crossCourse.StatusCode);
 
         // Series Materials: reject non-YouTube video URL
         var badVideo = await teacher.PostAsJsonAsync($"/api/v1/exam-series/{seriesA}/materials", new

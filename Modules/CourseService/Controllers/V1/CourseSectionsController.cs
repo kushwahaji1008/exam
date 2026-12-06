@@ -2,6 +2,7 @@ using CourseService.Domain;
 using CourseService.Models.V1;
 using CourseService.Security;
 using CourseService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -15,13 +16,16 @@ namespace CourseService.Controllers.V1
     {
         private readonly CourseManagementService _courseService;
         private readonly ICourseEnrollmentLookup? _enrollmentLookup;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public CourseSectionsController(
             CourseManagementService courseService,
-            ICourseEnrollmentLookup? enrollmentLookup = null)
+            ICourseEnrollmentLookup? enrollmentLookup = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _courseService = courseService;
             _enrollmentLookup = enrollmentLookup;
+            _scopeAuth = scopeAuth;
         }
 
         private async Task<(bool HasFullAccess, bool IsAuthenticated)> ResolveViewerAccessAsync(Course course)
@@ -30,7 +34,7 @@ namespace CourseService.Controllers.V1
             if (string.IsNullOrEmpty(userId))
                 return (false, false);
 
-            if (CourseAuthorizationHelper.CanManageCourse(course, User))
+            if (await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth))
                 return (true, true);
 
             if (course.Status == CourseStatus.Published && course.GetEffectivePrice() <= 0m)
@@ -62,7 +66,7 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth, "sections")) return Forbid();
 
             var sectionId = await _courseService.AddSectionAsync(courseId, request);
             return sectionId != null ? Ok(new { message = "Section added", sectionId }) : BadRequest();
@@ -88,7 +92,7 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth, "sections")) return Forbid();
 
             var success = await _courseService.PatchSectionAsync(courseId, sectionId, request);
             return success ? Ok(new { message = "Section patched successfully" }) : NotFound(new { message = "Course or section not found, or invalid payload" });
@@ -99,7 +103,7 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth, "sections")) return Forbid();
 
             var success = await _courseService.DeleteSectionAsync(courseId, sectionId);
             return success ? Ok(new { message = "Section deleted" }) : NotFound();
@@ -110,7 +114,7 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth, "sections")) return Forbid();
 
             try
             {

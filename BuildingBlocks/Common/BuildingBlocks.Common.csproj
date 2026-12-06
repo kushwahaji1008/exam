@@ -4,4 +4,10 @@
     <RootNamespace>ExamPlatform.BuildingBlocks.Common</RootNamespace>
     <AssemblyName>BuildingBlocks.Common</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="QuestPDF" Version="2026.9.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Fonts\*.ttf" />
+  </ItemGroup>
 </Project>

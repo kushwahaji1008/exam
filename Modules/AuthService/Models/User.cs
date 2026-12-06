@@ -69,6 +69,10 @@ namespace AuthService.Models
         public string Gender { get; set; } = string.Empty;
         public DateTime? DateOfBirth { get; set; }
         public string? ProfilePicture { get; set; }
+        public string? RollNumber { get; set; }
+        public string PreferredExamLanguage { get; set; } = "en";
+        public string TimeZoneId { get; set; } = "UTC";
+        public string? CreatedByUserId { get; set; }
 
         // Gamification 
         public int TotalPoints { get; set; } = 0;
@@ -168,6 +172,8 @@ namespace AuthService.Models
         public string? Phone { get; set; }
         public UserRole Role { get; set; } = UserRole.Student;
         public string? ReferralCode { get; set; }
+        public string? PreferredExamLanguage { get; set; }
+        public string? TimeZoneId { get; set; }
     }
 
     public class LoginRequest
@@ -269,6 +275,12 @@ namespace AuthService.Models
         public string UserName { get; set; } = string.Empty;
         public string FullName { get; set; } = string.Empty;
         public string? Phone { get; set; }
+        public string Gender { get; set; } = string.Empty;
+        public DateTime? DateOfBirth { get; set; }
+        public string? RollNumber { get; set; }
+        public string PreferredExamLanguage { get; set; } = "en";
+        public string TimeZoneId { get; set; } = "UTC";
+        public string? CreatedByUserId { get; set; }
         public UserRole Role { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime? LastLoginAt { get; set; }
@@ -287,6 +299,16 @@ namespace AuthService.Models
         public string Gender { get; set; } = string.Empty;
         public DateTime? DateOfBirth { get; set; }
         public string? ProfilePicture { get; set; }
+        public string? RollNumber { get; set; }
+        public string? PreferredExamLanguage { get; set; }
+        public string? TimeZoneId { get; set; }
+    }
+
+    public class UpdatePreferencesRequest
+    {
+        public string? PreferredExamLanguage { get; set; }
+        public string? TimeZoneId { get; set; }
+        public string? RollNumber { get; set; }
     }
 
     public class LoginResponse

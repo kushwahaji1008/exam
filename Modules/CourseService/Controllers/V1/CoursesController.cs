@@ -19,17 +19,20 @@ namespace CourseService.Controllers.V1
         private readonly ICourseEnrollmentLookup? _enrollmentLookup;
         private readonly ICourseMediaSigner? _mediaSigner;
         private readonly IStudyActivityRecorderPort? _studyRecorder;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public CoursesController(
             CourseManagementService courseService,
             ICourseEnrollmentLookup? enrollmentLookup = null,
             ICourseMediaSigner? mediaSigner = null,
-            IStudyActivityRecorderPort? studyRecorder = null)
+            IStudyActivityRecorderPort? studyRecorder = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _courseService = courseService;
             _enrollmentLookup = enrollmentLookup;
             _mediaSigner = mediaSigner;
             _studyRecorder = studyRecorder;
+            _scopeAuth = scopeAuth;
         }
 
         private string? GetCurrentUserId() => CourseAuthorizationHelper.GetUserId(User);
@@ -41,7 +44,7 @@ namespace CourseService.Controllers.V1
         {
             if (string.IsNullOrEmpty(userId)) return false;
 
-            if (CourseAuthorizationHelper.CanManageCourse(course, User))
+            if (await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth))
                 return true;
 
             if (course.Status == CourseStatus.Published && course.GetEffectivePrice() <= 0m)
@@ -62,7 +65,8 @@ namespace CourseService.Controllers.V1
             var visible = new List<Course>();
             foreach (var course in courses)
             {
-                bool canManage = CourseAuthorizationHelper.CanManageCourse(course, User);
+                CourseManagementService.NormalizeCourseHierarchy(course);
+                bool canManage = await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth);
                 bool isEnrolled = enrolledSet.Contains(course.CourseId);
                 if (course.Status != CourseStatus.Published && !canManage && !isEnrolled)
                     continue;
@@ -89,14 +93,18 @@ namespace CourseService.Controllers.V1
 
         [HttpPost]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-        public async Task<IActionResult> CreateCourse([FromBody] CreateCourseRequest request)
+        public async Task<IActionResult> CreateCourse([FromBody] CreateCourseRequest request, CancellationToken ct)
         {
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
             if (request.DiscountCoursePrice > request.CoursePrice)
                 return BadRequest(new { message = "Discount course price cannot exceed course price." });
 
-            var course = await _courseService.CreateCourseAsync(request, userId);
+            var role = GetCurrentUserRole();
+            var (ok, statusCode, message, course) = await _courseService.CreateCourseWithTeachersAsync(request, userId, role, ct);
+            if (!ok || course == null)
+                return StatusCode(statusCode, new { message });
+
             return CreatedAtAction(nameof(GetCourseById), new { courseId = course.CourseId }, course);
         }
 
@@ -106,6 +114,7 @@ namespace CourseService.Controllers.V1
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound();
 
+            CourseManagementService.NormalizeCourseHierarchy(course);
             var userId = GetCurrentUserId();
             bool hasCourseAccess = await HasCourseAccessAsync(course, userId);
 
@@ -144,7 +153,7 @@ namespace CourseService.Controllers.V1
                 ?? User.FindFirst(ClaimTypes.Name)?.Value
                 ?? userId;
 
-            if (_studyRecorder != null && !CourseAuthorizationHelper.CanManageCourse(course, User))
+            if (_studyRecorder != null && !await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth))
             {
                 await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
                     UserId: userId,
@@ -204,9 +213,9 @@ namespace CourseService.Controllers.V1
         {
             var existing = await _courseService.GetCourseByIdAsync(courseId);
             if (existing == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(existing, User, _scopeAuth, "settings")) return Forbid();
 
-            var success = await _courseService.PatchCourseAsync(courseId, request);
+            var success = await _courseService.PatchCourseAsync(courseId, request, GetCurrentUserId(), GetCurrentUserRole());
             return success ? Ok(new { message = "Course updated" }) : BadRequest(new { message = "Invalid update payload or concurrent modification detected" });
         }
 
@@ -224,7 +233,7 @@ namespace CourseService.Controllers.V1
         {
             var existing = await _courseService.GetCourseByIdAsync(courseId);
             if (existing == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(existing, User, _scopeAuth, "settings")) return Forbid();
 
             var success = await _courseService.ChangeCourseStatusAsync(courseId, CourseStatus.Published);
             return success ? Ok(new { message = "Course published" }) : NotFound(new { message = "Course not found" });
@@ -236,7 +245,7 @@ namespace CourseService.Controllers.V1
         {
             var existing = await _courseService.GetCourseByIdAsync(courseId);
             if (existing == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(existing, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(existing, User, _scopeAuth, "settings")) return Forbid();
 
             var success = await _courseService.ChangeCourseStatusAsync(courseId, CourseStatus.Draft);
             return success ? Ok(new { message = "Course unpublished" }) : NotFound(new { message = "Course not found" });
@@ -307,31 +316,55 @@ namespace CourseService.Controllers.V1
 
             var totalItems = course.Sections.Sum(s => s.Items.Count);
             var totalDurationSeconds = course.Sections.SelectMany(s => s.Items).Sum(i => i.DurationSeconds);
+            CourseManagementService.NormalizeCourseHierarchy(course);
 
             return Ok(new
             {
                 courseId = course.CourseId,
                 title = course.Title,
                 description = course.Description,
+                thumbnailUrl = course.ThumbnailUrl,
                 level = course.Level,
                 status = course.Status,
                 coursePrice = course.CoursePrice,
                 discountCoursePrice = course.DiscountCoursePrice,
                 enrollmentCount = course.EnrollmentCount,
                 sectionCount = course.Sections.Count,
-                totalItems,
-                totalDurationSeconds,
+                totalItems = course.Sections.Sum(s => s.Items.Count),
+                totalDurationSeconds = course.Sections.SelectMany(s => s.Items).Sum(i => i.DurationSeconds),
                 syllabus = course.Sections.OrderBy(s => s.OrderIndex).Select(s => new
                 {
                     s.Id,
                     s.Title,
                     s.OrderIndex,
                     itemCount = s.Items.Count,
+                    chapters = s.Chapters.OrderBy(ch => ch.OrderIndex).Select(ch => new
+                    {
+                        ch.Id,
+                        ch.Title,
+                        ch.Description,
+                        ch.OrderIndex,
+                        contents = ch.Contents.OrderBy(i => i.OrderIndex).Select(i => new
+                        {
+                            i.Id,
+                            i.Title,
+                            i.Description,
+                            i.Type,
+                            i.ChapterId,
+                            i.AssessmentId,
+                            i.IsFreePreview,
+                            i.DurationSeconds,
+                            i.OrderIndex
+                        })
+                    }),
                     items = s.Items.OrderBy(i => i.OrderIndex).Select(i => new
                     {
                         i.Id,
                         i.Title,
+                        i.Description,
                         i.Type,
+                        i.ChapterId,
+                        i.AssessmentId,
                         i.IsFreePreview,
                         i.DurationSeconds,
                         i.OrderIndex
@@ -395,7 +428,7 @@ namespace CourseService.Controllers.V1
         {
             var course = await _courseService.GetCourseByIdAsync(courseId);
             if (course == null) return NotFound(new { message = "Course not found" });
-            if (!CourseAuthorizationHelper.CanManageCourse(course, User)) return Forbid();
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth)) return Forbid();
 
             var effectivePrice = course.GetEffectivePrice();
 

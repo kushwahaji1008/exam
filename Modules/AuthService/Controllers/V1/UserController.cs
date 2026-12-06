@@ -61,7 +61,9 @@ namespace AuthService.Controllers.V1
             if (!ModelState.IsValid) return BadRequest(ModelState);
             if (!CallerIsSuperAdmin() && !IsManageableByAdmin(request.Role)) return Forbid();
 
-            var (success, message, userId) = await _userService.CreateUserAsync(request);
+            var creatorId = User.FindFirst("userId")?.Value
+                ?? User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
+            var (success, message, userId) = await _userService.CreateUserAsync(request, creatorId);
             if (!success) return BadRequest(new { message });
 
             return CreatedAtAction(nameof(GetUserById), new { userId }, new { message, userId });

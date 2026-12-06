@@ -1,3 +1,4 @@
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamService.Models;
 using ExamService.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -12,17 +13,19 @@ namespace ExamService.Controllers.V1
     public class ExamSectionsController : ControllerBase
     {
         private readonly ExamManagementService _examService;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ExamSectionsController(ExamManagementService examService)
+        public ExamSectionsController(ExamManagementService examService, IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _examService = examService;
+            _scopeAuth = scopeAuth;
         }
 
         private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamAsync(string examId)
         {
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
-            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            if (!await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth)) return (null, Forbid());
             return (exam, null);
         }
 
@@ -47,7 +50,7 @@ namespace ExamService.Controllers.V1
                 });
             }
 
-            if (exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy))
+            if (exam.Status == ExamStatus.Draft && !await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth))
                 return Forbid();
 
             return Ok(new { sections = exam.Sections.OrderBy(s => s.OrderIndex).ToList() });
@@ -84,7 +87,7 @@ namespace ExamService.Controllers.V1
                 return Ok(ExamAuthorizationHelper.ToStudentSafeSection(section));
             }
 
-            if (exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy))
+            if (exam.Status == ExamStatus.Draft && !await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth))
                 return Forbid();
 
             return Ok(section);

@@ -2,7 +2,10 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Common;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
 using ExamPlatform.BuildingBlocks.Security;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Driver;
 using ResultService.Domain;
 using ResultService.Models;
@@ -14,8 +17,14 @@ namespace ResultService.Services
         public string AttemptId { get; set; } = string.Empty;
         public string ExamId { get; set; } = string.Empty;
         public string ExamTitle { get; set; } = string.Empty;
+        public string? CourseId { get; set; }
+        public string? ExamSeriesId { get; set; }
+        public string SubjectName { get; set; } = "General";
+        public DateTime ExamDateUtc { get; set; } = DateTime.UtcNow;
         public string UserId { get; set; } = string.Empty;
         public string StudentName { get; set; } = string.Empty;
+        public string RollNumber { get; set; } = string.Empty;
+        public string DefaultLanguage { get; set; } = "en";
         public double PassingMarks { get; set; }
         public bool HasExplicitPassingMarks { get; set; } = false;
         public double TotalMarks { get; set; }
@@ -24,6 +33,14 @@ namespace ResultService.Services
         public bool ShowResultsImmediately { get; set; }
         public bool IsAnswerKeyUploaded { get; set; }
         public List<EvaluationQuestionInput> Questions { get; set; } = new();
+    }
+
+    public class EvaluationOptionInput
+    {
+        public string Id { get; set; } = string.Empty;
+        public string Label { get; set; } = string.Empty;
+        public string Text { get; set; } = string.Empty;
+        public string? TextHi { get; set; }
     }
 
     public class EvaluationQuestionInput
@@ -36,6 +53,21 @@ namespace ResultService.Services
         public string QuestionType { get; set; } = "MCQ";
         public double Marks { get; set; } = 1.0;
         public double? NegativeMarks { get; set; }
+        public string SelectedLanguage { get; set; } = "en";
+        public List<string> AvailableLanguages { get; set; } = new() { "en" };
+        public string QuestionText { get; set; } = string.Empty;
+        public string? QuestionTextHi { get; set; }
+        public string? Instructions { get; set; }
+        public string? InstructionsHi { get; set; }
+        public string? PassageText { get; set; }
+        public string? PassageTextHi { get; set; }
+        public string? AssertionText { get; set; }
+        public string? AssertionTextHi { get; set; }
+        public string? ReasonText { get; set; }
+        public string? ReasonTextHi { get; set; }
+        public string? Explanation { get; set; }
+        public string? ExplanationHi { get; set; }
+        public List<EvaluationOptionInput> Options { get; set; } = new();
         public string? CorrectAnswer { get; set; }
         public List<string> CorrectOptions { get; set; } = new();
         public string? SelectedOption { get; set; }
@@ -44,26 +76,29 @@ namespace ResultService.Services
         public string? CodeAnswer { get; set; }
     }
 
-    public class EvaluationService
+    public partial class EvaluationService
     {
         private readonly MongoDbService _mongoDb;
         private readonly IAttemptEvaluationSource? _evaluationSource;
         private readonly IBackgroundJobQueue? _backgroundJobQueue;
         private readonly IResultDisplayLookup? _displayLookup;
         private readonly IStudyActivityRecorderPort? _studyRecorder;
+        private readonly IDbContextFactory<PlatformRelationalDbContext>? _relationalDbFactory;
 
         public EvaluationService(
             MongoDbService mongoDb,
             IAttemptEvaluationSource? evaluationSource = null,
             IBackgroundJobQueue? backgroundJobQueue = null,
             IResultDisplayLookup? displayLookup = null,
-            IStudyActivityRecorderPort? studyRecorder = null)
+            IStudyActivityRecorderPort? studyRecorder = null,
+            IDbContextFactory<PlatformRelationalDbContext>? relationalDbFactory = null)
         {
             _mongoDb = mongoDb;
             _evaluationSource = evaluationSource;
             _backgroundJobQueue = backgroundJobQueue;
             _displayLookup = displayLookup;
             _studyRecorder = studyRecorder;
+            _relationalDbFactory = relationalDbFactory;
         }
 
         private async Task EnqueuePostEvaluationJobsAsync(
@@ -206,6 +241,8 @@ namespace ResultService.Services
 
             if (!awaitingAnswerKey)
             {
+                await SaveResponseSheetSnapshotAsync(existing, input);
+
                 await _evaluationSource.UpdateEvaluatedAttemptAsync(
                     attemptId,
                     existing.TotalScore,
@@ -221,6 +258,8 @@ namespace ResultService.Services
                         existing.TotalScore,
                         existing.MaxScore,
                         existing.IsPassed);
+
+                    await RecordPublishedExamPerformancePointsAsync(existing, input.ExamSeriesId, input.CourseId);
                 }
 
                 await EnqueuePostEvaluationJobsAsync(
@@ -345,6 +384,8 @@ namespace ResultService.Services
 
             if (res.MatchedCount > 0 && status == ResultStatus.Published && result.Status != ResultStatus.Published)
             {
+                await MarkResponseSheetDeclaredAsync(result.Id, now);
+
                 if (_evaluationSource != null)
                     await _evaluationSource.NotifyResultPublishedAsync(result.UserId, result.ExamId, result.TotalScore, result.MaxScore, result.IsPassed);
 
@@ -354,17 +395,7 @@ namespace ResultService.Services
                     result.AttemptId,
                     result.IsPassed);
 
-                if (_studyRecorder != null && result.IsPassed && !string.IsNullOrWhiteSpace(result.UserId))
-                {
-                    await _studyRecorder.RecordPlatformActivityAsync(new RecordPlatformActivityCommand(
-                        UserId: result.UserId,
-                        EventType: "ExamPassed",
-                        SourceModule: "ResultService",
-                        SourceEntityId: result.ExamId,
-                        QuestionsCount: result.Breakdown?.Count ?? 1,
-                        CorrectCount: result.Breakdown?.Count(b => b.IsCorrect) ?? 1,
-                        DedupeKey: $"exam_pass:{result.Id}"));
-                }
+                await RecordPublishedExamPerformancePointsAsync(result, null, null);
             }
 
             return res.MatchedCount > 0;
@@ -398,6 +429,11 @@ namespace ResultService.Services
 
             if (res.ModifiedCount > 0)
             {
+                foreach (var r in eligible)
+                {
+                    await MarkResponseSheetDeclaredAsync(r.Id, now);
+                }
+
                 if (_evaluationSource != null)
                 {
                     foreach (var r in eligible)
@@ -409,6 +445,7 @@ namespace ResultService.Services
                 foreach (var r in eligible)
                 {
                     await EnqueuePostEvaluationJobsAsync(r.ExamId, r.Id, r.AttemptId, r.IsPassed);
+                    await RecordPublishedExamPerformancePointsAsync(r, null, null);
                 }
             }
 

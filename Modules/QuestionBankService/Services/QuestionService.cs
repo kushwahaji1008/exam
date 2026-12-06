@@ -3,7 +3,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Common;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
 using ExamPlatform.BuildingBlocks.Security;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using QuestionBankService.Domain;
@@ -24,15 +27,18 @@ namespace QuestionBankService.Services
         private readonly MongoDbService _mongoDb;
         private readonly IPlatformCache? _cache;
         private readonly IBackgroundJobQueue? _backgroundJobQueue;
+        private readonly IDbContextFactory<PlatformRelationalDbContext>? _relationalDbFactory;
 
         public QuestionService(
             MongoDbService mongoDb,
             IPlatformCache? cache = null,
-            IBackgroundJobQueue? backgroundJobQueue = null)
+            IBackgroundJobQueue? backgroundJobQueue = null,
+            IDbContextFactory<PlatformRelationalDbContext>? relationalDbFactory = null)
         {
             _mongoDb = mongoDb;
             _cache = cache;
             _backgroundJobQueue = backgroundJobQueue;
+            _relationalDbFactory = relationalDbFactory;
         }
 
         private async Task InvalidateQuestionBundleCacheAsync()
@@ -75,11 +81,16 @@ namespace QuestionBankService.Services
             var question = new Question
             {
                 QuestionText = request.QuestionText,
+                QuestionTextHi = NullIfWhiteSpace(request.QuestionTextHi),
+                Instructions = NullIfWhiteSpace(request.Instructions),
+                InstructionsHi = NullIfWhiteSpace(request.InstructionsHi),
                 Type = request.Type,
                 Options = request.Options ?? new List<QuestionOption>(),
+                Translations = request.Translations ?? new Dictionary<string, QuestionTranslationContent>(StringComparer.OrdinalIgnoreCase),
                 CorrectAnswer = normAns,
                 CorrectOptions = normOpts,
                 Explanation = string.IsNullOrWhiteSpace(request.Explanation) ? null : request.Explanation.Trim(),
+                ExplanationHi = NullIfWhiteSpace(request.ExplanationHi),
                 DifficultyId = request.DifficultyId,
                 CategoryId = request.CategoryId,
                 SubjectId = request.SubjectId,
@@ -96,18 +107,22 @@ namespace QuestionBankService.Services
                 CodeSnippet = request.CodeSnippet,
                 MatchPairs = request.MatchPairs ?? new List<MatchPair>(),
                 AssertionText = request.AssertionText,
+                AssertionTextHi = NullIfWhiteSpace(request.AssertionTextHi),
                 ReasonText = request.ReasonText,
+                ReasonTextHi = NullIfWhiteSpace(request.ReasonTextHi),
                 NumericalAnswer = request.NumericalAnswer,
                 NumericalTolerance = request.NumericalTolerance,
                 NumericalUnit = request.NumericalUnit,
                 PassageId = request.PassageId,
                 PassageText = request.PassageText,
+                PassageTextHi = NullIfWhiteSpace(request.PassageTextHi),
                 CreatedBy = createdBy,
                 CreatedAt = DateTime.UtcNow,
                 Status = QuestionStatus.Draft,
                 Version = 1,
                 IsActive = true
             };
+            NormalizeBilingualQuestion(question);
             question.ContentHash = ComputeContentHash(question);
 
             await _mongoDb.Questions.InsertOneAsync(question);
@@ -132,7 +147,10 @@ namespace QuestionBankService.Services
             var filters = new List<FilterDefinition<Question>>();
 
             if (!includeArchived)
+            {
                 filters.Add(fb.Eq(q => q.IsActive, true));
+                filters.Add(fb.Ne(q => q.IsDeleted, true));
+            }
             filters.Add(fb.Ne(q => q.IsExamExclusive, true));
             if (!string.IsNullOrWhiteSpace(ownerFilterUserId))
             {
@@ -155,7 +173,10 @@ namespace QuestionBankService.Services
             if (!string.IsNullOrWhiteSpace(search))
             {
                 var escaped = Regex.Escape(search.Trim());
-                filters.Add(fb.Regex(q => q.QuestionText, new BsonRegularExpression(escaped, "i")));
+                var rx = new BsonRegularExpression(escaped, "i");
+                filters.Add(fb.Or(
+                    fb.Regex(q => q.QuestionText, rx),
+                    fb.Regex(q => q.QuestionTextHi, rx)));
             }
 
             var filter = filters.Count > 0 ? fb.And(filters) : fb.Empty;
@@ -186,6 +207,10 @@ namespace QuestionBankService.Services
             updatedQuestion.CreatedAt = existing.CreatedAt;
             updatedQuestion.UpdatedBy = updatedBy ?? existing.UpdatedBy;
             updatedQuestion.UpdatedAt = DateTime.UtcNow;
+            updatedQuestion.IsDeleted = existing.IsDeleted;
+            updatedQuestion.DeletedAt = existing.DeletedAt;
+            updatedQuestion.DeletedBy = existing.DeletedBy;
+            NormalizeBilingualQuestion(updatedQuestion);
             updatedQuestion.ContentHash = ComputeContentHash(updatedQuestion);
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, updatedQuestion);
@@ -220,6 +245,15 @@ namespace QuestionBankService.Services
                             if (!string.IsNullOrWhiteSpace(qt))
                                 updates.Add(Builders<Question>.Update.Set(q => q.QuestionText, qt));
                             break;
+                        case "questiontexthi":
+                            updates.Add(Builders<Question>.Update.Set(q => q.QuestionTextHi, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "instructions":
+                            updates.Add(Builders<Question>.Update.Set(q => q.Instructions, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "instructionshi":
+                            updates.Add(Builders<Question>.Update.Set(q => q.InstructionsHi, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
                         case "imageurl":
                             updates.Add(Builders<Question>.Update.Set(q => q.ImageUrl, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
                             break;
@@ -235,6 +269,48 @@ namespace QuestionBankService.Services
                             break;
                         case "explanation":
                             updates.Add(Builders<Question>.Update.Set(q => q.Explanation, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "explanationhi":
+                            updates.Add(Builders<Question>.Update.Set(q => q.ExplanationHi, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "passagetext":
+                            updates.Add(Builders<Question>.Update.Set(q => q.PassageText, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "passagetexthi":
+                            updates.Add(Builders<Question>.Update.Set(q => q.PassageTextHi, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "assertiontext":
+                            updates.Add(Builders<Question>.Update.Set(q => q.AssertionText, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "assertiontexthi":
+                            updates.Add(Builders<Question>.Update.Set(q => q.AssertionTextHi, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "reasontext":
+                            updates.Add(Builders<Question>.Update.Set(q => q.ReasonText, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "reasontexthi":
+                            updates.Add(Builders<Question>.Update.Set(q => q.ReasonTextHi, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "numericalunit":
+                            updates.Add(Builders<Question>.Update.Set(q => q.NumericalUnit, v.ValueKind == JsonValueKind.Null ? null : v.GetString()));
+                            break;
+                        case "numericalanswer":
+                            updates.Add(Builders<Question>.Update.Set(q => q.NumericalAnswer, v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var na) ? na : null));
+                            break;
+                        case "numericaltolerance":
+                            updates.Add(Builders<Question>.Update.Set(q => q.NumericalTolerance, v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var nt) ? nt : null));
+                            break;
+                        case "options" when v.ValueKind == JsonValueKind.Array:
+                            var parsedOpts = JsonSerializer.Deserialize<List<QuestionOption>>(v.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<QuestionOption>();
+                            updates.Add(Builders<Question>.Update.Set(q => q.Options, parsedOpts));
+                            break;
+                        case "matchpairs" when v.ValueKind == JsonValueKind.Array:
+                            var parsedPairs = JsonSerializer.Deserialize<List<MatchPair>>(v.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<MatchPair>();
+                            updates.Add(Builders<Question>.Update.Set(q => q.MatchPairs, parsedPairs));
+                            break;
+                        case "translations" when v.ValueKind == JsonValueKind.Object:
+                            var parsedTranslations = JsonSerializer.Deserialize<Dictionary<string, QuestionTranslationContent>>(v.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new();
+                            updates.Add(Builders<Question>.Update.Set(q => q.Translations, parsedTranslations));
                             break;
                         case "difficultyid" when v.ValueKind == JsonValueKind.String:
                             updates.Add(Builders<Question>.Update.Set(q => q.DifficultyId, v.GetString() ?? string.Empty));
@@ -297,7 +373,13 @@ namespace QuestionBankService.Services
                 if (result.MatchedCount > 0)
                 {
                     var latest = await GetQuestionByIdAsync(questionId);
-                    if (latest != null) await SyncPartitionDocumentsAsync(new[] { latest });
+                    if (latest != null)
+                    {
+                        NormalizeBilingualQuestion(latest);
+                        latest.ContentHash = ComputeContentHash(latest);
+                        await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, latest);
+                        await SyncPartitionDocumentsAsync(new[] { latest });
+                    }
                     await InvalidateQuestionBundleCacheAsync();
                 }
                 return result.MatchedCount > 0;
@@ -308,16 +390,25 @@ namespace QuestionBankService.Services
             }
         }
 
-        public async Task<bool> DeleteQuestionAsync(string questionId)
+        public async Task<bool> DeleteQuestionAsync(string questionId, string? deletedBy = null)
         {
+            var now = DateTime.UtcNow;
             var update = Builders<Question>.Update
                 .Set(q => q.IsActive, false)
+                .Set(q => q.IsDeleted, true)
                 .Set(q => q.Status, QuestionStatus.Archived)
-                .Set(q => q.UpdatedAt, DateTime.UtcNow);
+                .Set(q => q.DeletedAt, now)
+                .Set(q => q.DeletedBy, deletedBy)
+                .Set(q => q.UpdatedAt, now);
 
             var result = await _mongoDb.Questions.UpdateOneAsync(q => q.Id == questionId, update);
             if (result.MatchedCount > 0)
+            {
+                var updated = await GetQuestionByIdAsync(questionId);
+                if (updated != null)
+                    await SyncPartitionDocumentsAsync(new[] { updated });
                 await InvalidateQuestionBundleCacheAsync();
+            }
             return result.MatchedCount > 0;
         }
 
@@ -449,8 +540,13 @@ namespace QuestionBankService.Services
             var newOption = new QuestionOption
             {
                 Text = optionRequest.Text,
+                TextHi = string.IsNullOrWhiteSpace(optionRequest.TextHi) ? null : optionRequest.TextHi.Trim(),
                 ImageUrl = optionRequest.ImageUrl
             };
+            if (!string.IsNullOrWhiteSpace(newOption.Text))
+                newOption.Translations["en"] = newOption.Text.Trim();
+            if (!string.IsNullOrWhiteSpace(newOption.TextHi))
+                newOption.Translations["hi"] = newOption.TextHi;
 
             var update = Builders<Question>.Update
                 .Push(q => q.Options, newOption)
@@ -470,7 +566,11 @@ namespace QuestionBankService.Services
             if (opt == null) return false;
 
             opt.Text = optionRequest.Text;
+            opt.TextHi = string.IsNullOrWhiteSpace(optionRequest.TextHi) ? opt.TextHi : optionRequest.TextHi.Trim();
             opt.ImageUrl = optionRequest.ImageUrl;
+            opt.Translations ??= new Dictionary<string, string>();
+            if (!string.IsNullOrWhiteSpace(opt.Text)) opt.Translations["en"] = opt.Text.Trim();
+            if (!string.IsNullOrWhiteSpace(opt.TextHi)) opt.Translations["hi"] = opt.TextHi;
             question.UpdatedAt = DateTime.UtcNow;
 
             var result = await _mongoDb.Questions.ReplaceOneAsync(q => q.Id == questionId, question);
@@ -653,14 +753,26 @@ namespace QuestionBankService.Services
         public async Task<long> BulkDeleteAsync(List<string> questionIds)
         {
             if (questionIds == null || questionIds.Count == 0) return 0;
+            var now = DateTime.UtcNow;
             var filter = Builders<Question>.Filter.In(q => q.Id, questionIds);
-            var result = await _mongoDb.Questions.DeleteManyAsync(filter);
-            if (result.DeletedCount > 0)
+            var update = Builders<Question>.Update
+                .Set(q => q.IsActive, false)
+                .Set(q => q.IsDeleted, true)
+                .Set(q => q.Status, QuestionStatus.Archived)
+                .Set(q => q.DeletedAt, now)
+                .Set(q => q.UpdatedAt, now);
+
+            var result = await _mongoDb.Questions.UpdateManyAsync(filter, update);
+            if (result.ModifiedCount > 0)
+            {
+                var updatedDocs = await _mongoDb.Questions.Find(filter).ToListAsync();
+                await SyncPartitionDocumentsAsync(updatedDocs);
                 await InvalidateQuestionBundleCacheAsync();
-            return result.DeletedCount;
+            }
+            return result.ModifiedCount;
         }
 
-        private const int MaxCsvDataRows = 2000;
+        private const int MaxCsvDataRows = MaxBulkUploadRows;
 
         public async Task<(int ImportedCount, List<Question> Questions)> ImportQuestionsAsync(JsonElement importData, string createdBy)
         {
@@ -694,8 +806,13 @@ namespace QuestionBankService.Services
 
             if (toInsert.Count > 0)
             {
-                foreach (var q in toInsert) q.ContentHash ??= ComputeContentHash(q);
-                await _mongoDb.Questions.InsertManyAsync(toInsert);
+                foreach (var q in toInsert)
+                {
+                    NormalizeBilingualQuestion(q);
+                    q.ContentHash ??= ComputeContentHash(q);
+                }
+                foreach (var batch in toInsert.Chunk(MongoBatchChunkSize))
+                    await _mongoDb.Questions.InsertManyAsync(batch);
                 await SyncPartitionDocumentsAsync(toInsert);
             }
 
@@ -930,6 +1047,7 @@ namespace QuestionBankService.Services
                 var filters = new List<FilterDefinition<Question>>
                 {
                     fb.Eq(q => q.IsActive, true),
+                    fb.Ne(q => q.IsDeleted, true),
                     fb.Ne(q => q.IsExamExclusive, true),
                     fb.Ne(q => q.Status, QuestionStatus.Archived)
                 };
@@ -1174,6 +1292,7 @@ namespace QuestionBankService.Services
                 result.FailedCount = 1;
                 result.Errors.Add(new CsvImportErrorDto { RowNumber = 1, Error = limitMsg });
                 result.Message = limitMsg;
+                result.ErrorReportCsv = QuestionSpreadsheetReader.BuildErrorReportCsv(result.Errors);
                 return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
             }
 
@@ -1188,12 +1307,46 @@ namespace QuestionBankService.Services
                 result.FailedCount = 1;
                 result.Errors.Add(new CsvImportErrorDto { RowNumber = 1, Error = ex.Message });
                 result.Message = ex.Message;
+                result.ErrorReportCsv = QuestionSpreadsheetReader.BuildErrorReportCsv(result.Errors);
                 return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
             }
 
+            return await ImportParsedRowsInternalAsync(
+                rows,
+                "upload.csv",
+                createdBy,
+                dryRun,
+                skipInvalidRows,
+                defaultCategoryId,
+                defaultSubjectId,
+                defaultTopicId,
+                defaultStatus,
+                isExamExclusive,
+                exclusiveExamId,
+                defaultSectionTitle);
+        }
+
+        private async Task<(BulkQuestionImportResult Result, List<Question> Entities, List<ExamCsvSectionQuestions> Sections)> ImportParsedRowsInternalAsync(
+            List<List<string>> rows,
+            string fileName,
+            string createdBy,
+            bool dryRun,
+            bool skipInvalidRows,
+            string? defaultCategoryId = null,
+            string? defaultSubjectId = null,
+            string? defaultTopicId = null,
+            QuestionStatus? defaultStatus = null,
+            bool isExamExclusive = false,
+            string? exclusiveExamId = null,
+            string defaultSectionTitle = "Section 1",
+            string? jobId = null)
+        {
+            var resolvedJobId = string.IsNullOrWhiteSpace(jobId) ? $"IMP-{Guid.NewGuid():N}"[..16] : jobId;
+            var result = new BulkQuestionImportResult { DryRun = dryRun, JobId = resolvedJobId };
+
             if (rows.Count == 0)
             {
-                result.Message = "CSV file contains no rows.";
+                result.Message = "Uploaded file contains no rows.";
                 return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
             }
 
@@ -1206,35 +1359,47 @@ namespace QuestionBankService.Services
             int dataRowCount = rows.Count - startRowIdx;
             if (dataRowCount <= 0)
             {
-                result.Message = "CSV file contains headers but no question rows.";
+                result.Message = "Uploaded file contains headers but no question rows.";
                 return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
             }
 
             if (dataRowCount > MaxCsvDataRows)
             {
-                var limitMsg = $"CSV exceeds maximum limit of {MaxCsvDataRows} questions per upload (found {dataRowCount}).";
+                var limitMsg = $"Upload exceeds maximum limit of {MaxCsvDataRows} questions per upload (found {dataRowCount}).";
                 result.TotalRows = dataRowCount;
                 result.FailedCount = 1;
                 result.Errors.Add(new CsvImportErrorDto { RowNumber = 1, Error = limitMsg });
                 result.Message = limitMsg;
+                result.ErrorReportCsv = QuestionSpreadsheetReader.BuildErrorReportCsv(result.Errors);
                 return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
             }
 
-            if (hasHeader && !colMap.ContainsKey("questiontext"))
+            if (hasHeader && !colMap.ContainsKey("questiontext") && !colMap.ContainsKey("questiontexten") && !colMap.ContainsKey("questiontexthi"))
             {
-                const string missingColMsg = "Missing required 'QuestionText' column in CSV header.";
+                const string missingColMsg = "Missing required 'QuestionText' / 'QuestionText_En' / 'QuestionText_Hi' column in header.";
                 result.TotalRows = dataRowCount;
                 result.FailedCount = 1;
                 result.Errors.Add(new CsvImportErrorDto { RowNumber = 1, Error = missingColMsg });
                 result.Message = missingColMsg;
+                result.ErrorReportCsv = QuestionSpreadsheetReader.BuildErrorReportCsv(result.Errors);
                 return (result, new List<Question>(), new List<ExamCsvSectionQuestions>());
             }
 
-            // Preload taxonomy collections to prevent N+1 queries during bulk import.
-            var existingCategories = await _mongoDb.Categories.Find(_ => true).ToListAsync();
-            var existingSubjects = await _mongoDb.Subjects.Find(_ => true).ToListAsync();
-            var existingTopics = await _mongoDb.Topics.Find(_ => true).ToListAsync();
-            var existingDifficulties = await _mongoDb.Difficulties.Find(_ => true).ToListAsync();
+            // Preload taxonomy collections to prevent N+1 queries during bulk import (up to 5,000 rows).
+            var existingCategoriesTask = _mongoDb.Categories.Find(_ => true).ToListAsync();
+            var existingSubjectsTask = _mongoDb.Subjects.Find(_ => true).ToListAsync();
+            var existingTopicsTask = _mongoDb.Topics.Find(_ => true).ToListAsync();
+            var existingSubtopicsTask = _mongoDb.Subtopics.Find(_ => true).ToListAsync();
+            var existingChaptersTask = _mongoDb.Chapters.Find(_ => true).ToListAsync();
+            var existingDifficultiesTask = _mongoDb.Difficulties.Find(_ => true).ToListAsync();
+            await Task.WhenAll(existingCategoriesTask, existingSubjectsTask, existingTopicsTask, existingSubtopicsTask, existingChaptersTask, existingDifficultiesTask);
+
+            var existingCategories = await existingCategoriesTask;
+            var existingSubjects = await existingSubjectsTask;
+            var existingTopics = await existingTopicsTask;
+            var existingSubtopics = await existingSubtopicsTask;
+            var existingChapters = await existingChaptersTask;
+            var existingDifficulties = await existingDifficultiesTask;
 
             var categoriesById = existingCategories.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase);
             var categoriesByName = existingCategories
@@ -1260,12 +1425,25 @@ namespace QuestionBankService.Services
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
             var pendingTopics = new List<Topic>();
 
+            var subtopicsById = existingSubtopics.ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
+            var subtopicsByName = existingSubtopics
+                .GroupBy(s => $"{s.TopicId}|{s.Name.Trim()}", StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+            var pendingSubtopics = new List<Subtopic>();
+
+            var chaptersById = existingChapters.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase);
+            var chaptersByName = existingChapters
+                .GroupBy(c => $"{c.SubjectId ?? string.Empty}|{c.Name.Trim()}", StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+            var pendingChapters = new List<Chapter>();
+
             var difficultiesById = existingDifficulties.ToDictionary(d => d.Id, StringComparer.OrdinalIgnoreCase);
             var difficultiesByName = existingDifficulties
                 .GroupBy(d => d.Name.Trim(), StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
             var validQuestions = new List<Question>();
+            var rowNumbersForValid = new List<int>();
             var groupedSections = new List<ExamCsvSectionQuestions>();
             var sectionLookup = new Dictionary<string, ExamCsvSectionQuestions>(StringComparer.OrdinalIgnoreCase);
 
@@ -1274,11 +1452,15 @@ namespace QuestionBankService.Services
                 int csvRowNumber = r + 1;
                 var row = rows[r];
                 var rawQuestionText = GetCsvField(row, colMap, "questiontext").Trim();
+                if (string.IsNullOrEmpty(rawQuestionText))
+                    rawQuestionText = GetCsvField(row, colMap, "questiontexten").Trim();
+                if (string.IsNullOrEmpty(rawQuestionText))
+                    rawQuestionText = GetCsvField(row, colMap, "questiontexthi").Trim();
                 var preview = rawQuestionText.Length > 80
                     ? rawQuestionText[..80] + "..."
                     : rawQuestionText;
 
-                var (question, error, newCategory, newSubject, newTopic) = ParseCsvQuestionRow(
+                var (question, error, newCategory, newSubject, newTopic, newSubtopic, newChapter) = ParseCsvQuestionRow(
                     row,
                     colMap,
                     createdBy,
@@ -1294,6 +1476,10 @@ namespace QuestionBankService.Services
                     topicsById,
                     topicsByName,
                     topicsBySubjectAndName,
+                    subtopicsById,
+                    subtopicsByName,
+                    chaptersById,
+                    chaptersByName,
                     difficultiesById,
                     difficultiesByName);
 
@@ -1303,17 +1489,37 @@ namespace QuestionBankService.Services
                     {
                         RowNumber = csvRowNumber,
                         QuestionPreview = preview,
-                        Error = error ?? "Invalid row."
+                        Error = error ?? "Invalid row.",
+                        Severity = "Error"
                     });
                     continue;
+                }
+
+                NormalizeBilingualQuestion(question);
+                question.ContentHash = ComputeContentHash(question);
+
+                var availLangs = GetAvailableLanguages(question);
+                if (availLangs.Count < 2)
+                {
+                    result.MissingTranslationCount++;
+                    var missing = availLangs.Contains("hi") ? "English" : "Hindi";
+                    if (result.Warnings.Count < 500)
+                    {
+                        result.Warnings.Add(new CsvImportErrorDto
+                        {
+                            RowNumber = csvRowNumber,
+                            QuestionPreview = preview,
+                            Field = $"Translation ({missing})",
+                            Error = $"{missing} translation missing; controlled fallback will be used.",
+                            Severity = "Warning"
+                        });
+                    }
                 }
 
                 if (isExamExclusive)
                 {
                     question.IsExamExclusive = true;
                     question.ExclusiveExamId = exclusiveExamId;
-                    // Exam-specific CSV questions intentionally have no embedded answer key;
-                    // formal exam answers are always uploaded externally post-exam.
                     question.CorrectAnswer = null;
                     question.CorrectOptions.Clear();
                 }
@@ -1325,7 +1531,6 @@ namespace QuestionBankService.Services
                         categoriesByName[newCategory.Name.Trim()] = newCategory;
                         pendingCategories.Add(newCategory);
                     }
-
                     if (newSubject != null)
                     {
                         subjectsById[newSubject.Id] = newSubject;
@@ -1333,13 +1538,24 @@ namespace QuestionBankService.Services
                         subjectsByCategoryAndName[$"{newSubject.CategoryId ?? string.Empty}|{newSubject.Name.Trim()}"] = newSubject;
                         pendingSubjects.Add(newSubject);
                     }
-
                     if (newTopic != null)
                     {
                         topicsById[newTopic.Id] = newTopic;
                         topicsByName.TryAdd(newTopic.Name.Trim(), newTopic);
                         topicsBySubjectAndName[$"{newTopic.SubjectId ?? string.Empty}|{newTopic.Name.Trim()}"] = newTopic;
                         pendingTopics.Add(newTopic);
+                    }
+                    if (newSubtopic != null)
+                    {
+                        subtopicsById[newSubtopic.Id] = newSubtopic;
+                        subtopicsByName.TryAdd($"{newSubtopic.TopicId}|{newSubtopic.Name.Trim()}", newSubtopic);
+                        pendingSubtopics.Add(newSubtopic);
+                    }
+                    if (newChapter != null)
+                    {
+                        chaptersById[newChapter.Id] = newChapter;
+                        chaptersByName.TryAdd($"{newChapter.SubjectId ?? string.Empty}|{newChapter.Name.Trim()}", newChapter);
+                        pendingChapters.Add(newChapter);
                     }
                 }
 
@@ -1354,10 +1570,64 @@ namespace QuestionBankService.Services
                 secGroup.Questions.Add(question);
 
                 validQuestions.Add(question);
+                rowNumbersForValid.Add(csvRowNumber);
+            }
+
+            // Batched duplicate detection (both intra-file and existing bank ContentHashes)
+            if (validQuestions.Count > 0 && !isExamExclusive)
+            {
+                var seenHashes = new HashSet<string>(StringComparer.Ordinal);
+                var uniqueHashes = validQuestions
+                    .Select(q => q.ContentHash!)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+
+                var dbExistingHashes = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var hashChunk in uniqueHashes.Chunk(MongoBatchChunkSize))
+                {
+                    var found = await _mongoDb.Questions
+                        .Find(Builders<Question>.Filter.And(
+                            Builders<Question>.Filter.Eq(q => q.IsActive, true),
+                            Builders<Question>.Filter.Ne(q => q.IsDeleted, true),
+                            Builders<Question>.Filter.In(q => q.ContentHash, hashChunk)))
+                        .Project(q => q.ContentHash)
+                        .ToListAsync();
+                    foreach (var h in found)
+                    {
+                        if (!string.IsNullOrWhiteSpace(h)) dbExistingHashes.Add(h);
+                    }
+                }
+
+                for (int idx = 0; idx < validQuestions.Count; idx++)
+                {
+                    var q = validQuestions[idx];
+                    var h = q.ContentHash!;
+                    if (!seenHashes.Add(h) || dbExistingHashes.Contains(h))
+                    {
+                        result.DuplicateCount++;
+                        if (result.Warnings.Count < 500)
+                        {
+                            var prev = q.QuestionText.Length > 70 ? q.QuestionText[..70] + "..." : q.QuestionText;
+                            result.Warnings.Add(new CsvImportErrorDto
+                            {
+                                RowNumber = rowNumbersForValid[idx],
+                                QuestionPreview = prev,
+                                Field = "Duplicate",
+                                Error = "Duplicate question detected (matches intra-file or existing Question Bank entry).",
+                                Severity = "Warning"
+                            });
+                        }
+                    }
+                }
             }
 
             result.TotalRows = dataRowCount;
             result.FailedCount = result.Errors.Count;
+
+            if (result.Errors.Count > 0 || result.Warnings.Count > 0)
+            {
+                result.ErrorReportCsv = QuestionSpreadsheetReader.BuildErrorReportCsv(result.Errors.Concat(result.Warnings));
+            }
 
             if (!skipInvalidRows && result.Errors.Count > 0)
             {
@@ -1371,40 +1641,119 @@ namespace QuestionBankService.Services
                 result.ImportedCount = validQuestions.Count;
                 result.Questions = validQuestions.Take(50).Select(ToQuestionDto).ToList();
                 result.Message = result.Errors.Count == 0
-                    ? $"Validation passed for all {validQuestions.Count} question(s)."
-                    : $"Validation completed: {validQuestions.Count} valid, {result.Errors.Count} invalid.";
+                    ? $"Validation passed for all {validQuestions.Count} question(s) ({result.DuplicateCount} duplicate(s), {result.MissingTranslationCount} missing translation(s))."
+                    : $"Validation completed: {validQuestions.Count} valid, {result.Errors.Count} invalid, {result.DuplicateCount} duplicate(s).";
                 return (result, validQuestions, groupedSections);
             }
 
             if (validQuestions.Count > 0)
             {
-                if (!isExamExclusive)
+                async Task ExecuteBatchedWritesAsync(IClientSessionHandle? session)
                 {
-                    if (pendingCategories.Count > 0)
-                        await _mongoDb.Categories.InsertManyAsync(pendingCategories);
-                    if (pendingSubjects.Count > 0)
-                        await _mongoDb.Subjects.InsertManyAsync(pendingSubjects);
-                    if (pendingTopics.Count > 0)
-                        await _mongoDb.Topics.InsertManyAsync(pendingTopics);
+                    if (!isExamExclusive)
+                    {
+                        foreach (var chunk in pendingCategories.Chunk(MongoBatchChunkSize))
+                        {
+                            if (session != null) await _mongoDb.Categories.InsertManyAsync(session, chunk);
+                            else await _mongoDb.Categories.InsertManyAsync(chunk);
+                        }
+                        foreach (var chunk in pendingSubjects.Chunk(MongoBatchChunkSize))
+                        {
+                            if (session != null) await _mongoDb.Subjects.InsertManyAsync(session, chunk);
+                            else await _mongoDb.Subjects.InsertManyAsync(chunk);
+                        }
+                        foreach (var chunk in pendingTopics.Chunk(MongoBatchChunkSize))
+                        {
+                            if (session != null) await _mongoDb.Topics.InsertManyAsync(session, chunk);
+                            else await _mongoDb.Topics.InsertManyAsync(chunk);
+                        }
+                        foreach (var chunk in pendingSubtopics.Chunk(MongoBatchChunkSize))
+                        {
+                            if (session != null) await _mongoDb.Subtopics.InsertManyAsync(session, chunk);
+                            else await _mongoDb.Subtopics.InsertManyAsync(chunk);
+                        }
+                        foreach (var chunk in pendingChapters.Chunk(MongoBatchChunkSize))
+                        {
+                            if (session != null) await _mongoDb.Chapters.InsertManyAsync(session, chunk);
+                            else await _mongoDb.Chapters.InsertManyAsync(chunk);
+                        }
+                    }
+
+                    foreach (var chunk in validQuestions.Chunk(MongoBatchChunkSize))
+                    {
+                        if (session != null) await _mongoDb.Questions.InsertManyAsync(session, chunk);
+                        else await _mongoDb.Questions.InsertManyAsync(chunk);
+                    }
                 }
 
-                foreach (var q in validQuestions) q.ContentHash ??= ComputeContentHash(q);
-                await _mongoDb.Questions.InsertManyAsync(validQuestions);
+                // Attempt Mongo transaction on replica set; gracefully fall back to batched non-transactional writes on standalone Mongo
+                try
+                {
+                    using var session = await _mongoDb.Questions.Database.Client.StartSessionAsync();
+                    session.StartTransaction();
+                    try
+                    {
+                        await ExecuteBatchedWritesAsync(session);
+                        await session.CommitTransactionAsync();
+                    }
+                    catch (NotSupportedException)
+                    {
+                        await ExecuteBatchedWritesAsync(null);
+                    }
+                    catch (MongoCommandException mce) when (mce.Message.Contains("Transaction", StringComparison.OrdinalIgnoreCase) || mce.Code == 20)
+                    {
+                        await ExecuteBatchedWritesAsync(null);
+                    }
+                }
+                catch (NotSupportedException)
+                {
+                    await ExecuteBatchedWritesAsync(null);
+                }
+
                 await SyncPartitionDocumentsAsync(validQuestions);
+                await InvalidateQuestionBundleCacheAsync();
+            }
+
+            if (_relationalDbFactory != null && !isExamExclusive)
+            {
+                try
+                {
+                    await using var db = await _relationalDbFactory.CreateDbContextAsync();
+                    db.QuestionImportJobLogs.Add(new SqlQuestionImportJobLog
+                    {
+                        JobId = resolvedJobId,
+                        UploadedBy = createdBy,
+                        FileName = fileName.Length > 250 ? fileName[..250] : fileName,
+                        FileFormat = Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant(),
+                        TotalDetected = result.TotalRows,
+                        ValidCount = validQuestions.Count,
+                        InvalidCount = result.FailedCount,
+                        DuplicateCount = result.DuplicateCount,
+                        MissingTranslationCount = result.MissingTranslationCount,
+                        Status = "Completed",
+                        CreatedAtUtc = DateTime.UtcNow,
+                        CompletedAtUtc = DateTime.UtcNow
+                    });
+                    await db.SaveChangesAsync();
+                }
+                catch
+                {
+                    // Do not fail completed Mongo question import if telemetry log fails
+                }
             }
 
             result.ImportedCount = validQuestions.Count;
-            result.Questions = validQuestions.Select(ToQuestionDto).ToList();
+            result.Questions = validQuestions.Take(200).Select(ToQuestionDto).ToList();
             result.Message = validQuestions.Count > 0
                 ? (result.Errors.Count > 0
                     ? $"Imported {validQuestions.Count} question(s); skipped {result.Errors.Count} invalid row(s)."
                     : $"{validQuestions.Count} question(s) imported successfully.")
-                : "No valid questions found in CSV.";
+                : "No valid questions found in upload.";
 
             return (result, validQuestions, groupedSections);
         }
 
-        private static (Question? Question, string? Error, Category? NewCategory, Subject? NewSubject, Topic? NewTopic) ParseCsvQuestionRow(
+        private static (Question? Question, string? Error, Category? NewCategory, Subject? NewSubject, Topic? NewTopic, Subtopic? NewSubtopic, Chapter? NewChapter) ParseCsvQuestionRow(
             List<string> row,
             Dictionary<string, int> colMap,
             string createdBy,
@@ -1420,18 +1769,30 @@ namespace QuestionBankService.Services
             Dictionary<string, Topic> topicsById,
             Dictionary<string, Topic> topicsByName,
             Dictionary<string, Topic> topicsBySubjectAndName,
+            Dictionary<string, Subtopic> subtopicsById,
+            Dictionary<string, Subtopic> subtopicsByTopicAndName,
+            Dictionary<string, Chapter> chaptersById,
+            Dictionary<string, Chapter> chaptersBySubjectAndName,
             Dictionary<string, Difficulty> difficultiesById,
             Dictionary<string, Difficulty> difficultiesByName)
         {
-            var questionText = GetCsvField(row, colMap, "questiontext").Trim();
-            if (string.IsNullOrWhiteSpace(questionText))
-                return (null, "QuestionText is required.", null, null, null);
-            if (questionText.Length > 20000)
-                return (null, "QuestionText exceeds maximum length of 20,000 characters.", null, null, null);
+            var questionTextEn = GetCsvField(row, colMap, "questiontexten").Trim();
+            if (string.IsNullOrEmpty(questionTextEn))
+                questionTextEn = GetCsvField(row, colMap, "questiontext").Trim();
+            var questionTextHi = NullIfWhiteSpace(GetCsvField(row, colMap, "questiontexthi"));
+
+            if (string.IsNullOrWhiteSpace(questionTextEn) && string.IsNullOrWhiteSpace(questionTextHi))
+                return (null, "QuestionText (English or Hindi) is required.", null, null, null, null, null);
+            var questionText = !string.IsNullOrWhiteSpace(questionTextEn) ? questionTextEn : questionTextHi!;
+            if (questionText.Length > 20000 || (questionTextHi?.Length ?? 0) > 20000)
+                return (null, "QuestionText exceeds maximum length of 20,000 characters.", null, null, null, null, null);
+
+            var instructionsEn = NullIfWhiteSpace(GetCsvField(row, colMap, "instructionsen")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "instructions"));
+            var instructionsHi = NullIfWhiteSpace(GetCsvField(row, colMap, "instructionshi"));
 
             var typeRaw = GetCsvField(row, colMap, "type").Trim();
             if (!TryParseQuestionType(typeRaw, out var questionType))
-                return (null, $"Invalid Question Type '{typeRaw}'. Expected MCQ, MultipleCorrect, TrueFalse, Subjective, LongAnswer, CodeEvaluation, or FillInTheBlanks.", null, null, null);
+                return (null, $"Invalid Question Type '{typeRaw}'. Expected MCQ, MultipleCorrect, TrueFalse, Subjective, LongAnswer, CodeEvaluation, FillInTheBlanks, MatchFollowing, AssertionReason, Numerical, or PassageBased.", null, null, null, null, null);
 
             var statusRaw = GetCsvField(row, colMap, "status").Trim();
             var status = defaultStatus ?? QuestionStatus.Draft;
@@ -1439,14 +1800,14 @@ namespace QuestionBankService.Services
             {
                 if (!Enum.TryParse<QuestionStatus>(statusRaw, ignoreCase: true, out status) || !Enum.IsDefined(typeof(QuestionStatus), status))
                 {
-                    return (null, $"Invalid Status '{statusRaw}'. Expected Draft, PendingReview, Approved, Rejected, Published, or Archived.", null, null, null);
+                    return (null, $"Invalid Status '{statusRaw}'. Expected Draft, PendingReview, Approved, Rejected, Published, or Archived.", null, null, null, null, null);
                 }
             }
 
             var imageUrl = NullIfWhiteSpace(GetCsvField(row, colMap, "imageurl"));
             if (imageUrl != null && !IsSafeUrlOrRelativePath(imageUrl))
             {
-                return (null, $"ImageUrl '{imageUrl}' must start with http://, https://, or '/'.", null, null, null);
+                return (null, $"ImageUrl '{imageUrl}' must start with http://, https://, or '/'.", null, null, null, null, null);
             }
 
             var (options, optionAliases) = ExtractOptionsFromRow(row, colMap);
@@ -1455,9 +1816,11 @@ namespace QuestionBankService.Services
             {
                 case QuestionType.MCQ:
                 case QuestionType.MultipleCorrect:
+                case QuestionType.AssertionReason:
+                case QuestionType.PassageBased:
                 {
-                    if (options.Count < 2)
-                        return (null, $"{questionType} question requires at least 2 options (OptionA, OptionB, ...).", null, null, null);
+                    if (options.Count < 2 && questionType is QuestionType.MCQ or QuestionType.MultipleCorrect)
+                        return (null, $"{questionType} question requires at least 2 options (OptionA, OptionB, ...).", null, null, null, null, null);
                     break;
                 }
 
@@ -1465,12 +1828,12 @@ namespace QuestionBankService.Services
                 {
                     if (options.Count == 0)
                     {
-                        options.Add(new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "True" });
-                        options.Add(new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "False" });
+                        options.Add(new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "True", TextHi = "सत्य" });
+                        options.Add(new QuestionOption { Id = Guid.NewGuid().ToString(), Text = "False", TextHi = "असत्य" });
                     }
                     else if (options.Count < 2)
                     {
-                        return (null, "TrueFalse question must provide 2 options or omit options to auto-generate True/False.", null, null, null);
+                        return (null, "TrueFalse question must provide 2 options or omit options to auto-generate True/False.", null, null, null, null, null);
                     }
                     break;
                 }
@@ -1505,19 +1868,15 @@ namespace QuestionBankService.Services
             else if (catNameRaw != null)
             {
                 if (categoriesByName.TryGetValue(catNameRaw, out var existingCat))
-                {
                     resolvedCategoryId = existingCat.Id;
-                }
                 else if (categoriesById.TryGetValue(catNameRaw, out var existingCatById))
-                {
                     resolvedCategoryId = existingCatById.Id;
-                }
                 else
                 {
                     createdCategory = new Category
                     {
                         Name = catNameRaw,
-                        Description = "Created automatically during CSV question import",
+                        Description = "Created automatically during bulk question import",
                         CreatedAt = DateTime.UtcNow
                     };
                     resolvedCategoryId = createdCategory.Id;
@@ -1542,18 +1901,12 @@ namespace QuestionBankService.Services
             {
                 var catScopeKey = $"{resolvedCategoryId ?? string.Empty}|{subjectNameRaw}";
                 if (subjectsByCategoryAndName.TryGetValue(catScopeKey, out var scopedSubject))
-                {
                     resolvedSubjectId = scopedSubject.Id;
-                }
                 else if (subjectsById.TryGetValue(subjectNameRaw, out var existingSubById))
-                {
                     resolvedSubjectId = existingSubById.Id;
-                }
                 else if (subjectsByName.TryGetValue(subjectNameRaw, out var existingSubByName) &&
                          (resolvedCategoryId == null || string.IsNullOrEmpty(existingSubByName.CategoryId) || existingSubByName.CategoryId == resolvedCategoryId))
-                {
                     resolvedSubjectId = existingSubByName.Id;
-                }
                 else
                 {
                     createdSubject = new Subject
@@ -1584,18 +1937,12 @@ namespace QuestionBankService.Services
             {
                 var subScopeKey = $"{resolvedSubjectId ?? string.Empty}|{topicNameRaw}";
                 if (topicsBySubjectAndName.TryGetValue(subScopeKey, out var scopedTopic))
-                {
                     resolvedTopicId = scopedTopic.Id;
-                }
                 else if (topicsById.TryGetValue(topicNameRaw, out var existingTopById))
-                {
                     resolvedTopicId = existingTopById.Id;
-                }
                 else if (topicsByName.TryGetValue(topicNameRaw, out var existingTopByName) &&
                          (resolvedSubjectId == null || string.IsNullOrEmpty(existingTopByName.SubjectId) || existingTopByName.SubjectId == resolvedSubjectId))
-                {
                     resolvedTopicId = existingTopByName.Id;
-                }
                 else
                 {
                     createdTopic = new Topic
@@ -1608,8 +1955,89 @@ namespace QuestionBankService.Services
                 }
             }
 
+            // Subtopic lookup/creation
+            Subtopic? createdSubtopic = null;
+            var subtopicRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "subtopicid")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "subtopic"));
+            string? resolvedSubtopicId = null;
+            if (subtopicRaw != null)
+            {
+                if (subtopicsById.TryGetValue(subtopicRaw, out var stById))
+                    resolvedSubtopicId = stById.Id;
+                else if (subtopicsByTopicAndName.TryGetValue($"{resolvedTopicId ?? string.Empty}|{subtopicRaw}", out var stByName))
+                    resolvedSubtopicId = stByName.Id;
+                else if (!string.IsNullOrWhiteSpace(resolvedTopicId))
+                {
+                    createdSubtopic = new Subtopic { Name = subtopicRaw, TopicId = resolvedTopicId, CreatedAt = DateTime.UtcNow };
+                    resolvedSubtopicId = createdSubtopic.Id;
+                }
+            }
+
+            // Chapter lookup/creation
+            Chapter? createdChapter = null;
+            var chapterRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "chapterid")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "chapter"));
+            string? resolvedChapterId = null;
+            if (chapterRaw != null)
+            {
+                if (chaptersById.TryGetValue(chapterRaw, out var chById))
+                    resolvedChapterId = chById.Id;
+                else if (chaptersBySubjectAndName.TryGetValue($"{resolvedSubjectId ?? string.Empty}|{chapterRaw}", out var chByName))
+                    resolvedChapterId = chByName.Id;
+                else if (!string.IsNullOrWhiteSpace(resolvedSubjectId))
+                {
+                    createdChapter = new Chapter { Name = chapterRaw, SubjectId = resolvedSubjectId, TopicId = resolvedTopicId, CreatedAt = DateTime.UtcNow };
+                    resolvedChapterId = createdChapter.Id;
+                }
+            }
+
+            double defaultMarks = 1.0;
+            var marksRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "marks"));
+            if (marksRaw != null && double.TryParse(marksRaw, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var parsedMarks) && parsedMarks > 0 && parsedMarks <= 1000)
+                defaultMarks = parsedMarks;
+
+            double defaultNeg = 0.0;
+            var negRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "negativemarks"));
+            if (negRaw != null && double.TryParse(negRaw, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var parsedNeg) && parsedNeg >= 0 && parsedNeg <= defaultMarks)
+                defaultNeg = parsedNeg;
+
+            var tagsRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "tags"));
+            var tags = tagsRaw == null
+                ? new List<string>()
+                : tagsRaw.Split(new[] { ';', '|', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
             var codeSnippet = NullIfWhiteSpace(GetCsvField(row, colMap, "codesnippet"));
-            var explanation = NullIfWhiteSpace(GetCsvField(row, colMap, "explanation"));
+            var explanation = NullIfWhiteSpace(GetCsvField(row, colMap, "explanationen")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "explanation"));
+            var explanationHi = NullIfWhiteSpace(GetCsvField(row, colMap, "explanationhi"));
+
+            var assertionEn = NullIfWhiteSpace(GetCsvField(row, colMap, "assertionen")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "assertion"));
+            var assertionHi = NullIfWhiteSpace(GetCsvField(row, colMap, "assertionhi"));
+            var reasonEn = NullIfWhiteSpace(GetCsvField(row, colMap, "reasonen")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "reason"));
+            var reasonHi = NullIfWhiteSpace(GetCsvField(row, colMap, "reasonhi"));
+            var passageEn = NullIfWhiteSpace(GetCsvField(row, colMap, "passageen")) ?? NullIfWhiteSpace(GetCsvField(row, colMap, "passage"));
+            var passageHi = NullIfWhiteSpace(GetCsvField(row, colMap, "passagehi"));
+
+            double? numericalAnswer = null;
+            var numAnsRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "numericalanswer"));
+            if (numAnsRaw != null && double.TryParse(numAnsRaw, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var na))
+                numericalAnswer = na;
+
+            double? numericalTolerance = null;
+            var numTolRaw = NullIfWhiteSpace(GetCsvField(row, colMap, "numericaltolerance"));
+            if (numTolRaw != null && double.TryParse(numTolRaw, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var nt))
+                numericalTolerance = nt;
+
+            var numericalUnit = NullIfWhiteSpace(GetCsvField(row, colMap, "numericalunit"));
+
+            var matchPairs = new List<MatchPair>();
+            var rawMatchPairs = NullIfWhiteSpace(GetCsvField(row, colMap, "matchpairs"));
+            if (rawMatchPairs != null)
+            {
+                foreach (var segment in rawMatchPairs.Split(new[] { '|', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var kv = segment.Split('=', 2, StringSplitOptions.TrimEntries);
+                    if (kv.Length == 2 && !string.IsNullOrWhiteSpace(kv[0]) && !string.IsNullOrWhiteSpace(kv[1]))
+                        matchPairs.Add(new MatchPair { LeftText = kv[0], RightText = kv[1] });
+                }
+            }
 
             var rawOptsAns = NullIfWhiteSpace(GetCsvField(row, colMap, "correctoptions"));
             var rawSingleAns = NullIfWhiteSpace(GetCsvField(row, colMap, "correctanswer"));
@@ -1619,7 +2047,7 @@ namespace QuestionBankService.Services
 
             if (!string.IsNullOrWhiteSpace(rawAnswerCell))
             {
-                if (questionType is QuestionType.MCQ or QuestionType.MultipleCorrect or QuestionType.TrueFalse &&
+                if (questionType is QuestionType.MCQ or QuestionType.MultipleCorrect or QuestionType.TrueFalse or QuestionType.AssertionReason or QuestionType.PassageBased &&
                     options.Count > 0)
                 {
                     var tokens = rawAnswerCell.Split(new[] { '|', ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -1636,13 +2064,14 @@ namespace QuestionBankService.Services
                         {
                             var byText = options.FirstOrDefault(o =>
                                 o.Text.Trim().Equals(tok, StringComparison.OrdinalIgnoreCase) ||
+                                (o.TextHi != null && o.TextHi.Trim().Equals(tok, StringComparison.OrdinalIgnoreCase)) ||
                                 o.Id.Equals(tok, StringComparison.OrdinalIgnoreCase));
                             if (byText != null && !resolvedCorrectOptions.Contains(byText.Id))
                                 resolvedCorrectOptions.Add(byText.Id);
                         }
                     }
 
-                    if (questionType is QuestionType.MCQ or QuestionType.TrueFalse && resolvedCorrectOptions.Count > 0)
+                    if (questionType is QuestionType.MCQ or QuestionType.TrueFalse or QuestionType.AssertionReason && resolvedCorrectOptions.Count > 0)
                         resolvedCorrectAnswer = resolvedCorrectOptions[0];
                 }
                 else
@@ -1651,29 +2080,54 @@ namespace QuestionBankService.Services
                 }
             }
 
+            if (questionType == QuestionType.Numerical && !numericalAnswer.HasValue && !string.IsNullOrWhiteSpace(resolvedCorrectAnswer) &&
+                double.TryParse(resolvedCorrectAnswer, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var parsedNumFallback))
+            {
+                numericalAnswer = parsedNumFallback;
+            }
+
             var question = new Question
             {
                 QuestionText = questionText,
+                QuestionTextHi = questionTextHi,
+                Instructions = instructionsEn,
+                InstructionsHi = instructionsHi,
                 Type = questionType,
                 Options = options,
                 CorrectAnswer = resolvedCorrectAnswer,
                 CorrectOptions = resolvedCorrectOptions,
                 Explanation = explanation,
+                ExplanationHi = explanationHi,
                 DifficultyId = difficultyId,
                 CategoryId = resolvedCategoryId,
                 SubjectId = resolvedSubjectId,
                 TopicId = resolvedTopicId,
-                Tags = new List<string>(),
+                SubtopicId = resolvedSubtopicId,
+                ChapterId = resolvedChapterId,
+                DefaultMarks = defaultMarks,
+                DefaultNegativeMarks = defaultNeg,
+                Tags = tags,
                 ImageUrl = imageUrl,
                 CodeSnippet = codeSnippet,
+                MatchPairs = matchPairs,
+                AssertionText = assertionEn,
+                AssertionTextHi = assertionHi,
+                ReasonText = reasonEn,
+                ReasonTextHi = reasonHi,
+                NumericalAnswer = numericalAnswer,
+                NumericalTolerance = numericalTolerance,
+                NumericalUnit = numericalUnit,
+                PassageText = passageEn,
+                PassageTextHi = passageHi,
                 CreatedBy = createdBy,
                 CreatedAt = DateTime.UtcNow,
                 Status = status,
                 Version = 1,
-                IsActive = true
+                IsActive = true,
+                IsDeleted = false
             };
 
-            return (question, null, createdCategory, createdSubject, createdTopic);
+            return (question, null, createdCategory, createdSubject, createdTopic, createdSubtopic, createdChapter);
         }
 
         private static string ResolveDifficulty(
@@ -1758,6 +2212,24 @@ namespace QuestionBankService.Services
                 case "fib":
                     result = QuestionType.FillInTheBlanks;
                     return true;
+                case "matchfollowing":
+                case "match":
+                case "matching":
+                    result = QuestionType.MatchFollowing;
+                    return true;
+                case "assertionreason":
+                case "assertion":
+                    result = QuestionType.AssertionReason;
+                    return true;
+                case "numerical":
+                case "numeric":
+                    result = QuestionType.Numerical;
+                    return true;
+                case "passagebased":
+                case "passage":
+                case "comprehension":
+                    result = QuestionType.PassageBased;
+                    return true;
                 default:
                     result = QuestionType.MCQ;
                     return false;
@@ -1773,23 +2245,30 @@ namespace QuestionBankService.Services
 
             var letterKeys = new[]
             {
-                ("optiona", "option1", "A", "1"),
-                ("optionb", "option2", "B", "2"),
-                ("optionc", "option3", "C", "3"),
-                ("optiond", "option4", "D", "4"),
-                ("optione", "option5", "E", "5"),
-                ("optionf", "option6", "F", "6")
+                ("optiona", "optionaen", "option1", "optionahi", "option1hi", "A", "1"),
+                ("optionb", "optionben", "option2", "optionbhi", "option2hi", "B", "2"),
+                ("optionc", "optioncen", "option3", "optionchi", "option3hi", "C", "3"),
+                ("optiond", "optionden", "option4", "optiondhi", "option4hi", "D", "4"),
+                ("optione", "optioneen", "option5", "optionehi", "option5hi", "E", "5"),
+                ("optionf", "optionfen", "option6", "optionfhi", "option6hi", "F", "6")
             };
 
-            foreach (var (letterKey, numKey, letterLabel, numLabel) in letterKeys)
+            foreach (var (letterKey, enKey, numKey, letterHiKey, numHiKey, letterLabel, numLabel) in letterKeys)
             {
-                var text = GetCsvField(row, colMap, letterKey).Trim();
-                if (string.IsNullOrEmpty(text))
-                    text = GetCsvField(row, colMap, numKey).Trim();
-                if (string.IsNullOrEmpty(text))
+                var textEn = GetCsvField(row, colMap, enKey).Trim();
+                if (string.IsNullOrEmpty(textEn))
+                    textEn = GetCsvField(row, colMap, letterKey).Trim();
+                if (string.IsNullOrEmpty(textEn))
+                    textEn = GetCsvField(row, colMap, numKey).Trim();
+
+                var textHi = NullIfWhiteSpace(GetCsvField(row, colMap, letterHiKey))
+                    ?? NullIfWhiteSpace(GetCsvField(row, colMap, numHiKey));
+
+                if (string.IsNullOrEmpty(textEn) && string.IsNullOrEmpty(textHi))
                     continue;
 
-                var opt = new QuestionOption { Id = Guid.NewGuid().ToString(), Text = text };
+                var primary = !string.IsNullOrEmpty(textEn) ? textEn : textHi!;
+                var opt = new QuestionOption { Id = Guid.NewGuid().ToString(), Text = primary, TextHi = textHi };
                 options.Add(opt);
                 aliases[letterLabel] = opt;
                 aliases[$"OPTION{letterLabel}"] = opt;
@@ -1846,7 +2325,7 @@ namespace QuestionBankService.Services
             foreach (var cell in firstRow)
             {
                 var norm = NormalizeCsvHeader(cell);
-                if (norm is "section" or "sectiontitle" or "sectionname" or "questiontext" or "question" or "optiona" or "option1" or "correctanswer" or "correctoptions" or "marks" or "difficulty" or "difficultyid" or "category" or "categoryid" or "explanation" or "tags")
+                if (norm is "section" or "sectiontitle" or "sectionname" or "questiontext" or "questiontexten" or "questiontexthi" or "question" or "optiona" or "optionaen" or "optionahi" or "option1" or "correctanswer" or "correctoptions" or "marks" or "difficulty" or "difficultyid" or "category" or "categoryid" or "explanation" or "explanationen" or "explanationhi" or "tags")
                     return true;
             }
             return false;
@@ -1864,6 +2343,11 @@ namespace QuestionBankService.Services
                 {
                     "section" or "sectiontitle" or "sectionname" => "section",
                     "questiontext" or "question" or "prompt" or "text" => "questiontext",
+                    "questiontexten" or "questionen" or "englishquestion" => "questiontexten",
+                    "questiontexthi" or "questionhi" or "hindiquestion" => "questiontexthi",
+                    "instructions" or "instruction" => "instructions",
+                    "instructionsen" or "instructionen" => "instructionsen",
+                    "instructionshi" or "instructionhi" => "instructionshi",
                     "type" or "questiontype" => "type",
                     "optiona" => "optiona",
                     "optionb" => "optionb",
@@ -1871,6 +2355,18 @@ namespace QuestionBankService.Services
                     "optiond" => "optiond",
                     "optione" => "optione",
                     "optionf" => "optionf",
+                    "optionaen" or "option1en" => "optionaen",
+                    "optionben" or "option2en" => "optionben",
+                    "optioncen" or "option3en" => "optioncen",
+                    "optionden" or "option4en" => "optionden",
+                    "optioneen" or "option5en" => "optioneen",
+                    "optionfen" or "option6en" => "optionfen",
+                    "optionahi" or "option1hi" => "optionahi",
+                    "optionbhi" or "option2hi" => "optionbhi",
+                    "optionchi" or "option3hi" => "optionchi",
+                    "optiondhi" or "option4hi" => "optiondhi",
+                    "optionehi" or "option5hi" => "optionehi",
+                    "optionfhi" or "option6hi" => "optionfhi",
                     "option1" => "option1",
                     "option2" => "option2",
                     "option3" => "option3",
@@ -1890,8 +2386,24 @@ namespace QuestionBankService.Services
                     "subjectid" => "subjectid",
                     "topic" => "topic",
                     "topicid" => "topicid",
+                    "subtopic" => "subtopic",
+                    "subtopicid" => "subtopicid",
+                    "chapter" => "chapter",
+                    "chapterid" => "chapterid",
                     "tags" or "tag" => "tags",
                     "explanation" => "explanation",
+                    "explanationen" => "explanationen",
+                    "explanationhi" => "explanationhi",
+                    "assertionen" or "assertiontext" or "assertiontexten" => "assertionen",
+                    "assertionhi" or "assertiontexthi" => "assertionhi",
+                    "reasonen" or "reasontext" or "reasontexten" => "reasonen",
+                    "reasonhi" or "reasontexthi" => "reasonhi",
+                    "passageen" or "passagetext" or "passagetexten" => "passageen",
+                    "passagehi" or "passagetexthi" => "passagehi",
+                    "numericalanswer" => "numericalanswer",
+                    "numericaltolerance" => "numericaltolerance",
+                    "numericalunit" => "numericalunit",
+                    "matchpairs" => "matchpairs",
                     "codesnippet" or "code" => "codesnippet",
                     "imageurl" or "image" => "imageurl",
                     "status" => "status",
@@ -2069,27 +2581,49 @@ namespace QuestionBankService.Services
         private static Question MapImportRequest(CreateQuestionRequest req, string createdBy)
         {
             var (normAns, normOpts) = NormalizeQuestionAnswerFields(req.CorrectAnswer, req.CorrectOptions);
-            return new()
+            var q = new Question
             {
                 QuestionText = req.QuestionText,
+                QuestionTextHi = NullIfWhiteSpace(req.QuestionTextHi),
+                Instructions = NullIfWhiteSpace(req.Instructions),
+                InstructionsHi = NullIfWhiteSpace(req.InstructionsHi),
                 Type = req.Type,
                 Options = req.Options ?? new List<QuestionOption>(),
+                Translations = req.Translations ?? new Dictionary<string, QuestionTranslationContent>(StringComparer.OrdinalIgnoreCase),
                 CorrectAnswer = normAns,
                 CorrectOptions = normOpts,
                 Explanation = string.IsNullOrWhiteSpace(req.Explanation) ? null : req.Explanation.Trim(),
+                ExplanationHi = NullIfWhiteSpace(req.ExplanationHi),
                 DifficultyId = req.DifficultyId,
                 CategoryId = req.CategoryId,
                 SubjectId = req.SubjectId,
                 TopicId = req.TopicId,
-                Tags = new List<string>(),
+                SubtopicId = req.SubtopicId,
+                ChapterId = req.ChapterId,
+                DefaultMarks = req.DefaultMarks > 0 ? req.DefaultMarks : 1.0,
+                DefaultNegativeMarks = Math.Max(0, req.DefaultNegativeMarks),
+                Tags = req.Tags ?? new List<string>(),
                 ImageUrl = req.ImageUrl,
                 CodeSnippet = req.CodeSnippet,
+                MatchPairs = req.MatchPairs ?? new List<MatchPair>(),
+                AssertionText = req.AssertionText,
+                AssertionTextHi = NullIfWhiteSpace(req.AssertionTextHi),
+                ReasonText = req.ReasonText,
+                ReasonTextHi = NullIfWhiteSpace(req.ReasonTextHi),
+                NumericalAnswer = req.NumericalAnswer,
+                NumericalTolerance = req.NumericalTolerance,
+                NumericalUnit = req.NumericalUnit,
+                PassageId = req.PassageId,
+                PassageText = req.PassageText,
+                PassageTextHi = NullIfWhiteSpace(req.PassageTextHi),
                 CreatedBy = createdBy,
                 CreatedAt = DateTime.UtcNow,
                 Status = QuestionStatus.Draft,
                 Version = 1,
                 IsActive = true
             };
+            NormalizeBilingualQuestion(q);
+            return q;
         }
 
         private static string CsvEscape(string? val) => CsvSecuritySanitizer.EscapeCell(val);
@@ -2170,6 +2704,28 @@ namespace QuestionBankService.Services
 
         public async Task<BulkQuestionImportResult> ProcessCsvImportJobAsync(string payloadJson)
         {
+            // Support both spreadsheet binary (xlsx/xls/csv base64) and legacy CSV string job payloads
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (doc.RootElement.TryGetProperty("FileBase64", out _))
+            {
+                var spreadsheetPayload = JsonSerializer.Deserialize<AsyncSpreadsheetImportJobPayload>(payloadJson)
+                    ?? throw new InvalidOperationException("Invalid spreadsheet import job payload.");
+                var bytes = Convert.FromBase64String(spreadsheetPayload.FileBase64);
+                var sResult = await ImportQuestionsFromSpreadsheetAsync(
+                    bytes,
+                    spreadsheetPayload.FileName,
+                    spreadsheetPayload.CreatedBy,
+                    spreadsheetPayload.DryRun,
+                    spreadsheetPayload.SkipInvalidRows,
+                    spreadsheetPayload.DefaultCategoryId,
+                    spreadsheetPayload.DefaultSubjectId,
+                    spreadsheetPayload.DefaultTopicId,
+                    spreadsheetPayload.DefaultStatus);
+                if (sResult.ImportedCount > 0)
+                    await InvalidateQuestionBundleCacheAsync();
+                return sResult;
+            }
+
             var payload = JsonSerializer.Deserialize<AsyncCsvImportJobPayload>(payloadJson)
                 ?? throw new InvalidOperationException("Invalid CSV import job payload.");
 
@@ -2209,11 +2765,17 @@ namespace QuestionBankService.Services
             {
                 Id = question.Id,
                 QuestionText = question.QuestionText,
+                QuestionTextHi = question.QuestionTextHi,
+                Instructions = question.Instructions,
+                InstructionsHi = question.InstructionsHi,
                 Type = question.Type,
                 Options = question.Options,
+                Translations = question.Translations ?? new Dictionary<string, QuestionTranslationContent>(),
+                AvailableLanguages = GetAvailableLanguages(question),
                 CorrectAnswer = question.CorrectAnswer,
                 CorrectOptions = question.CorrectOptions ?? new List<string>(),
                 Explanation = question.Explanation,
+                ExplanationHi = question.ExplanationHi,
                 DifficultyId = question.DifficultyId,
                 CategoryId = question.CategoryId,
                 SubjectId = question.SubjectId,
@@ -2230,16 +2792,20 @@ namespace QuestionBankService.Services
                 CodeSnippet = question.CodeSnippet,
                 MatchPairs = question.MatchPairs != null && question.MatchPairs.Count > 0 ? question.MatchPairs : null,
                 AssertionText = question.AssertionText,
+                AssertionTextHi = question.AssertionTextHi,
                 ReasonText = question.ReasonText,
+                ReasonTextHi = question.ReasonTextHi,
                 NumericalAnswer = question.NumericalAnswer,
                 NumericalTolerance = question.NumericalTolerance,
                 NumericalUnit = question.NumericalUnit,
                 PassageId = question.PassageId,
                 PassageText = question.PassageText,
+                PassageTextHi = question.PassageTextHi,
                 Status = question.Status,
                 Version = question.Version,
                 IsExamExclusive = question.IsExamExclusive,
                 ExclusiveExamId = question.ExclusiveExamId,
+                IsDeleted = question.IsDeleted,
                 CreatedAt = question.CreatedAt
             };
         }
@@ -2251,6 +2817,7 @@ namespace QuestionBankService.Services
             var fb = Builders<Question>.Filter;
             var eligibleFilter = fb.And(
                 fb.Eq(q => q.IsActive, true),
+                fb.Ne(q => q.IsDeleted, true),
                 fb.Ne(q => q.IsExamExclusive, true),
                 fb.Nin(q => q.Status, new[] { QuestionStatus.Archived, QuestionStatus.Rejected }),
                 fb.In(q => q.Type, new[] { QuestionType.MCQ, QuestionType.MultipleCorrect, QuestionType.TrueFalse, QuestionType.FillInTheBlanks }),
@@ -2295,6 +2862,7 @@ namespace QuestionBankService.Services
             var filters = new List<FilterDefinition<Question>>
             {
                 fb.Eq(q => q.IsActive, true),
+                fb.Ne(q => q.IsDeleted, true),
                 fb.Ne(q => q.IsExamExclusive, true),
                 fb.Nin(q => q.Status, new[] { QuestionStatus.Archived, QuestionStatus.Rejected }),
                 fb.In(q => q.Type, new[] { QuestionType.MCQ, QuestionType.MultipleCorrect, QuestionType.TrueFalse, QuestionType.FillInTheBlanks }),

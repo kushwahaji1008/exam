@@ -134,6 +134,7 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<PlatformEngagementService.Contracts.IEngagementDirectoryAndCatalogPort, EngagementDirectoryAdapter>();
         services.AddScoped<IRealtimeNotificationDispatcher, RealtimeNotificationDispatcherAdapter>();
         services.AddScoped<PlatformEngagementService.Services.TeacherConnectionService>();
+        services.AddScoped<PlatformEngagementService.Services.GamificationService>();
         services.AddScoped<PlatformEngagementService.Services.LeaderboardAndPointsService>();
         services.AddScoped<PlatformEngagementService.Services.StudyTrackingService>();
         services.AddScoped<IStudyActivityRecorderPort>(sp => sp.GetRequiredService<PlatformEngagementService.Services.StudyTrackingService>());

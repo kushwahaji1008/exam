@@ -18,36 +18,50 @@ public class ExamSeriesContentController : ControllerBase
     private readonly ExamManagementService _examService;
     private readonly IExamSeriesAccessAndContentPort? _seriesPort;
     private readonly IStudyActivityRecorderPort? _studyRecorder;
+    private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
     public ExamSeriesContentController(
         ExamSeriesManagementService seriesService,
         ExamManagementService examService,
         IExamSeriesAccessAndContentPort? seriesPort = null,
-        IStudyActivityRecorderPort? studyRecorder = null)
+        IStudyActivityRecorderPort? studyRecorder = null,
+        IStaffScopeAuthorizationPort? scopeAuth = null)
     {
         _seriesService = seriesService;
         _examService = examService;
         _seriesPort = seriesPort;
         _studyRecorder = studyRecorder;
+        _scopeAuth = scopeAuth;
     }
 
     private string? GetUserId() => ExamAuthorizationHelper.GetUserId(User);
+    private string? GetUserRole() => ExamAuthorizationHelper.GetUserRole(User);
     private bool IsStaff() => ExamAuthorizationHelper.IsStaff(User);
 
-    private async Task<(ExamSeries? Series, IActionResult? Error)> LoadManagedSeriesAsync(string seriesId)
+    private async Task<(ExamSeries? Series, IActionResult? Error)> LoadManagedSeriesAsync(
+        string seriesId,
+        string? requiredPermission = null,
+        CancellationToken ct = default)
     {
         var series = await _seriesService.GetSeriesByIdAsync(seriesId);
         if (series == null) return (null, NotFound(new { success = false, message = "Exam Series not found." }));
-        if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return (null, Forbid());
-        return (series, null);
+        var userId = GetUserId();
+        var role = GetUserRole();
+        if (ExamAuthorizationHelper.CanManage(User, series.CreatedBy))
+            return (series, null);
+
+        if (_scopeAuth != null && await _scopeAuth.CanManageSeriesAsync(series.SeriesId, userId, role, requiredPermission, ct))
+            return (series, null);
+
+        return (null, Forbid());
     }
 
     [HttpPost("{seriesId}/exams")]
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-    public async Task<IActionResult> CreateExamInsideSeries(string seriesId, [FromBody] CreateExamRequest request)
+    public async Task<IActionResult> CreateExamInsideSeries(string seriesId, [FromBody] CreateExamRequest request, CancellationToken ct)
     {
         if (!ModelState.IsValid) return BadRequest(ModelState);
-        var (series, err) = await LoadManagedSeriesAsync(seriesId);
+        var (series, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
         if (err != null) return err;
         if (series!.IsArchived)
             return BadRequest(new { success = false, message = "Cannot create exams inside an archived Exam Series." });
@@ -80,10 +94,10 @@ public class ExamSeriesContentController : ControllerBase
 
     [HttpPost("{seriesId}/exams/auto-create")]
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-    public async Task<IActionResult> AutoCreateExamInsideSeries(string seriesId, [FromBody] AutoCreateExamRequest request)
+    public async Task<IActionResult> AutoCreateExamInsideSeries(string seriesId, [FromBody] AutoCreateExamRequest request, CancellationToken ct)
     {
         if (!ModelState.IsValid) return BadRequest(ModelState);
-        var (series, err) = await LoadManagedSeriesAsync(seriesId);
+        var (series, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
         if (err != null) return err;
         if (series!.IsArchived)
             return BadRequest(new { success = false, message = "Cannot create exams inside an archived Exam Series." });
@@ -111,7 +125,7 @@ public class ExamSeriesContentController : ControllerBase
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> ArchiveSeries(string seriesId, CancellationToken ct)
     {
-        var (_, err) = await LoadManagedSeriesAsync(seriesId);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "settings", ct);
         if (err != null) return err;
 
         var (success, message) = await _seriesService.SetArchivedStatusAsync(seriesId, true, ct);
@@ -122,7 +136,7 @@ public class ExamSeriesContentController : ControllerBase
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> RestoreSeries(string seriesId, CancellationToken ct)
     {
-        var (_, err) = await LoadManagedSeriesAsync(seriesId);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "settings", ct);
         if (err != null) return err;
 
         var (success, message) = await _seriesService.SetArchivedStatusAsync(seriesId, false, ct);
@@ -136,7 +150,7 @@ public class ExamSeriesContentController : ControllerBase
         [FromBody] UpdateSeriesRulesRequest request,
         CancellationToken ct)
     {
-        var (_, err) = await LoadManagedSeriesAsync(seriesId);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "settings", ct);
         if (err != null) return err;
 
         var (success, message, updated) = await _seriesService.UpdateSeriesRulesAsync(seriesId, request, ct);
@@ -151,10 +165,11 @@ public class ExamSeriesContentController : ControllerBase
         if (series == null) return NotFound(new { success = false, message = "Exam Series not found." });
 
         var userId = GetUserId();
+        var role = GetUserRole();
         var staff = IsStaff();
         var hasAccess = await _seriesService.UserCanAccessSeriesContentAsync(series, userId, staff, ct);
 
-        if (!series.IsPublished && !staff)
+        if (!series.IsPublished && (!staff || !await _seriesService.CanUserManageSeriesAsync(series, userId, role, null, ct)))
             return Forbid();
 
         var materials = (series.Materials ?? new List<ExamSeriesMaterial>())
@@ -186,7 +201,7 @@ public class ExamSeriesContentController : ControllerBase
         [FromBody] AddExamSeriesMaterialRequest request,
         CancellationToken ct)
     {
-        var (_, err) = await LoadManagedSeriesAsync(seriesId);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "materials", ct);
         if (err != null) return err;
 
         var (success, message, mat) = await _seriesService.AddMaterialAsync(seriesId, request, ct);
@@ -201,7 +216,7 @@ public class ExamSeriesContentController : ControllerBase
         [FromBody] UpdateExamSeriesMaterialRequest request,
         CancellationToken ct)
     {
-        var (_, err) = await LoadManagedSeriesAsync(seriesId);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "materials", ct);
         if (err != null) return err;
 
         var (success, message, mat) = await _seriesService.UpdateMaterialAsync(seriesId, materialId, request, ct);
@@ -212,7 +227,7 @@ public class ExamSeriesContentController : ControllerBase
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> DeleteMaterial(string seriesId, string materialId, CancellationToken ct)
     {
-        var (_, err) = await LoadManagedSeriesAsync(seriesId);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "materials", ct);
         if (err != null) return err;
 
         var (success, message) = await _seriesService.DeleteMaterialAsync(seriesId, materialId, ct);
@@ -308,7 +323,7 @@ public class ExamSeriesContentController : ControllerBase
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> GetSeriesAnalytics(string seriesId, CancellationToken ct)
     {
-        var (series, err) = await LoadManagedSeriesAsync(seriesId);
+        var (series, err) = await LoadManagedSeriesAsync(seriesId, null, ct);
         if (err != null) return err;
 
         var analytics = await _seriesService.GetSeriesAnalyticsAsync(series!, ct);

@@ -26,6 +26,45 @@ public interface IStaffScopeAuthorizationPort
         string? callerUserId,
         string? callerRole,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Checks whether a caller (Admin/Teacher/SuperAdmin) can manage a Course, optionally checking
+    /// a granular permission key ("sections", "chapters", "content", "assessments", "settings").
+    /// </summary>
+    Task<bool> CanManageCourseAsync(
+        string courseId,
+        string? callerUserId,
+        string? callerRole,
+        string? requiredPermission = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Checks whether a caller (Admin/Teacher/SuperAdmin) can manage an Exam Series, optionally checking
+    /// a granular permission key ("exams", "materials", "settings").
+    /// </summary>
+    Task<bool> CanManageSeriesAsync(
+        string seriesId,
+        string? callerUserId,
+        string? callerRole,
+        string? requiredPermission = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns true if SuperAdmin, or if Admin created the Teacher OR holds an Accepted connection with them.
+    /// </summary>
+    Task<bool> IsTeacherEligibleForAdminAsync(
+        string adminUserId,
+        string? adminRole,
+        string teacherUserId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns eligible Teacher IDs that an Admin (or SuperAdmin) can assign to Courses or Exam Series.
+    /// </summary>
+    Task<HashSet<string>> GetEligibleTeacherIdsForAdminAsync(
+        string? callerUserId,
+        string? callerRole,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed record RecordPlatformActivityCommand(

@@ -4,9 +4,11 @@ using EnrollmentService.Services;
 using ExamAttemptService.Models;
 using ExamAttemptService.Services;
 using ExamPlatform.BuildingBlocks.Common;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
 using ExamService.Controllers.V1;
 using ExamService.Models;
 using ExamService.Services;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Driver;
 using NotificationService.Services;
 using ProctoringService.Services;
@@ -95,15 +97,30 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
     private readonly ExamManagementService _examService;
     private readonly QuestionService _questionService;
     private readonly EnrollmentManager _enrollmentManager;
+    private readonly IDbContextFactory<PlatformRelationalDbContext> _relationalDbFactory;
 
     public AttemptExamProviderAdapter(
         ExamManagementService examService,
         QuestionService questionService,
-        EnrollmentManager enrollmentManager)
+        EnrollmentManager enrollmentManager,
+        IDbContextFactory<PlatformRelationalDbContext> relationalDbFactory)
     {
         _examService = examService;
         _questionService = questionService;
         _enrollmentManager = enrollmentManager;
+        _relationalDbFactory = relationalDbFactory;
+    }
+
+    public async Task<string> GetStudentPreferredLanguageAsync(string studentId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(studentId)) return "en";
+        await using var db = await _relationalDbFactory.CreateDbContextAsync(ct);
+        var lang = await db.UserDirectory
+            .AsNoTracking()
+            .Where(u => u.UserId == studentId)
+            .Select(u => u.PreferredExamLanguage)
+            .FirstOrDefaultAsync(ct);
+        return ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(lang);
     }
 
     public async Task<AttemptExamMetadata?> GetExamMetadataAsync(string examId)
@@ -153,21 +170,45 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
     public async Task<List<AttemptQuestionDto>> GetSanitizedQuestionsAsync(IReadOnlyList<string> questionIds)
     {
         var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
-        return questions.Select(q => new AttemptQuestionDto
+        return questions.Select(q =>
         {
-            Id = q.Id,
-            QuestionText = q.QuestionText,
-            Type = q.Type.ToString(),
-            Marks = 1.0,
-            NegativeMarks = 0.0,
-            ImageUrl = q.ImageUrl,
-            CodeSnippet = q.CodeSnippet,
-            Options = q.Options.Select(o => new AttemptQuestionOptionDto
+            QuestionService.NormalizeBilingualQuestion(q);
+            return new AttemptQuestionDto
             {
-                Id = o.Id,
-                Text = o.Text,
-                ImageUrl = o.ImageUrl
-            }).ToList()
+                Id = q.Id,
+                QuestionText = q.QuestionText,
+                QuestionTextHi = q.QuestionTextHi,
+                Instructions = q.Instructions,
+                InstructionsHi = q.InstructionsHi,
+                AvailableLanguages = QuestionService.GetAvailableLanguages(q),
+                Type = q.Type.ToString(),
+                Marks = 1.0,
+                NegativeMarks = 0.0,
+                ImageUrl = q.ImageUrl,
+                CodeSnippet = q.CodeSnippet,
+                AssertionText = q.AssertionText,
+                AssertionTextHi = q.AssertionTextHi,
+                ReasonText = q.ReasonText,
+                ReasonTextHi = q.ReasonTextHi,
+                NumericalUnit = q.NumericalUnit,
+                PassageText = q.PassageText,
+                PassageTextHi = q.PassageTextHi,
+                MatchPairs = q.MatchPairs?.Select(p => new AttemptMatchPairDto
+                {
+                    Id = p.Id,
+                    LeftText = p.LeftText,
+                    RightText = p.RightText,
+                    LeftTextHi = p.LeftTextHi,
+                    RightTextHi = p.RightTextHi
+                }).ToList(),
+                Options = q.Options.Select(o => new AttemptQuestionOptionDto
+                {
+                    Id = o.Id,
+                    Text = o.Text,
+                    TextHi = o.TextHi,
+                    ImageUrl = o.ImageUrl
+                }).ToList()
+            };
         }).ToList();
     }
 
@@ -203,6 +244,7 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
         var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
         return questions.Select(q =>
         {
+            QuestionService.NormalizeBilingualQuestion(q);
             var hasSec = sectionLookup.TryGetValue(q.Id, out var sec);
             var displayQId = displayIdMap.TryGetValue(q.Id, out var mappedId)
                 ? mappedId
@@ -212,6 +254,10 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
                 Id = q.Id,
                 DisplayQuestionId = displayQId,
                 QuestionText = q.QuestionText,
+                QuestionTextHi = q.QuestionTextHi,
+                Instructions = q.Instructions,
+                InstructionsHi = q.InstructionsHi,
+                AvailableLanguages = QuestionService.GetAvailableLanguages(q),
                 Type = q.Type.ToString(),
                 SectionId = hasSec ? sec.SectionId : "general",
                 SectionTitle = hasSec ? sec.SectionTitle : "General",
@@ -219,11 +265,27 @@ public sealed class AttemptExamProviderAdapter : IAttemptExamProvider
                 NegativeMarks = hasSec ? sec.NegMarks : defaultNeg,
                 ImageUrl = q.ImageUrl,
                 CodeSnippet = q.CodeSnippet,
+                AssertionText = q.AssertionText,
+                AssertionTextHi = q.AssertionTextHi,
+                ReasonText = q.ReasonText,
+                ReasonTextHi = q.ReasonTextHi,
+                NumericalUnit = q.NumericalUnit,
+                PassageText = q.PassageText,
+                PassageTextHi = q.PassageTextHi,
+                MatchPairs = q.MatchPairs?.Select(p => new AttemptMatchPairDto
+                {
+                    Id = p.Id,
+                    LeftText = p.LeftText,
+                    RightText = p.RightText,
+                    LeftTextHi = p.LeftTextHi,
+                    RightTextHi = p.RightTextHi
+                }).ToList(),
                 Options = q.Options.Select((o, optIdx) => new AttemptQuestionOptionDto
                 {
                     Id = o.Id,
                     DisplayId = ExamDisplayIdHelper.FormatOptionDisplayId(displayQId, optIdx + 1),
                     Text = o.Text,
+                    TextHi = o.TextHi,
                     ImageUrl = o.ImageUrl
                 }).ToList()
             };
@@ -237,17 +299,20 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
     private readonly ExamManagementService _examService;
     private readonly QuestionService _questionService;
     private readonly NotificationManagementService _notificationService;
+    private readonly IDbContextFactory<PlatformRelationalDbContext> _relationalDbFactory;
 
     public AttemptEvaluationSourceAdapter(
         ExamAttemptService.Services.MongoDbService attemptDb,
         ExamManagementService examService,
         QuestionService questionService,
-        NotificationManagementService notificationService)
+        NotificationManagementService notificationService,
+        IDbContextFactory<PlatformRelationalDbContext> relationalDbFactory)
     {
         _attemptDb = attemptDb;
         _examService = examService;
         _questionService = questionService;
         _notificationService = notificationService;
+        _relationalDbFactory = relationalDbFactory;
     }
 
     public async Task<EvaluationInputData?> LoadEvaluationDataAsync(string attemptId)
@@ -264,7 +329,39 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
             foreach (var qId in sec.QuestionIds) questionIds.Add(qId);
         }
 
-        var questions = await _questionService.GetQuestionsByIdsAsync(questionIds.ToList());
+        var orderedIds = (attempt.AllowedQuestionIds != null && attempt.AllowedQuestionIds.Count > 0
+            ? attempt.AllowedQuestionIds
+            : questionIds.ToList());
+        var questions = await _questionService.GetQuestionsByIdsAsync(orderedIds);
+        var qById = questions.ToDictionary(q => q.Id, StringComparer.Ordinal);
+        var orderedQuestions = orderedIds.Where(qById.ContainsKey).Select(id => qById[id])
+            .Concat(questions.Where(q => !orderedIds.Contains(q.Id)))
+            .ToList();
+
+        var subjectIds = orderedQuestions.Where(q => !string.IsNullOrWhiteSpace(q.SubjectId)).Select(q => q.SubjectId!).Distinct().ToList();
+        var allSubjects = await _questionService.GetSubjectsAsync();
+        var subjectNames = allSubjects
+            .Where(s => subjectIds.Contains(s.Id))
+            .Select(s => s.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var subjectSummary = subjectNames.Count > 0 ? string.Join(", ", subjectNames) : (exam?.Title ?? "General");
+
+        string rollNumber = $"REG-{attempt.StudentId}";
+        string fullName = attempt.StudentName;
+        await using (var db = await _relationalDbFactory.CreateDbContextAsync())
+        {
+            var userMeta = await db.UserDirectory
+                .AsNoTracking()
+                .Where(u => u.UserId == attempt.StudentId)
+                .Select(u => new { u.FullName, u.RollNumber })
+                .FirstOrDefaultAsync();
+            if (userMeta != null)
+            {
+                if (!string.IsNullOrWhiteSpace(userMeta.RollNumber)) rollNumber = userMeta.RollNumber;
+                if (string.IsNullOrWhiteSpace(fullName) && !string.IsNullOrWhiteSpace(userMeta.FullName)) fullName = userMeta.FullName;
+            }
+        }
 
         var answerMap = attempt.Answers.ToDictionary(a => a.QuestionId, StringComparer.Ordinal);
         var savedResponses = await _attemptDb.AttemptResponses
@@ -315,10 +412,17 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
             AttemptId = attempt.Id,
             ExamId = attempt.ExamId,
             ExamTitle = exam?.Title ?? attempt.ExamId,
+            CourseId = exam?.CourseId,
+            ExamSeriesId = exam?.ExamSeriesId,
+            SubjectName = subjectSummary,
+            ExamDateUtc = attempt.StartedAt,
             UserId = attempt.StudentId,
-            StudentName = attempt.StudentName,
+            StudentName = fullName,
+            RollNumber = rollNumber,
+            DefaultLanguage = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(attempt.DefaultLanguage),
             TotalMarks = exam?.TotalMarks ?? 0,
             PassingMarks = exam?.PassingMarks ?? 0,
+            HasExplicitPassingMarks = (exam?.PassingMarks ?? 0) > 0,
             EnableNegativeMarking = (exam?.Grading?.EnableNegativeMarking ?? false) || anySectionNegative,
             NegativeMarkingPercentage = exam?.Grading?.NegativeMarkingPercentage ?? 0,
             ShowResultsImmediately = exam?.Settings?.ShowResultsImmediately ?? false,
@@ -331,15 +435,21 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
             exam?.Sections.Select(s => (s.OrderIndex, (IEnumerable<string>)s.QuestionIds)),
             exam?.QuestionIds ?? attempt.AllowedQuestionIds);
         int evalFallbackIdx = 1;
+        var langPrefs = attempt.QuestionLanguagePreferences ?? new Dictionary<string, string>();
 
-        foreach (var q in questions)
+        foreach (var q in orderedQuestions)
         {
+            QuestionService.NormalizeBilingualQuestion(q);
             answerMap.TryGetValue(q.Id, out var ans);
             answerKeyMap.TryGetValue(q.Id, out var keyEntry);
             bool hasSec = sectionMap.TryGetValue(q.Id, out var sec);
             var displayQId = displayIdMap.TryGetValue(q.Id, out var mapped)
                 ? mapped
                 : ExamDisplayIdHelper.FormatQuestionDisplayId(exam?.ExamId ?? attempt.ExamId, evalFallbackIdx++);
+
+            var qLang = langPrefs.TryGetValue(q.Id, out var chosen)
+                ? ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(chosen, input.DefaultLanguage)
+                : input.DefaultLanguage;
 
             input.Questions.Add(new EvaluationQuestionInput
             {
@@ -351,6 +461,28 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
                 QuestionType = q.Type.ToString(),
                 Marks = hasSec ? sec.Marks : defaultMarks,
                 NegativeMarks = hasSec ? sec.NegativeMarks : defaultNeg,
+                SelectedLanguage = qLang,
+                AvailableLanguages = QuestionService.GetAvailableLanguages(q),
+                QuestionText = q.QuestionText,
+                QuestionTextHi = q.QuestionTextHi,
+                Instructions = q.Instructions,
+                InstructionsHi = q.InstructionsHi,
+                PassageText = q.PassageText,
+                PassageTextHi = q.PassageTextHi,
+                AssertionText = q.AssertionText,
+                AssertionTextHi = q.AssertionTextHi,
+                ReasonText = q.ReasonText,
+                ReasonTextHi = q.ReasonTextHi,
+                Explanation = q.Explanation,
+                ExplanationHi = q.ExplanationHi,
+                Options = (q.Options ?? new List<QuestionBankService.Models.QuestionOption>())
+                    .Select((o, idx) => new EvaluationOptionInput
+                    {
+                        Id = o.Id,
+                        Label = ((char)('A' + Math.Min(idx, 25))).ToString(),
+                        Text = o.Text,
+                        TextHi = o.TextHi
+                    }).ToList(),
                 CorrectAnswer = keyEntry?.CorrectAnswer,
                 CorrectOptions = keyEntry?.CorrectOptions ?? new List<string>(),
                 SelectedOption = ans?.SelectedOption,
@@ -991,16 +1123,49 @@ public sealed class CoursePracticeQuestionAdapter : ICoursePracticeQuestionPort
         var selected = await _questionService.SelectPracticeQuestionsWithAnswersAsync(
             subjectId, topicId, difficultyId, count, ct);
 
-        return selected.Select(q => new PracticeSourceQuestion(
-            q.Id,
-            q.QuestionText,
-            q.Type.ToString(),
-            q.Options.Select(o => new PracticeOptionSource(o.Id, o.Text)).ToList(),
-            q.CodeSnippet,
-            q.ImageUrl,
-            q.CorrectAnswer,
-            q.CorrectOptions ?? new List<string>(),
-            q.Explanation)).ToList();
+        return selected.Select(MapCoursePracticeSource).ToList();
+    }
+
+    public async Task<List<PracticeSourceQuestion>> GetQuestionsByIdsAsync(
+        IEnumerable<string> questionIds,
+        CancellationToken ct = default)
+    {
+        var list = await _questionService.SelectQuestionsByIdsWithAnswersAsync(questionIds, ct);
+        return list.Select(MapCoursePracticeSource).ToList();
+    }
+
+    public async Task<List<PracticeSourceQuestion>> SearchQuestionBankForAssessmentAsync(
+        string? categoryId,
+        string? subjectId,
+        string? topicId,
+        string? difficultyId,
+        string? search,
+        int limit = 60,
+        CancellationToken ct = default)
+    {
+        var list = await _questionService.QueryQuestionBankForAssessmentBuilderAsync(
+            categoryId, subjectId, topicId, difficultyId, search, limit, ct);
+        return list.Select(MapCoursePracticeSource).ToList();
+    }
+
+    private static PracticeSourceQuestion MapCoursePracticeSource(QuestionBankService.Models.Question q)
+    {
+        QuestionService.NormalizeBilingualQuestion(q);
+        return new PracticeSourceQuestion(
+            Id: q.Id,
+            QuestionText: q.QuestionText,
+            Type: q.Type.ToString(),
+            Options: q.Options.Select(o => new PracticeOptionSource(o.Id, o.Text, o.TextHi)).ToList(),
+            CodeSnippet: q.CodeSnippet,
+            ImageUrl: q.ImageUrl,
+            CorrectAnswer: q.CorrectAnswer,
+            CorrectOptions: q.CorrectOptions ?? new List<string>(),
+            Explanation: q.Explanation,
+            QuestionTextHi: q.QuestionTextHi,
+            Instructions: q.Instructions,
+            InstructionsHi: q.InstructionsHi,
+            ExplanationHi: q.ExplanationHi,
+            AvailableLanguages: QuestionService.GetAvailableLanguages(q));
     }
 }
 
@@ -1113,13 +1278,16 @@ public sealed class ExamAnswerKeyEvaluationAdapter : IExamAnswerKeyEvaluationPor
 public sealed class CertificateAccessResolverAdapter : ICertificateAccessResolver
 {
     private readonly ExamManagementService _examService;
+    private readonly ExamSeriesManagementService _seriesService;
     private readonly CourseService.Services.CourseManagementService _courseService;
 
     public CertificateAccessResolverAdapter(
         ExamManagementService examService,
+        ExamSeriesManagementService seriesService,
         CourseService.Services.CourseManagementService courseService)
     {
         _examService = examService;
+        _seriesService = seriesService;
         _courseService = courseService;
     }
 
@@ -1132,6 +1300,17 @@ public sealed class CertificateAccessResolverAdapter : ICertificateAccessResolve
         if (exam == null) return false;
         if (string.Equals(exam.CreatedBy, teacherUserId, StringComparison.Ordinal))
             return true;
+
+        if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+        {
+            var series = await _seriesService.GetSeriesByIdAsync(exam.ExamSeriesId);
+            if (series != null &&
+                (string.Equals(series.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
+                 (series.AssignedTeacherIds?.Contains(teacherUserId, StringComparer.Ordinal) ?? false)))
+            {
+                return true;
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(exam.CourseId))
         {
@@ -1153,6 +1332,13 @@ public sealed class CertificateAccessResolverAdapter : ICertificateAccessResolve
             return new List<string>();
 
         var allExams = await _examService.GetAllExamsAsync(teacherUserId, "Admin");
+        var allSeries = await _seriesService.GetAllSeriesAsync();
+        var managedSeriesIds = allSeries
+            .Where(s => string.Equals(s.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
+                        (s.AssignedTeacherIds?.Contains(teacherUserId, StringComparer.Ordinal) ?? false))
+            .Select(s => s.SeriesId)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         var courses = await _courseService.GetAllCoursesAsync();
         var taughtCourseIds = courses
             .Where(c => string.Equals(c.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
@@ -1162,6 +1348,7 @@ public sealed class CertificateAccessResolverAdapter : ICertificateAccessResolve
 
         return allExams
             .Where(e => string.Equals(e.CreatedBy, teacherUserId, StringComparison.Ordinal) ||
+                        (!string.IsNullOrWhiteSpace(e.ExamSeriesId) && managedSeriesIds.Contains(e.ExamSeriesId)) ||
                         (!string.IsNullOrWhiteSpace(e.CourseId) && taughtCourseIds.Contains(e.CourseId)))
             .Select(e => e.ExamId)
             .Where(id => !string.IsNullOrWhiteSpace(id))

@@ -13,15 +13,18 @@ public sealed class LeaderboardAndPointsService
     private readonly IDbContextFactory<PlatformRelationalDbContext> _dbFactory;
     private readonly IEngagementDirectoryAndCatalogPort _directory;
     private readonly RedisFeatureStore _redis;
+    private readonly GamificationService? _gamification;
 
     public LeaderboardAndPointsService(
         IDbContextFactory<PlatformRelationalDbContext> dbFactory,
         IEngagementDirectoryAndCatalogPort directory,
-        RedisFeatureStore redis)
+        RedisFeatureStore redis,
+        GamificationService? gamification = null)
     {
         _dbFactory = dbFactory;
         _directory = directory;
         _redis = redis;
+        _gamification = gamification;
     }
 
     public async Task<int> AwardPointsAsync(
@@ -33,17 +36,29 @@ public sealed class LeaderboardAndPointsService
         string? examSeriesId = null,
         string? dedupeKey = null,
         string? timeZoneId = "UTC",
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int? customPointsOverride = null,
+        double? latestAccuracyPct = null)
     {
         if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(ruleKey))
             return 0;
 
         var now = DateTime.UtcNow;
-        var (_, _, _, weekKey, monthKey) = EngagementSqlHelper.GetCalendarKeys(now, timeZoneId);
 
         await using var db = await _dbFactory.CreateDbContextAsync(ct);
+        var profileForTz = await db.StudentStudyProfiles.FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        var effectiveTz = !string.IsNullOrWhiteSpace(timeZoneId) && !string.Equals(timeZoneId, "UTC", StringComparison.OrdinalIgnoreCase)
+            ? timeZoneId
+            : (profileForTz?.TimeZoneId ?? timeZoneId ?? "UTC");
+
+        var (_, _, _, weekKey, monthKey) = EngagementSqlHelper.GetCalendarKeys(now, effectiveTz);
+
         var rule = await db.PointRules.FirstOrDefaultAsync(r => r.RuleKey == ruleKey && r.IsActive, ct);
-        if (rule == null || rule.Points <= 0)
+        if (rule == null)
+            return 0;
+
+        int basePoints = customPointsOverride.HasValue ? Math.Max(0, customPointsOverride.Value) : rule.Points;
+        if (basePoints <= 0)
             return 0;
 
         if (!string.IsNullOrWhiteSpace(dedupeKey))
@@ -60,12 +75,12 @@ public sealed class LeaderboardAndPointsService
             if (recentSameRule) return 0;
         }
 
-        int awardedPoints = rule.Points;
+        int awardedPoints = basePoints;
         if (rule.DailyCap > 0)
         {
-            var utcDayStart = now.Date;
+            var localDayStartUtc = EngagementSqlHelper.GetLocalDayStartUtc(now, effectiveTz);
             var todayEarned = await db.PointsLedger
-                .Where(l => l.UserId == userId && l.RuleKey == ruleKey && l.AwardedAtUtc >= utcDayStart)
+                .Where(l => l.UserId == userId && l.RuleKey == ruleKey && l.AwardedAtUtc >= localDayStartUtc)
                 .SumAsync(l => (int?)l.Points, ct) ?? 0;
 
             var remaining = rule.DailyCap - todayEarned;
@@ -75,11 +90,13 @@ public sealed class LeaderboardAndPointsService
 
         await EngagementSqlHelper.EnsureUsersExistAsync(db, _directory, new[] { userId }, ct);
 
+        var category = string.IsNullOrWhiteSpace(rule.Category) ? "ContentEngagement" : rule.Category;
         var tx = new SqlPointsLedgerTransaction
         {
             Id = Guid.NewGuid(),
             UserId = userId,
             RuleKey = ruleKey,
+            Category = category,
             Points = awardedPoints,
             CourseId = string.IsNullOrWhiteSpace(courseId) ? null : courseId.Trim(),
             ExamSeriesId = string.IsNullOrWhiteSpace(examSeriesId) ? null : examSeriesId.Trim(),
@@ -98,13 +115,34 @@ public sealed class LeaderboardAndPointsService
         }
         catch (DbUpdateException)
         {
-            // Unique dedupe conflict on concurrent retry -> idempotent 0
             return 0;
         }
 
-        var profile = await db.StudentStudyProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == userId, ct);
-        int streak = profile?.CurrentStreak ?? 0;
-        int achievementsCount = CountAchievements(profile?.MilestonesUnlockedJson);
+        var profile = await db.StudentStudyProfiles.FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        if (profile == null)
+        {
+            profile = new SqlStudentStudyProfile
+            {
+                UserId = userId,
+                TimeZoneId = EngagementSqlHelper.ResolveTimeZone(effectiveTz).Id,
+                UpdatedAtUtc = now
+            };
+            db.StudentStudyProfiles.Add(profile);
+        }
+
+        if (string.Equals(category, "TestPerformance", StringComparison.OrdinalIgnoreCase))
+            profile.TestPerformancePoints += awardedPoints;
+        else if (string.Equals(category, "BonusStreak", StringComparison.OrdinalIgnoreCase))
+            profile.BonusPoints += awardedPoints;
+        else
+            profile.ContentEngagementPoints += awardedPoints;
+
+        profile.TotalPoints = profile.ContentEngagementPoints + profile.TestPerformancePoints + profile.BonusPoints;
+        profile.UpdatedAtUtc = now;
+
+        int streak = profile.CurrentStreak;
+        int badgeCount = await db.StudentBadges.CountAsync(b => b.UserId == userId, ct);
+        int achievementsCount = Math.Max(badgeCount, CountAchievements(profile.MilestonesUnlockedJson));
 
         var scopes = new List<(string ScopeType, string ScopeId)> { ("Global", "GLOBAL") };
         if (!string.IsNullOrWhiteSpace(tx.CourseId)) scopes.Add(("Course", tx.CourseId));
@@ -117,11 +155,26 @@ public sealed class LeaderboardAndPointsService
             ("Overall", "ALL")
         };
 
+        int contentDelta = string.Equals(category, "ContentEngagement", StringComparison.OrdinalIgnoreCase) ? awardedPoints : 0;
+        int testDelta = string.Equals(category, "TestPerformance", StringComparison.OrdinalIgnoreCase) ? awardedPoints : 0;
+
         foreach (var (scopeType, scopeId) in scopes)
         {
             foreach (var (periodType, periodKey) in periods)
             {
-                await UpsertSnapshotDeltaAsync(db, userId, periodType, periodKey, scopeType, scopeId, awardedPoints, streak, achievementsCount, ct);
+                await UpsertSnapshotDeltaAsync(
+                    db,
+                    userId,
+                    periodType,
+                    periodKey,
+                    scopeType,
+                    scopeId,
+                    awardedPoints,
+                    contentDelta,
+                    testDelta,
+                    streak,
+                    achievementsCount,
+                    ct);
                 await _redis.IncrementSortedSetScoreAsync(
                     $"lb:{periodType}:{periodKey}:{scopeType}:{scopeId}",
                     userId,
@@ -131,6 +184,17 @@ public sealed class LeaderboardAndPointsService
         }
 
         await db.SaveChangesAsync(ct);
+
+        if (_gamification != null)
+        {
+            await _gamification.EvaluateBadgesAndLevelAsync(
+                userId,
+                latestAccuracyPct,
+                evaluateDemotionFromPointDrop: false,
+                referenceId: referenceId,
+                ct);
+        }
+
         return awardedPoints;
     }
 
@@ -149,7 +213,8 @@ public sealed class LeaderboardAndPointsService
         foreach (var r in rows)
         {
             r.CurrentStreak = currentStreak;
-            r.AchievementsCount = achievementsCount;
+            if (achievementsCount > r.AchievementsCount)
+                r.AchievementsCount = achievementsCount;
             r.UpdatedAtUtc = DateTime.UtcNow;
         }
         await db.SaveChangesAsync(ct);
@@ -172,7 +237,15 @@ public sealed class LeaderboardAndPointsService
         var normalizedScope = NormalizeScope(scope);
         var resolvedScopeId = normalizedScope == "Global" ? "GLOBAL" : (scopeId?.Trim() ?? "GLOBAL");
 
-        var (_, _, _, curWeek, curMonth) = EngagementSqlHelper.GetCalendarKeys(DateTime.UtcNow, "UTC");
+        await using var db = await _dbFactory.CreateDbContextAsync(ct);
+        var myTz = !string.IsNullOrWhiteSpace(currentUserId)
+            ? await db.StudentStudyProfiles.AsNoTracking()
+                .Where(p => p.UserId == currentUserId)
+                .Select(p => p.TimeZoneId)
+                .FirstOrDefaultAsync(ct)
+            : "UTC";
+
+        var (_, _, _, curWeek, curMonth) = EngagementSqlHelper.GetCalendarKeys(DateTime.UtcNow, myTz);
         var periodKey = !string.IsNullOrWhiteSpace(periodKeyOverride)
             ? periodKeyOverride.Trim()
             : normalizedPeriod switch
@@ -181,8 +254,6 @@ public sealed class LeaderboardAndPointsService
                 "Monthly" => curMonth,
                 _ => "ALL"
             };
-
-        await using var db = await _dbFactory.CreateDbContextAsync(ct);
 
         var baseQuery = db.LeaderboardSnapshots
             .AsNoTracking()
@@ -216,7 +287,7 @@ public sealed class LeaderboardAndPointsService
             myRank = await baseQuery.CountAsync(s => s.TotalPoints > myRow.TotalPoints, ct) + 1;
         }
 
-        var userIds = pageRows.Select(r => r.UserId).Append(currentUserId).Distinct();
+        var userIds = pageRows.Select(r => r.UserId).Append(currentUserId).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct();
         var users = await _directory.GetUsersByIdsAsync(userIds, ct);
 
         int startRank = (page - 1) * pageSize + 1;
@@ -263,8 +334,9 @@ public sealed class LeaderboardAndPointsService
 
     public async Task<object> GetMyPointsSummaryAsync(string userId, CancellationToken ct = default)
     {
-        var (_, _, _, weekKey, monthKey) = EngagementSqlHelper.GetCalendarKeys(DateTime.UtcNow, "UTC");
         await using var db = await _dbFactory.CreateDbContextAsync(ct);
+        var profile = await db.StudentStudyProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == userId, ct);
+        var (_, _, _, weekKey, monthKey) = EngagementSqlHelper.GetCalendarKeys(DateTime.UtcNow, profile?.TimeZoneId ?? "UTC");
 
         var mySnaps = await db.LeaderboardSnapshots
             .AsNoTracking()
@@ -294,6 +366,7 @@ public sealed class LeaderboardAndPointsService
             {
                 t.Id,
                 t.RuleKey,
+                t.Category,
                 t.Points,
                 t.CourseId,
                 t.ExamSeriesId,
@@ -310,6 +383,12 @@ public sealed class LeaderboardAndPointsService
             weeklyPoints = weeklyPts,
             monthlyPoints = monthlyPts,
             overallPoints = overallPts,
+            contentEngagementPoints = profile?.ContentEngagementPoints ?? 0,
+            testPerformancePoints = profile?.TestPerformancePoints ?? 0,
+            bonusPoints = profile?.BonusPoints ?? 0,
+            totalPoints = profile?.TotalPoints ?? overallPts,
+            currentLevelKey = profile?.CurrentLevelKey ?? "BEGINNER",
+            currentLevelName = profile?.CurrentLevelName ?? "Beginner",
             weeklyRank,
             overallRank,
             recentTransactions = transactions
@@ -349,6 +428,8 @@ public sealed class LeaderboardAndPointsService
         string scopeType,
         string scopeId,
         int pointsDelta,
+        int contentDelta,
+        int testDelta,
         int currentStreak,
         int achievementsCount,
         CancellationToken ct)
@@ -371,6 +452,8 @@ public sealed class LeaderboardAndPointsService
                 ScopeId = scopeId,
                 UserId = userId,
                 TotalPoints = pointsDelta,
+                ContentPoints = contentDelta,
+                TestPoints = testDelta,
                 CurrentStreak = currentStreak,
                 AchievementsCount = achievementsCount,
                 UpdatedAtUtc = DateTime.UtcNow
@@ -379,7 +462,9 @@ public sealed class LeaderboardAndPointsService
         else
         {
             snap.TotalPoints += pointsDelta;
-            snap.CurrentStreak = Math.Max(snap.CurrentStreak, currentStreak);
+            snap.ContentPoints += contentDelta;
+            snap.TestPoints += testDelta;
+            snap.CurrentStreak = currentStreak;
             snap.AchievementsCount = Math.Max(snap.AchievementsCount, achievementsCount);
             snap.UpdatedAtUtc = DateTime.UtcNow;
         }

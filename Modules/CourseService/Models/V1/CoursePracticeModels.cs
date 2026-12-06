@@ -22,6 +22,8 @@ public class CoursePracticeTestSession
     public string? DifficultyId { get; set; }
 
     public string Status { get; set; } = "InProgress"; // InProgress | Completed
+    public string DefaultLanguage { get; set; } = "en";
+    public Dictionary<string, string> QuestionLanguagePreferences { get; set; } = new();
     public int TotalQuestions { get; set; }
     public int CorrectCount { get; set; }
     public int Score { get; set; }
@@ -40,6 +42,10 @@ public class CoursePracticeQuestionItem
     public string QuestionId { get; set; } = string.Empty;
     public int QuestionNo { get; set; }
     public string QuestionText { get; set; } = string.Empty;
+    public string? QuestionTextHi { get; set; }
+    public string? Instructions { get; set; }
+    public string? InstructionsHi { get; set; }
+    public List<string> AvailableLanguages { get; set; } = new() { "en" };
     public string Type { get; set; } = "MCQ";
     public List<CoursePracticeOptionItem> Options { get; set; } = new();
     public string? CodeSnippet { get; set; }
@@ -49,6 +55,10 @@ public class CoursePracticeQuestionItem
     public string? CorrectAnswer { get; set; }
     public List<string> CorrectOptions { get; set; } = new();
     public string? Explanation { get; set; }
+    public string? ExplanationHi { get; set; }
+    public double Marks { get; set; } = 1.0;
+    public double NegativeMarks { get; set; } = 0.0;
+    public double EarnedMarks { get; set; } = 0.0;
 
     // Student submitted state
     public string? SelectedOption { get; set; }
@@ -62,6 +72,7 @@ public class CoursePracticeOptionItem
     public string Id { get; set; } = string.Empty;
     public int OptionNo { get; set; }
     public string Text { get; set; } = string.Empty;
+    public string? TextHi { get; set; }
 }
 
 public class StartCoursePracticeRequest
@@ -70,6 +81,7 @@ public class StartCoursePracticeRequest
     public string? TopicId { get; set; }
     public string? DifficultyId { get; set; }
     public int QuestionCount { get; set; } = 10;
+    public string? Language { get; set; }
 }
 
 public class SubmitCoursePracticeAnswerItem

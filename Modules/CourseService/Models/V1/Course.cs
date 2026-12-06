@@ -60,6 +60,7 @@ namespace CourseService.Models.V1
         public int OrderIndex { get; set; }
         
         public List<CurriculumItem> Items { get; set; } = new();
+        public List<CourseChapter> Chapters { get; set; } = new();
     }
 
     public class CurriculumItem
@@ -75,6 +76,9 @@ namespace CourseService.Models.V1
         public int OrderIndex { get; set; }
         public bool IsFreePreview { get; set; } = false;
         public int DurationSeconds { get; set; } = 0;
+        public string? ChapterId { get; set; }
+        public string? AssessmentId { get; set; }
+        public string? Description { get; set; }
     }
 
     // ==========================================
@@ -101,7 +105,11 @@ namespace CourseService.Models.V1
         Video,
         Document,
         Quiz,
-        Assignment
+        Assignment,
+        PracticeTest,
+        UnitTest,
+        Test,
+        StudyNotes
     }
 
     // ==========================================
@@ -122,6 +130,9 @@ namespace CourseService.Models.V1
 
         [Range(0, 1000000, ErrorMessage = "Discount Price cannot be negative.")]
         public decimal DiscountCoursePrice { get; set; } = 0;
+
+        public List<string>? AssignedTeacherIds { get; set; }
+        public List<CourseTeacherPermissionInput>? TeacherAssignments { get; set; }
     }
 
     public class CreateSectionRequest
@@ -134,6 +145,9 @@ namespace CourseService.Models.V1
         [Required] public string Title { get; set; } = string.Empty;
         [Required] public CurriculumType Type { get; set; }
         public string ContentUrl { get; set; } = string.Empty;
+        public string? ChapterId { get; set; }
+        public string? AssessmentId { get; set; }
+        public string? Description { get; set; }
         public bool IsFreePreview { get; set; } = false;
         public int DurationSeconds { get; set; } = 0;
     }

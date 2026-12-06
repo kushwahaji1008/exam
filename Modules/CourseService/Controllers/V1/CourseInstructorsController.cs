@@ -1,3 +1,4 @@
+using CourseService.Security;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using CourseService.Services;
@@ -27,17 +28,35 @@ namespace CourseService.Controllers.V1
         }
 
         [HttpPost]
-        public async Task<IActionResult> AddInstructor(string courseId, [FromBody] AssignInstructorRequest request)
+        public async Task<IActionResult> AddInstructor(string courseId, [FromBody] AssignInstructorRequest request, CancellationToken ct)
         {
-            var success = await _courseService.AddInstructorAsync(courseId, request.InstructorId);
-            return success ? Ok(new { message = "Instructor assigned successfully" }) : BadRequest();
+            var actorId = CourseAuthorizationHelper.GetUserId(User) ?? "SYSTEM";
+            var actorRole = CourseAuthorizationHelper.GetUserRole(User);
+            var (ok, statusCode, message, _) = await _courseService.AssignOrUpdateCourseTeacherAsync(
+                courseId,
+                new AssignCourseTeacherRequest
+                {
+                    TeacherUserId = request.InstructorId,
+                    CanManageSections = true,
+                    CanManageChapters = true,
+                    CanManageContent = true,
+                    CanManageAssessments = true,
+                    CanEditSettings = false
+                },
+                actorId,
+                actorRole,
+                ct);
+            return ok ? Ok(new { message }) : StatusCode(statusCode, new { message });
         }
 
         [HttpDelete("{instructorId}")]
-        public async Task<IActionResult> RemoveInstructor(string courseId, string instructorId)
+        public async Task<IActionResult> RemoveInstructor(string courseId, string instructorId, CancellationToken ct)
         {
-            var success = await _courseService.RemoveInstructorAsync(courseId, instructorId);
-            return success ? Ok(new { message = "Instructor removed successfully" }) : NotFound();
+            var actorId = CourseAuthorizationHelper.GetUserId(User) ?? "SYSTEM";
+            var actorRole = CourseAuthorizationHelper.GetUserRole(User);
+            var (ok, statusCode, message) = await _courseService.RemoveCourseTeacherAsync(
+                courseId, instructorId, actorId, actorRole, null, ct);
+            return ok ? Ok(new { message }) : StatusCode(statusCode, new { message });
         }
     }
 }

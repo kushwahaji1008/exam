@@ -94,7 +94,9 @@ public sealed class StudyController : ControllerBase
         if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
 
         var (accepted, duplicate, pts) = await _study.RecordManualOrClientActivityAsync(userId, request, ct);
-        return Ok(new { success = accepted, duplicate, pointsAwarded = pts });
+        if (!accepted)
+            return BadRequest(new { success = false, duplicate = false, pointsAwarded = 0, message = "This activity type is verified server-side only." });
+        return Ok(new { success = true, duplicate, pointsAwarded = pts });
     }
 
     [HttpGet("course-progress/{courseId}")]

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamService.Domain;
 using ExamService.Models;
 using ExamService.Services;
@@ -15,11 +16,16 @@ namespace ExamService.Controllers.V1
     {
         private readonly ExamManagementService _examService;
         private readonly ILogger<ExamsController> _logger;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ExamsController(ExamManagementService examService, ILogger<ExamsController> logger)
+        public ExamsController(
+            ExamManagementService examService,
+            ILogger<ExamsController> logger,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _examService = examService;
             _logger = logger;
+            _scopeAuth = scopeAuth;
         }
 
         private string? GetCurrentUserId() => ExamAuthorizationHelper.GetUserId(User);
@@ -30,7 +36,7 @@ namespace ExamService.Controllers.V1
         {
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
-            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            if (!await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth)) return (null, Forbid());
             return (exam, null);
         }
 
@@ -88,7 +94,7 @@ namespace ExamService.Controllers.V1
                 return Ok(ExamAuthorizationHelper.ToStudentSafeExam(exam));
             }
 
-            if (exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy))
+            if (exam.Status == ExamStatus.Draft && !await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth))
                 return Forbid();
 
             return Ok(exam);
@@ -241,7 +247,7 @@ namespace ExamService.Controllers.V1
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return NotFound();
             if (!IsStaff() && !ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId())) return Forbid();
-            if (IsStaff() && exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+            if (IsStaff() && exam.Status == ExamStatus.Draft && !await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth)) return Forbid();
             return Ok(new { settings = exam.Settings });
         }
 
@@ -263,7 +269,7 @@ namespace ExamService.Controllers.V1
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return NotFound();
             if (!IsStaff() && !ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId())) return Forbid();
-            if (IsStaff() && exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+            if (IsStaff() && exam.Status == ExamStatus.Draft && !await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth)) return Forbid();
 
             return Ok(new
             {
@@ -297,7 +303,7 @@ namespace ExamService.Controllers.V1
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return NotFound();
             if (!IsStaff() && !ExamAuthorizationHelper.CanStudentView(exam, GetCurrentUserId())) return Forbid();
-            if (IsStaff() && exam.Status == ExamStatus.Draft && !ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+            if (IsStaff() && exam.Status == ExamStatus.Draft && !await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth)) return Forbid();
             return Ok(new { instructions = exam.InstructionsHtml ?? string.Empty });
         }
 
@@ -387,20 +393,13 @@ namespace ExamService.Controllers.V1
 
         [HttpPost("{examId}/course")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-        public async Task<IActionResult> LinkExamCourse(string examId, [FromBody] LinkExamCourseRequest request)
+        public Task<IActionResult> LinkExamCourse(string examId, [FromBody] LinkExamCourseRequest request)
         {
-            var (_, authError) = await LoadOwnedExamOrErrorAsync(examId);
-            if (authError != null) return authError;
-
-            var success = await _examService.SetExamCourseAsync(examId, request?.CourseId);
-            if (!success)
+            return Task.FromResult<IActionResult>(StatusCode(StatusCodes.Status410Gone, new
             {
-                var exam = await _examService.GetExamByIdAsync(examId);
-                if (exam != null && !string.IsNullOrWhiteSpace(exam.ExamSeriesId))
-                    return BadRequest(new { message = "Exams belonging to an Exam Series cannot be attached to a Course." });
-                return NotFound(new { message = "Exam not found" });
-            }
-            return Ok(new { message = string.IsNullOrWhiteSpace(request?.CourseId) ? "Exam unlinked from course" : "Exam linked to course" });
+                success = false,
+                message = "Course-to-exam linking has been removed. Add Practice Tests and Unit Tests directly inside Course Chapters instead."
+            }));
         }
 
         public sealed record LinkExamCourseRequest(string? CourseId);
@@ -409,7 +408,7 @@ namespace ExamService.Controllers.V1
         // EXAM-ONLY SECTION CSV & RANDOM AUTO-GENERATION
         // ==========================================
 
-        private const long MaxExamCsvBytes = 10 * 1024 * 1024; // 10 MB
+        private const long MaxExamCsvBytes = 25 * 1024 * 1024; // 25 MB
 
         [HttpGet("import-questions-template")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
@@ -441,7 +440,7 @@ namespace ExamService.Controllers.V1
                 return BadRequest(new { message = "Please upload a non-empty CSV file." });
 
             if (file.Length > MaxExamCsvBytes)
-                return BadRequest(new { message = "CSV file exceeds the 10 MB upload limit." });
+                return BadRequest(new { message = "CSV file exceeds the 25 MB upload limit." });
 
             if (!string.Equals(Path.GetExtension(file.FileName), ".csv", StringComparison.OrdinalIgnoreCase))
                 return BadRequest(new { message = "Only .csv files are supported." });

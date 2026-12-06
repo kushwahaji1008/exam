@@ -140,8 +140,8 @@ namespace ExamService.Services
             double defaultMpq = request.DefaultMarksPerQuestion > 0 ? request.DefaultMarksPerQuestion : 1.0;
             var normalizedSections = NormalizeSections(request.Sections, defaultMpq);
             var cleanSeriesId = request.ExamSeriesId?.Trim() ?? string.Empty;
-            // Enforce isolation: an exam created inside an Exam Series never appears inside Courses.
-            var cleanCourseId = string.IsNullOrWhiteSpace(cleanSeriesId) ? (request.CourseId ?? string.Empty) : string.Empty;
+            // Course-to-exam linking has been removed; new exams are never bound to Courses.
+            const string cleanCourseId = "";
 
             if (!string.IsNullOrWhiteSpace(cleanSeriesId))
             {
@@ -243,10 +243,21 @@ namespace ExamService.Services
 
             if (role == "Teacher")
             {
-                filter = builder.Or(
-                    builder.Eq(e => e.CreatedBy, userId),
-                    builder.Ne(e => e.Status, ExamStatus.Draft)
-                );
+                var managedSeriesIds = string.IsNullOrWhiteSpace(userId)
+                    ? new List<string>()
+                    : await _mongoDb.ExamSeries
+                        .Find(s => s.CreatedBy == userId || s.AssignedTeacherIds.Contains(userId))
+                        .Project(s => s.SeriesId)
+                        .ToListAsync();
+
+                filter = managedSeriesIds.Count > 0
+                    ? builder.Or(
+                        builder.Eq(e => e.CreatedBy, userId),
+                        builder.In(e => e.ExamSeriesId, managedSeriesIds),
+                        builder.Ne(e => e.Status, ExamStatus.Draft))
+                    : builder.Or(
+                        builder.Eq(e => e.CreatedBy, userId),
+                        builder.Ne(e => e.Status, ExamStatus.Draft));
                 return await _mongoDb.Exams.Find(filter).SortByDescending(e => e.CreatedAt).ToListAsync();
             }
 
@@ -359,8 +370,9 @@ namespace ExamService.Services
 
             updatedExam.Id = existing.Id;
             updatedExam.ExamId = existing.ExamId;
+            // Preserve legacy historical CourseId read-only if it already existed, but never create/change course links.
             updatedExam.CourseId = string.IsNullOrWhiteSpace(existing.ExamSeriesId)
-                ? (updatedExam.CourseId ?? string.Empty)
+                ? (existing.CourseId ?? string.Empty)
                 : string.Empty;
             updatedExam.ExamSeriesId = existing.ExamSeriesId ?? string.Empty;
             updatedExam.Title = string.IsNullOrWhiteSpace(updatedExam.Title) ? existing.Title : updatedExam.Title.Trim();
@@ -534,7 +546,7 @@ namespace ExamService.Services
             var exam = new Exam
             {
                 ExamId = await GenerateUniqueExamIdAsync(),
-                CourseId = string.IsNullOrWhiteSpace(cleanSeriesId) ? (request.CourseId ?? string.Empty) : string.Empty,
+                CourseId = string.Empty,
                 ExamSeriesId = cleanSeriesId,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
@@ -609,7 +621,7 @@ namespace ExamService.Services
                             updates.Add(Builders<Exam>.Update.Set(e => e.ThumbnailUrl, (v.GetString() ?? string.Empty).Trim()));
                             break;
                         case "courseid" when v.ValueKind == JsonValueKind.String:
-                            updates.Add(Builders<Exam>.Update.Set(e => e.CourseId, v.GetString() ?? string.Empty));
+                            // Deprecated: course-to-exam linking has been removed; keep historical value immutable.
                             break;
                         case "durationminutes" when v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var dur) && dur > 0:
                             updates.Add(Builders<Exam>.Update.Set(e => e.DurationMinutes, dur));

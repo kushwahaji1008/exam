@@ -120,6 +120,11 @@ namespace ExamAttemptService.Services
             DateTime expiresAt = AttemptDomainRules.ComputeEffectiveDeadlineUtc(
                 utcNow, baseDuration, 0, 0, exam?.ScheduledEndTime, graceMinutes);
 
+            var defaultLanguage = _examProvider != null
+                ? ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(
+                    await _examProvider.GetStudentPreferredLanguageAsync(studentId))
+                : "en";
+
             var attempt = new ExamAttempt
             {
                 ExamId = canonicalExamId,
@@ -132,6 +137,8 @@ namespace ExamAttemptService.Services
                 GracePeriodMinutes = graceMinutes,
                 AutoSubmitOnExpiry = exam?.EnableAutoSubmit ?? true,
                 AllowedQuestionIds = frozenQuestionIds,
+                DefaultLanguage = defaultLanguage,
+                QuestionLanguagePreferences = new Dictionary<string, string>(),
                 Status = AttemptStatus.InProgress
             };
 
@@ -527,9 +534,78 @@ namespace ExamAttemptService.Services
                 return (true, new List<AttemptQuestionDto>());
 
             var questions = await _examProvider.GetSanitizedQuestionsForExamAsync(attempt.ExamId, questionOrder);
+            var defaultLang = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(attempt.DefaultLanguage);
+            var langPrefs = attempt.QuestionLanguagePreferences ?? new Dictionary<string, string>();
+            foreach (var q in questions)
+            {
+                var desiredLang = langPrefs.TryGetValue(q.Id, out var qLang)
+                    ? ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(qLang, defaultLang)
+                    : defaultLang;
+                ApplyQuestionLanguageState(q, desiredLang);
+            }
+
             var byId = questions.ToDictionary(q => q.Id, StringComparer.Ordinal);
             var ordered = questionOrder.Where(byId.ContainsKey).Select(id => byId[id]).ToList();
             return (true, ordered);
+        }
+
+        private static void ApplyQuestionLanguageState(AttemptQuestionDto q, string desiredLang)
+        {
+            var avail = q.AvailableLanguages ?? new List<string> { "en" };
+            var hasHindi = avail.Contains("hi", StringComparer.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(q.QuestionTextHi);
+            var hasEnglish = avail.Contains("en", StringComparer.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(q.QuestionText);
+
+            if (desiredLang == "hi")
+            {
+                q.ActiveLanguage = hasHindi ? "hi" : "en";
+                q.TranslationUnavailable = !hasHindi;
+            }
+            else
+            {
+                q.ActiveLanguage = hasEnglish ? "en" : (hasHindi ? "hi" : "en");
+                q.TranslationUnavailable = !hasEnglish && hasHindi;
+            }
+        }
+
+        public async Task<(bool Success, string NormalizedLanguage)> SetQuestionLanguagePreferenceAsync(
+            string attemptId,
+            string questionId,
+            string language)
+        {
+            var attempt = await GetAttemptMetadataOnlyAsync(attemptId);
+            if (attempt == null)
+                return (false, "en");
+            if (AttemptDomainRules.IsTerminalStatus(attempt.Status))
+                return (false, ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(attempt.DefaultLanguage));
+
+            var normalized = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(language, attempt.DefaultLanguage);
+            UpdateResult result;
+            if (!questionId.Contains('.') && !questionId.Contains('$'))
+            {
+                var atomicUpdate = Builders<ExamAttempt>.Update.Set($"QuestionLanguagePreferences.{questionId}", normalized);
+                result = await _mongoDb.ExamAttempts.UpdateOneAsync(a => a.Id == attemptId, atomicUpdate);
+            }
+            else
+            {
+                attempt.QuestionLanguagePreferences ??= new Dictionary<string, string>();
+                attempt.QuestionLanguagePreferences[questionId] = normalized;
+                result = await _mongoDb.ExamAttempts.UpdateOneAsync(
+                    a => a.Id == attemptId,
+                    Builders<ExamAttempt>.Update.Set(a => a.QuestionLanguagePreferences, attempt.QuestionLanguagePreferences));
+            }
+            return (result.MatchedCount > 0, normalized);
+        }
+
+        public async Task<(bool Success, string NormalizedLanguage)> SetDefaultLanguageAsync(string attemptId, string language)
+        {
+            var attempt = await GetAttemptMetadataOnlyAsync(attemptId);
+            if (attempt == null || AttemptDomainRules.IsTerminalStatus(attempt.Status))
+                return (false, "en");
+            var normalized = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(language);
+            var res = await _mongoDb.ExamAttempts.UpdateOneAsync(
+                a => a.Id == attemptId,
+                Builders<ExamAttempt>.Update.Set(a => a.DefaultLanguage, normalized));
+            return (res.MatchedCount > 0, normalized);
         }
 
         public async Task<AttemptQuestionDto?> GetAttemptQuestionAsync(string attemptId, string questionId)
@@ -1321,7 +1397,9 @@ namespace ExamAttemptService.Services
                 Result = attempt.Result,
                 TotalQuestions = attempt.AllowedQuestionIds.Count > 0 ? attempt.AllowedQuestionIds.Count : attempt.Answers.Count,
                 FlaggedQuestions = attempt.QuestionFlags.Count(f => f.Value),
-                AnsweredQuestions = answered
+                AnsweredQuestions = answered,
+                DefaultLanguage = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(attempt.DefaultLanguage),
+                QuestionLanguagePreferences = attempt.QuestionLanguagePreferences ?? new Dictionary<string, string>()
             };
         }
 

@@ -17,16 +17,20 @@ namespace QuestionBankService.Models
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = Guid.NewGuid().ToString();
 
-        // Core Content
-        [Required]
+        // Core Content (Primary / English + Bilingual Translations)
         public string QuestionText { get; set; } = string.Empty;
+        public string? QuestionTextHi { get; set; }
+        public string? Instructions { get; set; }
+        public string? InstructionsHi { get; set; }
         public QuestionType Type { get; set; } = QuestionType.MCQ;
         public List<QuestionOption> Options { get; set; } = new();
+        public Dictionary<string, QuestionTranslationContent> Translations { get; set; } = new();
 
         // Practice-only reference answer (used for Course Practice Tests; formal Exams always use external Answer Key)
         public string? CorrectAnswer { get; set; }
         public List<string> CorrectOptions { get; set; } = new();
         public string? Explanation { get; set; }
+        public string? ExplanationHi { get; set; }
 
         // Media & Formatting
         public string? ImageUrl { get; set; }
@@ -47,15 +51,18 @@ namespace QuestionBankService.Models
         public string? ContentHash { get; set; }
         public List<string> Tags { get; set; } = new();
 
-        // Specialized Question-Type Payloads
+        // Specialized Question-Type Payloads (English + Hindi)
         public List<MatchPair> MatchPairs { get; set; } = new();
         public string? AssertionText { get; set; }
+        public string? AssertionTextHi { get; set; }
         public string? ReasonText { get; set; }
+        public string? ReasonTextHi { get; set; }
         public double? NumericalAnswer { get; set; }
         public double? NumericalTolerance { get; set; }
         public string? NumericalUnit { get; set; }
         public string? PassageId { get; set; }
         public string? PassageText { get; set; }
+        public string? PassageTextHi { get; set; }
 
         // Lifecycle, Review & Versioning
         public QuestionStatus Status { get; set; } = QuestionStatus.Draft;
@@ -63,7 +70,7 @@ namespace QuestionBankService.Models
         public string? ParentQuestionId { get; set; } // Used if this is a duplicated question
         public List<ReviewLog> ReviewHistory { get; set; } = new();
 
-        // Audit & Scope
+        // Audit & Scope (including Soft Deletion archival)
         public bool IsExamExclusive { get; set; } = false;
         public string? ExclusiveExamId { get; set; }
         public string CreatedBy { get; set; } = string.Empty;
@@ -71,6 +78,20 @@ namespace QuestionBankService.Models
         public string? UpdatedBy { get; set; }
         public DateTime? UpdatedAt { get; set; }
         public bool IsActive { get; set; } = true;
+        public bool IsDeleted { get; set; } = false;
+        public DateTime? DeletedAt { get; set; }
+        public string? DeletedBy { get; set; }
+    }
+
+    [BsonIgnoreExtraElements]
+    public class QuestionTranslationContent
+    {
+        public string QuestionText { get; set; } = string.Empty;
+        public string? Instructions { get; set; }
+        public string? Explanation { get; set; }
+        public string? PassageText { get; set; }
+        public string? AssertionText { get; set; }
+        public string? ReasonText { get; set; }
     }
 
     [BsonIgnoreExtraElements]
@@ -93,7 +114,9 @@ namespace QuestionBankService.Models
     {
         public string Id { get; set; } = Guid.NewGuid().ToString();
         public string Text { get; set; } = string.Empty;
+        public string? TextHi { get; set; }
         public string? ImageUrl { get; set; }
+        public Dictionary<string, string> Translations { get; set; } = new();
     }
 
     public class MatchPair
@@ -101,6 +124,8 @@ namespace QuestionBankService.Models
         public string Id { get; set; } = Guid.NewGuid().ToString();
         public string LeftText { get; set; } = string.Empty;
         public string RightText { get; set; } = string.Empty;
+        public string? LeftTextHi { get; set; }
+        public string? RightTextHi { get; set; }
     }
 
     [BsonIgnoreExtraElements]
@@ -129,6 +154,9 @@ namespace QuestionBankService.Models
         public string? ExclusiveExamId { get; set; }
         public string CreatedBy { get; set; } = string.Empty;
         public bool IsActive { get; set; } = true;
+        public bool IsDeleted { get; set; } = false;
+        public string? QuestionTextHi { get; set; }
+        public List<string> AvailableLanguages { get; set; } = new() { "en" };
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }
 
@@ -139,16 +167,22 @@ namespace QuestionBankService.Models
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = string.Empty;
         public string QuestionText { get; set; } = string.Empty;
+        public string? QuestionTextHi { get; set; }
+        public string? Instructions { get; set; }
+        public string? InstructionsHi { get; set; }
         public QuestionType Type { get; set; }
         public List<QuestionOption> Options { get; set; } = new();
         public List<MatchPair> MatchPairs { get; set; } = new();
         public string? AssertionText { get; set; }
+        public string? AssertionTextHi { get; set; }
         public string? ReasonText { get; set; }
+        public string? ReasonTextHi { get; set; }
         public double? NumericalAnswer { get; set; }
         public double? NumericalTolerance { get; set; }
         public string? NumericalUnit { get; set; }
         public string? PassageId { get; set; }
         public string? PassageText { get; set; }
+        public string? PassageTextHi { get; set; }
         public string? CodeSnippet { get; set; }
         public string? ImageUrl { get; set; }
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -276,12 +310,18 @@ namespace QuestionBankService.Models
 
     #region 3. Request DTOs
 
-    public class CreateQuestionRequest
+    public class CreateQuestionRequest : IValidatableObject
     {
-        [Required]
         public string QuestionText { get; set; } = string.Empty;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? QuestionTextHi { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Instructions { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? InstructionsHi { get; set; }
         public QuestionType Type { get; set; } = QuestionType.MCQ;
         public List<QuestionOption> Options { get; set; } = new();
+        public Dictionary<string, QuestionTranslationContent>? Translations { get; set; }
 
         public string DifficultyId { get; set; } = string.Empty;
         public string? CategoryId { get; set; }
@@ -308,11 +348,17 @@ namespace QuestionBankService.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Explanation { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ExplanationHi { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<MatchPair>? MatchPairs { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? AssertionText { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? AssertionTextHi { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? ReasonText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ReasonTextHi { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public double? NumericalAnswer { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -323,12 +369,25 @@ namespace QuestionBankService.Models
         public string? PassageId { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? PassageText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PassageTextHi { get; set; }
+
+        public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        {
+            var hasHi = Translations != null && Translations.TryGetValue("hi", out var hi) && !string.IsNullOrWhiteSpace(hi.QuestionText);
+            var hasEn = Translations != null && Translations.TryGetValue("en", out var en) && !string.IsNullOrWhiteSpace(en.QuestionText);
+            if (string.IsNullOrWhiteSpace(QuestionText) && string.IsNullOrWhiteSpace(QuestionTextHi) && !hasHi && !hasEn)
+            {
+                yield return new ValidationResult("At least QuestionText (English) or QuestionTextHi (Hindi) is required.", new[] { nameof(QuestionText) });
+            }
+        }
     }
 
     public class OptionRequest
     {
         [Required]
         public string Text { get; set; } = string.Empty;
+        public string? TextHi { get; set; }
         public string? ImageUrl { get; set; }
     }
 
@@ -354,8 +413,16 @@ namespace QuestionBankService.Models
     {
         public string Id { get; set; } = string.Empty;
         public string QuestionText { get; set; } = string.Empty;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? QuestionTextHi { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Instructions { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? InstructionsHi { get; set; }
         public QuestionType Type { get; set; }
         public List<QuestionOption> Options { get; set; } = new();
+        public Dictionary<string, QuestionTranslationContent> Translations { get; set; } = new();
+        public List<string> AvailableLanguages { get; set; } = new() { "en" };
 
         public string DifficultyId { get; set; } = string.Empty;
         public string? CategoryId { get; set; }
@@ -382,11 +449,17 @@ namespace QuestionBankService.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Explanation { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ExplanationHi { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<MatchPair>? MatchPairs { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? AssertionText { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? AssertionTextHi { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? ReasonText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ReasonTextHi { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public double? NumericalAnswer { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -397,11 +470,14 @@ namespace QuestionBankService.Models
         public string? PassageId { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? PassageText { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PassageTextHi { get; set; }
 
         public QuestionStatus Status { get; set; }
         public int Version { get; set; }
         public bool IsExamExclusive { get; set; }
         public string? ExclusiveExamId { get; set; }
+        public bool IsDeleted { get; set; }
         public DateTime CreatedAt { get; set; }
     }
 
@@ -410,17 +486,55 @@ namespace QuestionBankService.Models
         public int RowNumber { get; set; }
         public string QuestionPreview { get; set; } = string.Empty;
         public string Error { get; set; } = string.Empty;
+        public string? Field { get; set; }
+        public string Severity { get; set; } = "Error"; // Error | Warning
     }
 
     public class BulkQuestionImportResult
     {
         public string Message { get; set; } = string.Empty;
         public bool DryRun { get; set; }
+        public string? JobId { get; set; }
         public int TotalRows { get; set; }
         public int ImportedCount { get; set; }
         public int FailedCount { get; set; }
+        public int DuplicateCount { get; set; }
+        public int MissingTranslationCount { get; set; }
         public List<CsvImportErrorDto> Errors { get; set; } = new();
+        public List<CsvImportErrorDto> Warnings { get; set; } = new();
+        public string? ErrorReportCsv { get; set; }
         public List<QuestionDto> Questions { get; set; } = new();
+    }
+
+    public class AdminQuestionDeletePreviewRequest
+    {
+        public string? QuestionId { get; set; }
+        public string? CategoryId { get; set; }
+        public string? SubjectId { get; set; }
+        public string? TopicId { get; set; }
+        public string? SubtopicId { get; set; }
+        public List<string>? QuestionIds { get; set; }
+    }
+
+    public class AdminQuestionDeleteExecuteRequest : AdminQuestionDeletePreviewRequest
+    {
+        public bool ConfirmDeletion { get; set; }
+        public string? ConfirmationText { get; set; }
+        public string? Reason { get; set; }
+    }
+
+    public class AdminQuestionDeleteResult
+    {
+        public string ScopeDescription { get; set; } = string.Empty;
+        public string? CategoryName { get; set; }
+        public string? SubjectName { get; set; }
+        public string? TopicName { get; set; }
+        public string? SubtopicName { get; set; }
+        public int TotalAffected { get; set; }
+        public int SoftArchivedCount { get; set; }
+        public int PreservedHistoricalCount { get; set; }
+        public List<string> SampleQuestionIds { get; set; } = new();
+        public string Message { get; set; } = string.Empty;
     }
 
     public class ExamCsvSectionQuestions

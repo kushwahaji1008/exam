@@ -748,6 +748,34 @@ public sealed class PresenceAndMonitoringService
         if (stalePres.Count > 0 || staleStudy.Count > 0)
             await db.SaveChangesAsync(ct);
 
-        return stalePres.Count + staleStudy.Count;
+        // Background streak hygiene: reset obviously broken streaks older than 2 full UTC days
+        // without touching longest streaks, historical daily summaries, or badges.
+        var safeBrokenCutoff = DateTime.UtcNow.AddDays(-2).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var brokenProfiles = await db.StudentStudyProfiles
+            .Where(p => p.CurrentStreak > 0 &&
+                        p.LastQualifiedLocalDate != null &&
+                        string.Compare(p.LastQualifiedLocalDate, safeBrokenCutoff) < 0)
+            .Take(200)
+            .ToListAsync(ct);
+        if (brokenProfiles.Count > 0)
+        {
+            foreach (var p in brokenProfiles)
+            {
+                p.CurrentStreak = 0;
+                p.UpdatedAtUtc = now;
+            }
+            var brokenIds = brokenProfiles.Select(p => p.UserId).ToList();
+            var snaps = await db.LeaderboardSnapshots
+                .Where(s => brokenIds.Contains(s.UserId) && s.CurrentStreak > 0)
+                .ToListAsync(ct);
+            foreach (var s in snaps)
+            {
+                s.CurrentStreak = 0;
+                s.UpdatedAtUtc = now;
+            }
+            await db.SaveChangesAsync(ct);
+        }
+
+        return stalePres.Count + staleStudy.Count + brokenProfiles.Count;
     }
 }

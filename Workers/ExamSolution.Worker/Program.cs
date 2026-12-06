@@ -1,12 +1,17 @@
 using ExamPlatform.BuildingBlocks.Observability;
 using ExamPlatform.HostComposition;
-using ExamSolution.Worker;
-
-var host = WorkerHostFactory.CreateBuilder(args).Build();
-await host.RunAsync();
 
 namespace ExamSolution.Worker
 {
+    public static class WorkerProgram
+    {
+        public static async Task Main(string[] args)
+        {
+            var host = WorkerHostFactory.CreateBuilder(args).Build();
+            await host.RunAsync();
+        }
+    }
+
     public static class WorkerHostFactory
     {
         public static HostApplicationBuilder CreateBuilder(string[]? args = null)

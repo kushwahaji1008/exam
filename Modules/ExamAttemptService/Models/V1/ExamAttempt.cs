@@ -50,6 +50,10 @@ namespace ExamAttemptService.Models
         // Frozen Question Snapshot (closes cross-exam question injection)
         public List<string> AllowedQuestionIds { get; set; } = new();
 
+        // Multilingual Examination Preferences (per-attempt default + per-question overrides)
+        public string DefaultLanguage { get; set; } = "en";
+        public Dictionary<string, string> QuestionLanguagePreferences { get; set; } = new();
+
         // Examination Data
         public List<Answer> Answers { get; set; } = new();
         public Dictionary<string, bool> QuestionFlags { get; set; } = new();
@@ -250,6 +254,11 @@ namespace ExamAttemptService.Models
         public string? QuestionId { get; set; }
     }
 
+    public class SwitchQuestionLanguageRequest
+    {
+        [Required] public string Language { get; set; } = "en";
+    }
+
     public class SyncAttemptRequest
     {
         public List<SyncAnswerItem> Answers { get; set; } = new();
@@ -291,6 +300,8 @@ namespace ExamAttemptService.Models
         public int TotalQuestions { get; set; }
         public int AnsweredQuestions { get; set; }
         public int FlaggedQuestions { get; set; }
+        public string DefaultLanguage { get; set; } = "en";
+        public Dictionary<string, string> QuestionLanguagePreferences { get; set; } = new();
     }
 
     public class NavigationStateDto
@@ -340,8 +351,22 @@ namespace ExamAttemptService.Models
         public string Id { get; set; } = string.Empty;
         public string DisplayQuestionId { get; set; } = string.Empty;
         public string QuestionText { get; set; } = string.Empty;
+        public string? QuestionTextHi { get; set; }
+        public string? Instructions { get; set; }
+        public string? InstructionsHi { get; set; }
+        public string ActiveLanguage { get; set; } = "en";
+        public List<string> AvailableLanguages { get; set; } = new() { "en" };
+        public bool TranslationUnavailable { get; set; }
         public string Type { get; set; } = "MCQ";
         public List<AttemptQuestionOptionDto> Options { get; set; } = new();
+        public List<AttemptMatchPairDto>? MatchPairs { get; set; }
+        public string? AssertionText { get; set; }
+        public string? AssertionTextHi { get; set; }
+        public string? ReasonText { get; set; }
+        public string? ReasonTextHi { get; set; }
+        public string? NumericalUnit { get; set; }
+        public string? PassageText { get; set; }
+        public string? PassageTextHi { get; set; }
         public string? SectionId { get; set; }
         public string? SectionTitle { get; set; }
         public double Marks { get; set; }
@@ -355,7 +380,17 @@ namespace ExamAttemptService.Models
         public string Id { get; set; } = string.Empty;
         public string DisplayId { get; set; } = string.Empty;
         public string Text { get; set; } = string.Empty;
+        public string? TextHi { get; set; }
         public string? ImageUrl { get; set; }
+    }
+
+    public class AttemptMatchPairDto
+    {
+        public string Id { get; set; } = string.Empty;
+        public string LeftText { get; set; } = string.Empty;
+        public string RightText { get; set; } = string.Empty;
+        public string? LeftTextHi { get; set; }
+        public string? RightTextHi { get; set; }
     }
 
     #endregion

@@ -20,13 +20,16 @@ namespace ExamPlatform.HostComposition.Adapters;
 public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPort
 {
     private readonly ExamService.Services.MongoDbService _examDb;
+    private readonly CourseService.Services.MongoDbService _courseDb;
     private readonly IDbContextFactory<PlatformRelationalDbContext> _relationalDbFactory;
 
     public StaffScopeAuthorizationAdapter(
         ExamService.Services.MongoDbService examDb,
+        CourseService.Services.MongoDbService courseDb,
         IDbContextFactory<PlatformRelationalDbContext> relationalDbFactory)
     {
         _examDb = examDb;
+        _courseDb = courseDb;
         _relationalDbFactory = relationalDbFactory;
     }
 
@@ -115,6 +118,177 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
         }
 
         return allowed;
+    }
+
+    public async Task<bool> CanManageCourseAsync(
+        string courseId,
+        string? callerUserId,
+        string? callerRole,
+        string? requiredPermission = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (string.IsNullOrWhiteSpace(callerUserId) || string.IsNullOrWhiteSpace(courseId))
+            return false;
+
+        var course = await _courseDb.Courses
+            .Find(c => c.CourseId == courseId || c.Id == courseId)
+            .Project(c => new { c.CourseId, c.CreatedBy, c.InstructorIds })
+            .FirstOrDefaultAsync(cancellationToken);
+        if (course == null)
+            return false;
+
+        if (string.Equals(course.CreatedBy, callerUserId, StringComparison.Ordinal))
+            return true;
+
+        if (!string.Equals(callerRole, "Teacher", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        await using var db = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+        var assignment = await db.CourseTeacherAssignments
+            .AsNoTracking()
+            .FirstOrDefaultAsync(a => a.CourseId == course.CourseId && a.TeacherUserId == callerUserId && a.IsActive, cancellationToken);
+
+        if (assignment != null)
+        {
+            return (requiredPermission?.ToLowerInvariant()) switch
+            {
+                "sections" => assignment.CanManageSections,
+                "chapters" => assignment.CanManageChapters,
+                "content" => assignment.CanManageContent,
+                "assessments" => assignment.CanManageAssessments,
+                "settings" => assignment.CanEditSettings,
+                _ => assignment.CanManageSections || assignment.CanManageChapters || assignment.CanManageContent || assignment.CanManageAssessments || assignment.CanEditSettings
+            };
+        }
+
+        // Preserve backward compatibility for legacy instructors directly stored on Course.InstructorIds
+        return course.InstructorIds != null && course.InstructorIds.Contains(callerUserId);
+    }
+
+    public async Task<bool> CanManageSeriesAsync(
+        string seriesId,
+        string? callerUserId,
+        string? callerRole,
+        string? requiredPermission = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (string.IsNullOrWhiteSpace(callerUserId) || string.IsNullOrWhiteSpace(seriesId))
+            return false;
+
+        var series = await _examDb.ExamSeries
+            .Find(s => s.SeriesId == seriesId || s.Id == seriesId)
+            .Project(s => new { s.SeriesId, s.CreatedBy, s.AssignedTeacherIds })
+            .FirstOrDefaultAsync(cancellationToken);
+        if (series == null)
+            return false;
+
+        if (string.Equals(series.CreatedBy, callerUserId, StringComparison.Ordinal))
+            return true;
+
+        if (!string.Equals(callerRole, "Teacher", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        await using var db = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+        var assignment = await db.SeriesTeacherAssignments
+            .AsNoTracking()
+            .FirstOrDefaultAsync(a => a.SeriesId == series.SeriesId && a.TeacherUserId == callerUserId && a.IsActive, cancellationToken);
+
+        if (assignment != null)
+        {
+            return (requiredPermission?.ToLowerInvariant()) switch
+            {
+                "exams" => assignment.CanManageExams,
+                "materials" => assignment.CanManageMaterials,
+                "settings" => assignment.CanEditSettings,
+                _ => assignment.CanManageExams || assignment.CanManageMaterials || assignment.CanEditSettings
+            };
+        }
+
+        return series.AssignedTeacherIds != null && series.AssignedTeacherIds.Contains(callerUserId);
+    }
+
+    public async Task<bool> IsTeacherEligibleForAdminAsync(
+        string adminUserId,
+        string? adminRole,
+        string teacherUserId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(teacherUserId))
+            return false;
+
+        await using var db = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+        var teacher = await db.UserDirectory
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.UserId == teacherUserId && u.Role == "Teacher" && !u.IsDeleted && u.IsActive, cancellationToken);
+        if (teacher == null)
+            return false;
+
+        if (string.Equals(adminRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (!string.Equals(adminRole, "Admin", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(adminUserId))
+            return false;
+
+        if (string.Equals(teacher.CreatedByUserId, adminUserId, StringComparison.Ordinal))
+            return true;
+
+        return await db.TeacherAdminConnections
+            .AsNoTracking()
+            .AnyAsync(c => c.AdminUserId == adminUserId && c.TeacherUserId == teacherUserId && c.Status == "Accepted", cancellationToken);
+    }
+
+    public async Task<HashSet<string>> GetEligibleTeacherIdsForAdminAsync(
+        string? callerUserId,
+        string? callerRole,
+        CancellationToken cancellationToken = default)
+    {
+        await using var db = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
+        {
+            var all = await db.UserDirectory
+                .AsNoTracking()
+                .Where(u => u.Role == "Teacher" && !u.IsDeleted && u.IsActive)
+                .Select(u => u.UserId)
+                .ToListAsync(cancellationToken);
+            return all.ToHashSet(StringComparer.Ordinal);
+        }
+
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(callerUserId))
+            return set;
+
+        var created = await db.UserDirectory
+            .AsNoTracking()
+            .Where(u => u.Role == "Teacher" && !u.IsDeleted && u.IsActive && u.CreatedByUserId == callerUserId)
+            .Select(u => u.UserId)
+            .ToListAsync(cancellationToken);
+        foreach (var id in created) set.Add(id);
+
+        var connected = await db.TeacherAdminConnections
+            .AsNoTracking()
+            .Where(c => c.AdminUserId == callerUserId && c.Status == "Accepted")
+            .Select(c => c.TeacherUserId)
+            .ToListAsync(cancellationToken);
+
+        if (connected.Count > 0)
+        {
+            var activeConnected = await db.UserDirectory
+                .AsNoTracking()
+                .Where(u => u.Role == "Teacher" && !u.IsDeleted && u.IsActive && connected.Contains(u.UserId))
+                .Select(u => u.UserId)
+                .ToListAsync(cancellationToken);
+            foreach (var id in activeConnected) set.Add(id);
+        }
+
+        return set;
     }
 }
 

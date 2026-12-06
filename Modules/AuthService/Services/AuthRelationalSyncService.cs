@@ -61,6 +61,9 @@ public sealed class AuthRelationalSyncService
         if (string.IsNullOrWhiteSpace(normalizedEmail))
             normalizedEmail = $"{user.UserId}@placeholder.local";
 
+        var roll = string.IsNullOrWhiteSpace(user.RollNumber) ? $"REG-{user.UserId}" : user.RollNumber.Trim();
+        var lang = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(user.PreferredExamLanguage);
+
         var existing = await db.UserDirectory.FirstOrDefaultAsync(u => u.UserId == user.UserId, ct);
         if (existing == null)
         {
@@ -74,6 +77,9 @@ public sealed class AuthRelationalSyncService
                 IsActive = user.IsActive,
                 IsApproved = user.IsApproved,
                 IsDeleted = user.IsDeleted,
+                RollNumber = roll,
+                PreferredExamLanguage = lang,
+                CreatedByUserId = user.CreatedByUserId,
                 UpdatedAtUtc = DateTime.UtcNow
             });
         }
@@ -86,6 +92,10 @@ public sealed class AuthRelationalSyncService
             existing.IsActive = user.IsActive;
             existing.IsApproved = user.IsApproved;
             existing.IsDeleted = user.IsDeleted;
+            existing.RollNumber = roll;
+            existing.PreferredExamLanguage = lang;
+            if (!string.IsNullOrWhiteSpace(user.CreatedByUserId))
+                existing.CreatedByUserId = user.CreatedByUserId;
             existing.UpdatedAtUtc = DateTime.UtcNow;
         }
 

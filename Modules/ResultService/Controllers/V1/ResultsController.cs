@@ -252,6 +252,48 @@ namespace ResultService.Controllers
             return File(pdfBytes, "application/pdf", $"ResultReport_{resultId}.pdf");
         }
 
+        [HttpGet("{resultId}/response-sheet")]
+        public async Task<IActionResult> GetResponseSheet(string resultId)
+        {
+            var result = await _evalService.GetResultByIdAsync(resultId);
+            if (result == null) return NotFound(new { message = "Result not found" });
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Response sheet is only available after the result is officially declared." });
+
+            var sheet = await _evalService.GetResponseSheetAsync(resultId);
+            return sheet == null ? NotFound(new { message = "Response sheet data unavailable." }) : Ok(sheet);
+        }
+
+        [HttpGet("{resultId}/response-sheet/pdf")]
+        public async Task<IActionResult> DownloadResponseSheetPdf(
+            string resultId,
+            [FromQuery] bool includeExplanations = true)
+        {
+            var result = await _evalService.GetResultByIdAsync(resultId);
+            if (result == null) return NotFound(new { message = "Result not found" });
+            if (IsStaff())
+            {
+                var scopeErr = await AuthorizeStaffExamAsync(result.ExamId);
+                if (scopeErr != null) return scopeErr;
+            }
+            else if (result.UserId != GetUserId()) return Forbid();
+            if (!IsStaff() && result.Status != ResultStatus.Published)
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Response sheet PDF download is available only after official result declaration." });
+
+            var pdfBytes = await _evalService.GenerateResponseSheetPdfAsync(resultId, GetUserId() ?? result.UserId, includeExplanations);
+            if (pdfBytes == null)
+                return NotFound(new { message = "Response sheet PDF could not be generated." });
+
+            Response.Headers.ContentDisposition = $"attachment; filename=\"ResponseSheet_{result.ExamId}_{result.UserId}.pdf\"";
+            return File(pdfBytes, "application/pdf", $"ResponseSheet_{result.ExamId}_{result.UserId}.pdf");
+        }
+
         [HttpGet("{resultId}/breakdown")]
         public async Task<IActionResult> GetBreakdown(string resultId)
         {

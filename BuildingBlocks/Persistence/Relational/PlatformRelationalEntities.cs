@@ -22,6 +22,16 @@ public sealed class SqlUserDirectory
     public bool IsActive { get; set; } = true;
     public bool IsApproved { get; set; } = true;
     public bool IsDeleted { get; set; } = false;
+
+    [MaxLength(64)]
+    public string? RollNumber { get; set; }
+
+    [MaxLength(8)]
+    public string PreferredExamLanguage { get; set; } = "en";
+
+    [MaxLength(64)]
+    public string? CreatedByUserId { get; set; }
+
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
@@ -156,6 +166,19 @@ public sealed class SqlStudentStudyProfile
 
     public long TotalStudySeconds { get; set; }
     public string MilestonesUnlockedJson { get; set; } = "[]";
+    public DateTime? TimeZoneUpdatedAtUtc { get; set; }
+    public long ContentEngagementPoints { get; set; }
+    public long TestPerformancePoints { get; set; }
+    public long BonusPoints { get; set; }
+    public long TotalPoints { get; set; }
+
+    [MaxLength(48)]
+    public string CurrentLevelKey { get; set; } = "BEGINNER";
+
+    [MaxLength(80)]
+    public string CurrentLevelName { get; set; } = "Beginner";
+
+    public DateTime? LastLevelEvaluatedAtUtc { get; set; }
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
@@ -285,6 +308,9 @@ public sealed class SqlPointRule
     [MaxLength(500)]
     public string Description { get; set; } = string.Empty;
 
+    [MaxLength(32)]
+    public string Category { get; set; } = "ContentEngagement"; // ContentEngagement | TestPerformance | BonusStreak
+
     public int Points { get; set; }
     public int DailyCap { get; set; } = 0; // 0 = uncapped per day
     public int CooldownSeconds { get; set; } = 0;
@@ -302,6 +328,9 @@ public sealed class SqlPointsLedgerTransaction
 
     [MaxLength(64)]
     public string RuleKey { get; set; } = string.Empty;
+
+    [MaxLength(32)]
+    public string Category { get; set; } = "ContentEngagement"; // ContentEngagement | TestPerformance | BonusStreak
 
     public int Points { get; set; }
 
@@ -350,6 +379,8 @@ public sealed class SqlLeaderboardSnapshot
     public string UserId { get; set; } = string.Empty;
 
     public long TotalPoints { get; set; }
+    public long ContentPoints { get; set; }
+    public long TestPoints { get; set; }
     public int CurrentStreak { get; set; }
     public int AchievementsCount { get; set; }
     public int Rank { get; set; }
@@ -440,4 +471,344 @@ public sealed class SqlExamSeriesExamMap
     public string Status { get; set; } = "Draft";
 
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+
+// =========================================================================
+// GAMIFICATION: BADGES, LEVELS, PROGRESSION CONFIG
+// =========================================================================
+
+public sealed class SqlBadgeDefinition
+{
+    [Key, MaxLength(64)]
+    public string BadgeKey { get; set; } = string.Empty;
+
+    [MaxLength(120)]
+    public string Name { get; set; } = string.Empty;
+
+    [MaxLength(500)]
+    public string Description { get; set; } = string.Empty;
+
+    [MaxLength(48)]
+    public string IconKey { get; set; } = "award";
+
+    /// <summary>TotalActivities | StreakDays | TestsCompleted | MinAccuracy | MinExamPercentage | ChaptersCompleted | MinPoints</summary>
+    [MaxLength(48)]
+    public string CriteriaType { get; set; } = "TotalActivities";
+
+    public double ThresholdValue { get; set; } = 1;
+    public int BonusPoints { get; set; } = 25;
+    public int DisplayOrder { get; set; } = 1;
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlStudentBadge
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(64)]
+    public string UserId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string BadgeKey { get; set; } = string.Empty;
+
+    public double ProgressValue { get; set; }
+
+    [MaxLength(128)]
+    public string? ReferenceId { get; set; }
+
+    public DateTime EarnedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlLevelDefinition
+{
+    [Key, MaxLength(48)]
+    public string LevelKey { get; set; } = string.Empty;
+
+    [MaxLength(80)]
+    public string Name { get; set; } = string.Empty;
+
+    public int SortOrder { get; set; }
+    public long MinPoints { get; set; }
+    public long DemotionThresholdPoints { get; set; }
+    public int MinBadgesRequired { get; set; }
+
+    [MaxLength(24)]
+    public string BadgeColor { get; set; } = "#4F46E5";
+
+    [MaxLength(300)]
+    public string Description { get; set; } = string.Empty;
+
+    public bool IsActive { get; set; } = true;
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlStudentLevelHistory
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(64)]
+    public string UserId { get; set; } = string.Empty;
+
+    [MaxLength(48)]
+    public string FromLevelKey { get; set; } = string.Empty;
+
+    [MaxLength(80)]
+    public string FromLevelName { get; set; } = string.Empty;
+
+    [MaxLength(48)]
+    public string ToLevelKey { get; set; } = string.Empty;
+
+    [MaxLength(80)]
+    public string ToLevelName { get; set; } = string.Empty;
+
+    /// <summary>Promoted | Demoted | Initial</summary>
+    [MaxLength(24)]
+    public string Direction { get; set; } = "Promoted";
+
+    public long PointsAtChange { get; set; }
+
+    [MaxLength(500)]
+    public string Reason { get; set; } = string.Empty;
+
+    public DateTime ChangedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlGamificationConfig
+{
+    [Key, MaxLength(32)]
+    public string ConfigKey { get; set; } = "DEFAULT";
+
+    public bool EnableDemotion { get; set; } = false;
+
+    [MaxLength(48)]
+    public string DemotionFloorLevelKey { get; set; } = "BEGINNER";
+
+    public bool PreserveBadgesOnDemotion { get; set; } = true;
+    public int ContentMinutesPerPointBlock { get; set; } = 10;
+    public int PointsPerContentBlock { get; set; } = 5;
+    public double ExamScorePointMultiplier { get; set; } = 0.5;
+    public int MinPracticeScorePercentageForPoints { get; set; } = 30;
+
+    [MaxLength(64)]
+    public string? UpdatedBy { get; set; }
+
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+// =========================================================================
+// COURSES HIERARCHY, COLLABORATIVE TEACHER ASSIGNMENTS & AUDITS
+// =========================================================================
+
+public sealed class SqlCourseCatalog
+{
+    [Key, MaxLength(64)]
+    public string CourseId { get; set; } = string.Empty;
+
+    [MaxLength(250)]
+    public string Title { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string CreatedBy { get; set; } = string.Empty;
+
+    [MaxLength(32)]
+    public string Status { get; set; } = "Draft";
+
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlCourseSectionNode
+{
+    [Key, MaxLength(64)]
+    public string Id { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string CourseId { get; set; } = string.Empty;
+
+    [MaxLength(250)]
+    public string Title { get; set; } = string.Empty;
+
+    public int OrderIndex { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlCourseChapterNode
+{
+    [Key, MaxLength(64)]
+    public string Id { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string CourseId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string SectionId { get; set; } = string.Empty;
+
+    [MaxLength(250)]
+    public string Title { get; set; } = string.Empty;
+
+    [MaxLength(1000)]
+    public string? Description { get; set; }
+
+    public int OrderIndex { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlCourseContentNode
+{
+    [Key, MaxLength(128)]
+    public string ItemId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string CourseId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string SectionId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string ChapterId { get; set; } = string.Empty;
+
+    [MaxLength(250)]
+    public string Title { get; set; } = string.Empty;
+
+    [MaxLength(32)]
+    public string ContentType { get; set; } = "Document";
+
+    [MaxLength(64)]
+    public string? AssessmentId { get; set; }
+
+    public int DurationSeconds { get; set; }
+    public int OrderIndex { get; set; }
+    public bool IsDeleted { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class SqlCourseTeacherAssignment
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(64)]
+    public string CourseId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string TeacherUserId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string AssignedByUserId { get; set; } = string.Empty;
+
+    public bool CanManageSections { get; set; } = true;
+    public bool CanManageChapters { get; set; } = true;
+    public bool CanManageContent { get; set; } = true;
+    public bool CanManageAssessments { get; set; } = true;
+    public bool CanEditSettings { get; set; } = false;
+    public bool IsActive { get; set; } = true;
+    public DateTime AssignedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? RevokedAtUtc { get; set; }
+}
+
+public sealed class SqlSeriesTeacherAssignment
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(64)]
+    public string SeriesId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string TeacherUserId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string AssignedByUserId { get; set; } = string.Empty;
+
+    public bool CanManageExams { get; set; } = true;
+    public bool CanManageMaterials { get; set; } = true;
+    public bool CanEditSettings { get; set; } = false;
+    public bool IsActive { get; set; } = true;
+    public DateTime AssignedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? RevokedAtUtc { get; set; }
+}
+
+public sealed class SqlTeacherAssignmentHistory
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(24)]
+    public string TargetType { get; set; } = "Course"; // Course | ExamSeries
+
+    [MaxLength(64)]
+    public string TargetId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string TeacherUserId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string ActorUserId { get; set; } = string.Empty;
+
+    [MaxLength(32)]
+    public string Action { get; set; } = "Assigned"; // Assigned | PermissionsUpdated | Removed
+
+    public string PermissionsJson { get; set; } = "{}";
+
+    [MaxLength(500)]
+    public string? Note { get; set; }
+
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+// =========================================================================
+// QUESTION BANK BULK IMPORT & RESPONSE SHEET LOGS
+// =========================================================================
+
+public sealed class SqlQuestionImportJobLog
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(80)]
+    public string JobId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string UploadedBy { get; set; } = string.Empty;
+
+    [MaxLength(260)]
+    public string FileName { get; set; } = string.Empty;
+
+    [MaxLength(16)]
+    public string FileFormat { get; set; } = "csv";
+
+    public int TotalDetected { get; set; }
+    public int ValidCount { get; set; }
+    public int InvalidCount { get; set; }
+    public int DuplicateCount { get; set; }
+    public int MissingTranslationCount { get; set; }
+
+    [MaxLength(32)]
+    public string Status { get; set; } = "Queued"; // Queued | Processing | Completed | Failed
+
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? CompletedAtUtc { get; set; }
+}
+
+public sealed class SqlResponseSheetDownloadLog
+{
+    [Key]
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(80)]
+    public string ResultId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string ExamId { get; set; } = string.Empty;
+
+    [MaxLength(64)]
+    public string UserId { get; set; } = string.Empty;
+
+    public bool IncludedExplanations { get; set; } = true;
+    public DateTime DownloadedAtUtc { get; set; } = DateTime.UtcNow;
 }

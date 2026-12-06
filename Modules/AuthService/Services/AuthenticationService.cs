@@ -151,6 +151,9 @@ namespace AuthService.Services
                 string uniqueNineDigitId = await GenerateUniqueNineDigitUserIdAsync();
                 string referralCode = await GenerateUniqueReferralCodeAsync();
 
+                var lang = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(request.PreferredExamLanguage);
+                var tz = string.IsNullOrWhiteSpace(request.TimeZoneId) ? "UTC" : request.TimeZoneId.Trim();
+
                 var user = new User
                 {
                     UserId = uniqueNineDigitId,
@@ -162,6 +165,9 @@ namespace AuthService.Services
                     FullName = request.FullName,
                     Phone = request.Phone,
                     Role = request.Role,
+                    RollNumber = $"REG-{uniqueNineDigitId}",
+                    PreferredExamLanguage = lang,
+                    TimeZoneId = tz,
                     CreatedAt = DateTime.UtcNow,
                     IsActive = true,
                     IsEmailVerified = false,
@@ -560,6 +566,17 @@ namespace AuthService.Services
                 .Set(u => u.Gender, request.Gender)
                 .Set(u => u.DateOfBirth, request.DateOfBirth)
                 .Set(u => u.ProfilePicture, request.ProfilePicture);
+
+            if (!string.IsNullOrWhiteSpace(request.RollNumber))
+                update = update.Set(u => u.RollNumber, request.RollNumber.Trim());
+            else if (string.IsNullOrWhiteSpace(existingUser.RollNumber))
+                update = update.Set(u => u.RollNumber, $"REG-{existingUser.UserId}");
+
+            if (!string.IsNullOrWhiteSpace(request.PreferredExamLanguage))
+                update = update.Set(u => u.PreferredExamLanguage, ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(request.PreferredExamLanguage));
+
+            if (!string.IsNullOrWhiteSpace(request.TimeZoneId))
+                update = update.Set(u => u.TimeZoneId, request.TimeZoneId.Trim());
 
             if (!string.Equals(existingUser.Phone?.Trim(), request.Phone?.Trim(), StringComparison.Ordinal))
             {
@@ -1229,6 +1246,21 @@ namespace AuthService.Services
                         case "profilepicture":
                             updates.Add(Builders<User>.Update.Set(u => u.ProfilePicture, kvp.Value.ValueKind == JsonValueKind.Null ? null : kvp.Value.GetString()));
                             break;
+                        case "preferredexamlanguage" when kvp.Value.ValueKind == JsonValueKind.String:
+                            updates.Add(Builders<User>.Update.Set(
+                                u => u.PreferredExamLanguage,
+                                ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(kvp.Value.GetString())));
+                            break;
+                        case "rollnumber" when kvp.Value.ValueKind == JsonValueKind.String:
+                            var rollVal = kvp.Value.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(rollVal))
+                                updates.Add(Builders<User>.Update.Set(u => u.RollNumber, rollVal));
+                            break;
+                        case "timezoneid" when kvp.Value.ValueKind == JsonValueKind.String:
+                            var tzVal = kvp.Value.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(tzVal))
+                                updates.Add(Builders<User>.Update.Set(u => u.TimeZoneId, tzVal));
+                            break;
                     }
                 }
 
@@ -1239,6 +1271,14 @@ namespace AuthService.Services
                     u => u.UserId == userId && !u.IsDeleted,
                     Builders<User>.Update.Combine(updates)
                 );
+
+                if (result.MatchedCount > 0)
+                {
+                    if (_relationalSync != null)
+                        await _relationalSync.SyncUserByIdAsync(userId);
+                    if (_auditService != null)
+                        await _auditService.LogAuditAsync(userId, "ProfilePatched", "User patched profile settings.");
+                }
 
                 return result.MatchedCount > 0;
             }
@@ -1573,6 +1613,45 @@ namespace AuthService.Services
             }
         }
 
+        public async Task<(bool Success, UserDto? User)> UpdateUserPreferencesAsync(string userId, UpdatePreferencesRequest request)
+        {
+            var user = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
+            if (user == null) return (false, null);
+
+            var updates = new List<UpdateDefinition<User>>();
+            if (!string.IsNullOrWhiteSpace(request.PreferredExamLanguage))
+            {
+                var lang = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(request.PreferredExamLanguage);
+                updates.Add(Builders<User>.Update.Set(u => u.PreferredExamLanguage, lang));
+            }
+            if (!string.IsNullOrWhiteSpace(request.TimeZoneId))
+            {
+                updates.Add(Builders<User>.Update.Set(u => u.TimeZoneId, request.TimeZoneId.Trim()));
+            }
+            if (!string.IsNullOrWhiteSpace(request.RollNumber))
+            {
+                updates.Add(Builders<User>.Update.Set(u => u.RollNumber, request.RollNumber.Trim()));
+            }
+            else if (string.IsNullOrWhiteSpace(user.RollNumber))
+            {
+                updates.Add(Builders<User>.Update.Set(u => u.RollNumber, $"REG-{user.UserId}"));
+            }
+
+            if (updates.Count > 0)
+            {
+                await _mongoDb.Users.UpdateOneAsync(
+                    u => u.UserId == userId && !u.IsDeleted,
+                    Builders<User>.Update.Combine(updates));
+                if (_relationalSync != null)
+                    await _relationalSync.SyncUserByIdAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(userId, "PreferencesUpdated", "User updated language/timezone preferences.");
+            }
+
+            var updated = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
+            return updated != null ? (true, ToUserDto(updated)) : (false, null);
+        }
+
         public static UserDto ToUserDto(User user)
         {
             return new UserDto
@@ -1582,6 +1661,12 @@ namespace AuthService.Services
                 UserName = user.UserName,
                 FullName = user.FullName,
                 Phone = user.Phone,
+                Gender = user.Gender ?? string.Empty,
+                DateOfBirth = user.DateOfBirth,
+                RollNumber = string.IsNullOrWhiteSpace(user.RollNumber) ? $"REG-{user.UserId}" : user.RollNumber,
+                PreferredExamLanguage = ExamPlatform.BuildingBlocks.Common.LanguageNormalizer.Normalize(user.PreferredExamLanguage),
+                TimeZoneId = string.IsNullOrWhiteSpace(user.TimeZoneId) ? "UTC" : user.TimeZoneId,
+                CreatedByUserId = user.CreatedByUserId,
                 Role = user.Role,
                 CreatedAt = user.CreatedAt,
                 LastLoginAt = user.LastLoginAt,

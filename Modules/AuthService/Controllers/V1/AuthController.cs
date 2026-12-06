@@ -257,6 +257,40 @@ namespace AuthService.Controllers.V1
             return success ? Ok(new { message = "Profile updated" }) : BadRequest();
         }
 
+        [HttpGet("me/preferences")]
+        [Authorize]
+        public async Task<IActionResult> GetMyPreferences()
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var userDto = await _authService.GetUserByIdAsync(userId);
+            if (userDto == null) return NotFound();
+            return Ok(new
+            {
+                preferredExamLanguage = userDto.PreferredExamLanguage,
+                timeZoneId = userDto.TimeZoneId,
+                rollNumber = userDto.RollNumber
+            });
+        }
+
+        [HttpPut("me/preferences")]
+        [Authorize]
+        public async Task<IActionResult> UpdateMyPreferences([FromBody] UpdatePreferencesRequest request)
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            var (success, user) = await _authService.UpdateUserPreferencesAsync(userId, request);
+            if (!success || user == null) return BadRequest(new { message = "Failed to update preferences." });
+            return Ok(new
+            {
+                message = "Preferences updated.",
+                preferredExamLanguage = user.PreferredExamLanguage,
+                timeZoneId = user.TimeZoneId,
+                rollNumber = user.RollNumber,
+                user
+            });
+        }
+
         [HttpGet("me/security")]
         [Authorize]
         public async Task<IActionResult> GetMySecuritySettings()

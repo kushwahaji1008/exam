@@ -91,6 +91,9 @@ public partial class QuestionService
                 ExclusiveExamId = q.ExclusiveExamId,
                 CreatedBy = q.CreatedBy,
                 IsActive = q.IsActive,
+                IsDeleted = q.IsDeleted,
+                QuestionTextHi = q.QuestionTextHi,
+                AvailableLanguages = QuestionService.GetAvailableLanguages(q),
                 CreatedAt = q.CreatedAt
             };
             metaWrites.Add(new ReplaceOneModel<QuestionBankMetadataPartition>(
@@ -101,16 +104,22 @@ public partial class QuestionService
             {
                 Id = q.Id,
                 QuestionText = q.QuestionText,
+                QuestionTextHi = q.QuestionTextHi,
+                Instructions = q.Instructions,
+                InstructionsHi = q.InstructionsHi,
                 Type = q.Type,
                 Options = q.Options ?? new List<QuestionOption>(),
                 MatchPairs = q.MatchPairs ?? new List<MatchPair>(),
                 AssertionText = q.AssertionText,
+                AssertionTextHi = q.AssertionTextHi,
                 ReasonText = q.ReasonText,
+                ReasonTextHi = q.ReasonTextHi,
                 NumericalAnswer = q.NumericalAnswer,
                 NumericalTolerance = q.NumericalTolerance,
                 NumericalUnit = q.NumericalUnit,
                 PassageId = q.PassageId,
                 PassageText = q.PassageText,
+                PassageTextHi = q.PassageTextHi,
                 CodeSnippet = q.CodeSnippet,
                 ImageUrl = q.ImageUrl,
                 UpdatedAt = DateTime.UtcNow
@@ -126,10 +135,16 @@ public partial class QuestionService
                 payload) { IsUpsert = true });
         }
 
-        await _mongoDb.MetadataPartition.BulkWriteAsync(metaWrites, new BulkWriteOptions { IsOrdered = false }, ct);
+        foreach (var chunk in metaWrites.Chunk(MongoBatchChunkSize))
+        {
+            await _mongoDb.MetadataPartition.BulkWriteAsync(chunk, new BulkWriteOptions { IsOrdered = false }, ct);
+        }
         foreach (var kvp in byCollection)
         {
-            await kvp.Key.BulkWriteAsync(kvp.Value, new BulkWriteOptions { IsOrdered = false }, ct);
+            foreach (var chunk in kvp.Value.Chunk(MongoBatchChunkSize))
+            {
+                await kvp.Key.BulkWriteAsync(chunk, new BulkWriteOptions { IsOrdered = false }, ct);
+            }
         }
     }
 
@@ -189,7 +204,10 @@ public partial class QuestionService
         var filters = new List<FilterDefinition<Question>>();
 
         if (!includeArchived)
+        {
             filters.Add(fb.Eq(q => q.IsActive, true));
+            filters.Add(fb.Ne(q => q.IsDeleted, true));
+        }
         filters.Add(fb.Ne(q => q.IsExamExclusive, true));
         if (!string.IsNullOrWhiteSpace(ownerFilterUserId))
         {

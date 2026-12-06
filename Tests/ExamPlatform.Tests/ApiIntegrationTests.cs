@@ -2871,10 +2871,24 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Equal(HttpStatusCode.Forbidden, (await teacherBClient.DeleteAsync($"/api/v1/exam-series/{seriesId}")).StatusCode);
         (await teacherAClient.DeleteAsync($"/api/v1/exam-series/{seriesId}")).EnsureSuccessStatusCode();
 
-        // Req 6: Exam attached to Course blocks un-enrolled Student1 until Course is bought
+        // Req 6: Course-to-Exam linking removed -> ExamSeries gates examId until Student1 buys the series
+        var gatedSerCreate = await teacherAClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Gated Paid Series",
+            description = "Unlocks Section Weighted Exam",
+            thumbnailUrl = uploadedThumbUrl,
+            price = 50m,
+            discountPrice = 0m,
+            isPublished = true,
+            examIds = new[] { examId }
+        });
+        gatedSerCreate.EnsureSuccessStatusCode();
+        var gatedSeriesId = (await gatedSerCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
+
         Assert.Equal(HttpStatusCode.BadRequest, (await student1Client.PostAsJsonAsync("/api/v1/Enrollment/buy-exam", new { examId })).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await student1Client.PostAsJsonAsync("/api/v1/attempts", new { examId })).StatusCode);
 
+        (await student1Client.PostAsJsonAsync("/api/v1/Enrollment/buy-series", new { seriesId = gatedSeriesId })).EnsureSuccessStatusCode();
         (await student1Client.PostAsJsonAsync("/api/v1/Enrollment/buy", new { courseId })).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.BadRequest, (await student2Client.PostAsJsonAsync("/api/v1/attempts", new { examId })).StatusCode);
 
@@ -3115,11 +3129,9 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.DoesNotContain(unlinkedExamId, visibleExamIds);
         Assert.Contains(linkedExamId, visibleExamIds);
 
-        // Link unlinked exam to Course and confirm /by-course returns it
-        (await teacherClient.PostAsJsonAsync($"/api/v1/exams/{unlinkedExamId}/course", new { courseId })).EnsureSuccessStatusCode();
-        var courseExams = await stu1Client.GetFromJsonAsync<JsonElement>($"/api/v1/exams/by-course/{courseId}");
-        Assert.Single(courseExams.EnumerateArray());
-        Assert.Equal(unlinkedExamId, courseExams[0].GetProperty("examId").GetString());
+        // Course-to-Exam linking has been deprecated and returns 410 Gone
+        var linkResp = await teacherClient.PostAsJsonAsync($"/api/v1/exams/{unlinkedExamId}/course", new { courseId });
+        Assert.Equal(HttpStatusCode.Gone, linkResp.StatusCode);
 
         // 2. Both students take linkedExamId -> before result publish, ranks/leaderboard do not leak scores
         var a1 = (await (await stu1Client.PostAsJsonAsync("/api/v1/attempts", new { examId = linkedExamId })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("attempt").GetProperty("id").GetString()!;

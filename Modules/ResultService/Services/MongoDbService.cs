@@ -53,9 +53,18 @@ namespace ResultService.Services
             await MongoIndexHelper.EnsureIndexAsync(Certificates, new CreateIndexModel<Certificate>(
                 Builders<Certificate>.IndexKeys.Ascending(c => c.UserId),
                 new CreateIndexOptions { Name = "idx_certificates_userId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(ResponseSheets, new CreateIndexModel<ExamResponseSheetSnapshot>(
+                Builders<ExamResponseSheetSnapshot>.IndexKeys.Ascending(r => r.ResultId),
+                new CreateIndexOptions { Unique = true, Name = "idx_responsesheets_resultId" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(ResponseSheets, new CreateIndexModel<ExamResponseSheetSnapshot>(
+                Builders<ExamResponseSheetSnapshot>.IndexKeys.Ascending(r => r.AttemptId),
+                new CreateIndexOptions { Unique = true, Name = "idx_responsesheets_attemptId" }), _logger, cancellationToken);
         }
 
         public IMongoCollection<ExamResult> Results => _database.GetCollection<ExamResult>("results");
         public IMongoCollection<Certificate> Certificates => _database.GetCollection<Certificate>("certificates");
+        public IMongoCollection<ExamResponseSheetSnapshot> ResponseSheets => _database.GetCollection<ExamResponseSheetSnapshot>("response_sheets");
     }
 }

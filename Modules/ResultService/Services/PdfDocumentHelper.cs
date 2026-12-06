@@ -9,5 +9,8 @@ namespace ResultService.Services
     {
         public static byte[] BuildDocument(string title, IEnumerable<string> bodyLines) =>
             PdfDocumentBuilder.BuildDocument(title, bodyLines);
+
+        public static byte[] BuildResponseSheetPdf(ResponseSheetPdfModel model) =>
+            PdfDocumentBuilder.BuildResponseSheetPdf(model);
     }
 }

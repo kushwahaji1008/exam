@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Common;
 using ExamService.Models;
 using ExamService.Services;
@@ -15,18 +16,23 @@ namespace ExamService.Controllers.V1
     {
         private readonly ExamManagementService _examService;
         private readonly IExamQuestionDetailResolver? _questionResolver;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ExamQuestionsController(ExamManagementService examService, IExamQuestionDetailResolver? questionResolver = null)
+        public ExamQuestionsController(
+            ExamManagementService examService,
+            IExamQuestionDetailResolver? questionResolver = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _examService = examService;
             _questionResolver = questionResolver;
+            _scopeAuth = scopeAuth;
         }
 
         private async Task<(Exam? Exam, IActionResult? Error)> LoadOwnedExamAsync(string examId)
         {
             var exam = await _examService.GetExamByIdAsync(examId);
             if (exam == null) return (null, NotFound(new { message = "Exam not found" }));
-            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return (null, Forbid());
+            if (!await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth)) return (null, Forbid());
             return (exam, null);
         }
 

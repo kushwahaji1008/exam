@@ -10,6 +10,7 @@ namespace ExamAttemptService.Services
         Task<List<AttemptQuestionDto>> GetSanitizedQuestionsForExamAsync(string examId, IReadOnlyList<string> questionIds) =>
             GetSanitizedQuestionsAsync(questionIds);
         Task<bool> HasExamPurchaseAccessAsync(string examId, string studentId) => Task.FromResult(true);
+        Task<string> GetStudentPreferredLanguageAsync(string studentId, CancellationToken ct = default) => Task.FromResult("en");
     }
 
     public interface IAttemptSubmittedHandler

@@ -202,3 +202,90 @@ public sealed class PresenceHeartbeatRequest
     [MaxLength(100)]
     public string? TimeZoneId { get; set; }
 }
+
+// ==========================================
+// 5. GAMIFICATION: BADGES & LEVELS DTOs
+// ==========================================
+public sealed class UpsertBadgeDefinitionRequest
+{
+    [Required, MaxLength(64)]
+    public string BadgeKey { get; set; } = string.Empty;
+
+    [Required, MaxLength(120)]
+    public string Name { get; set; } = string.Empty;
+
+    [MaxLength(500)]
+    public string Description { get; set; } = string.Empty;
+
+    [MaxLength(48)]
+    public string IconKey { get; set; } = "award";
+
+    [Required, MaxLength(48)]
+    public string CriteriaType { get; set; } = "StreakDays";
+
+    [Range(0, 1000000)]
+    public double ThresholdValue { get; set; } = 1;
+
+    [Range(0, 5000)]
+    public int BonusPoints { get; set; } = 25;
+
+    public int DisplayOrder { get; set; } = 1;
+    public bool IsActive { get; set; } = true;
+}
+
+public sealed class UpdateLevelDefinitionRequest
+{
+    [Required, MaxLength(80)]
+    public string Name { get; set; } = string.Empty;
+
+    [Range(0, 10000000)]
+    public long MinPoints { get; set; }
+
+    [Range(0, 10000000)]
+    public long DemotionThresholdPoints { get; set; }
+
+    [Range(0, 500)]
+    public int MinBadgesRequired { get; set; }
+
+    [MaxLength(24)]
+    public string BadgeColor { get; set; } = "#4F46E5";
+
+    [MaxLength(300)]
+    public string Description { get; set; } = string.Empty;
+
+    public bool IsActive { get; set; } = true;
+}
+
+public sealed class UpdateGamificationSettingsRequest
+{
+    public bool EnableDemotion { get; set; }
+
+    [MaxLength(48)]
+    public string DemotionFloorLevelKey { get; set; } = "BEGINNER";
+
+    public bool PreserveBadgesOnDemotion { get; set; } = true;
+
+    [Range(1, 240)]
+    public int ContentMinutesPerPointBlock { get; set; } = 10;
+
+    [Range(1, 500)]
+    public int PointsPerContentBlock { get; set; } = 5;
+
+    [Range(0, 10)]
+    public double ExamScorePointMultiplier { get; set; } = 0.5;
+
+    [Range(0, 100)]
+    public int MinPracticeScorePercentageForPoints { get; set; } = 30;
+}
+
+public sealed class AdminAdjustStudentPointsRequest
+{
+    [Range(-100000, 100000)]
+    public int PointsDelta { get; set; }
+
+    [MaxLength(32)]
+    public string Category { get; set; } = "BonusStreak"; // ContentEngagement | TestPerformance | BonusStreak
+
+    [Required, MaxLength(300)]
+    public string Reason { get; set; } = string.Empty;
+}

@@ -4,6 +4,9 @@ using System.Text.RegularExpressions;
 using CourseService.Domain;
 using CourseService.Models.V1;
 using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Common;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Bson;
 using MongoDB.Driver;
 
@@ -23,7 +26,7 @@ namespace CourseService.Services
 
     public sealed record PracticeSubjectInfo(string Id, string Name, string CategoryId, int QuestionCount);
     public sealed record PracticeTopicInfo(string Id, string Name, string SubjectId, int QuestionCount);
-    public sealed record PracticeOptionSource(string Id, string Text);
+    public sealed record PracticeOptionSource(string Id, string Text, string? TextHi = null);
     public sealed record PracticeSourceQuestion(
         string Id,
         string QuestionText,
@@ -33,7 +36,12 @@ namespace CourseService.Services
         string? ImageUrl,
         string? CorrectAnswer,
         List<string> CorrectOptions,
-        string? Explanation);
+        string? Explanation,
+        string? QuestionTextHi = null,
+        string? Instructions = null,
+        string? InstructionsHi = null,
+        string? ExplanationHi = null,
+        List<string>? AvailableLanguages = null);
 
     public sealed record PracticeBankCatalogDto(
         int TotalAvailableQuestions,
@@ -49,22 +57,41 @@ namespace CourseService.Services
             string? difficultyId,
             int count,
             CancellationToken ct = default);
+        Task<List<PracticeSourceQuestion>> GetQuestionsByIdsAsync(
+            IEnumerable<string> questionIds,
+            CancellationToken ct = default) =>
+            Task.FromResult(new List<PracticeSourceQuestion>());
+        Task<List<PracticeSourceQuestion>> SearchQuestionBankForAssessmentAsync(
+            string? categoryId,
+            string? subjectId,
+            string? topicId,
+            string? difficultyId,
+            string? search,
+            int limit = 60,
+            CancellationToken ct = default) =>
+            Task.FromResult(new List<PracticeSourceQuestion>());
     }
 
-    public class CourseManagementService
+    public partial class CourseManagementService
     {
         private readonly MongoDbService _mongoDb;
         private readonly ICoursePracticeQuestionPort? _practicePort;
         private readonly IStudyActivityRecorderPort? _studyRecorder;
+        private readonly IDbContextFactory<PlatformRelationalDbContext>? _relationalDbFactory;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public CourseManagementService(
             MongoDbService mongoDb,
             ICoursePracticeQuestionPort? practicePort = null,
-            IStudyActivityRecorderPort? studyRecorder = null)
+            IStudyActivityRecorderPort? studyRecorder = null,
+            IDbContextFactory<PlatformRelationalDbContext>? relationalDbFactory = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _mongoDb = mongoDb;
             _practicePort = practicePort;
             _studyRecorder = studyRecorder;
+            _relationalDbFactory = relationalDbFactory;
+            _scopeAuth = scopeAuth;
         }
 
         // ==========================================
@@ -102,6 +129,7 @@ namespace CourseService.Services
             };
 
             await _mongoDb.Courses.InsertOneAsync(course);
+            await SyncCourseHierarchySqlAsync(course);
             return course;
         }
 
@@ -140,6 +168,11 @@ namespace CourseService.Services
                 .Set(c => c.UpdatedAt, DateTime.UtcNow)
                 .Inc(c => c.Version, 1);
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
+            if (result.MatchedCount > 0)
+            {
+                var updated = await GetCourseByIdAsync(courseId);
+                if (updated != null) await SyncCourseHierarchySqlAsync(updated);
+            }
             return result.MatchedCount > 0;
         }
 
@@ -153,7 +186,7 @@ namespace CourseService.Services
             return result.MatchedCount > 0;
         }
 
-        public async Task<bool> PatchCourseAsync(string courseId, object request)
+        public async Task<bool> PatchCourseAsync(string courseId, object request, string? callerUserId = null, string? callerRole = null)
         {
             if (request == null) return false;
 
@@ -208,11 +241,24 @@ namespace CourseService.Services
                                 updates.Add(Builders<Course>.Update.Set(c => c.Status, (CourseStatus)stInt));
                             break;
                         case "instructorids" when val.ValueKind == JsonValueKind.Array:
+                            if (!string.IsNullOrWhiteSpace(callerRole) && !IsAdminOrSuperAdmin(callerRole))
+                                return false;
                             var instructors = val.EnumerateArray()
                                 .Where(e => e.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(e.GetString()))
                                 .Select(e => e.GetString()!)
                                 .Distinct()
                                 .ToList();
+                            if (!string.IsNullOrWhiteSpace(callerRole))
+                            {
+                                foreach (var tid in instructors)
+                                {
+                                    if (!string.Equals(tid, existing.CreatedBy, StringComparison.Ordinal) &&
+                                        !await IsTeacherEligibleForCourseAdminAsync(callerUserId ?? string.Empty, callerRole, tid, default))
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
                             updates.Add(Builders<Course>.Update.Set(c => c.InstructorIds, instructors));
                             break;
                     }
@@ -228,6 +274,11 @@ namespace CourseService.Services
                 var result = await _mongoDb.Courses.UpdateOneAsync(
                     c => c.CourseId == courseId && c.Version == existing.Version,
                     Builders<Course>.Update.Combine(updates));
+                if (result.MatchedCount > 0)
+                {
+                    var updated = await GetCourseByIdAsync(courseId);
+                    if (updated != null) await SyncCourseHierarchySqlAsync(updated);
+                }
                 return result.MatchedCount > 0;
             }
             catch
@@ -316,11 +367,22 @@ namespace CourseService.Services
             var newSection = new CourseSection
             {
                 Title = request.Title,
-                OrderIndex = course.Sections.Count
+                OrderIndex = course.Sections.Count,
+                Chapters = new List<CourseChapter>
+                {
+                    new()
+                    {
+                        Title = "Chapter 1",
+                        Description = "Default chapter",
+                        OrderIndex = 0
+                    }
+                }
             };
 
             var update = Builders<Course>.Update.Push(c => c.Sections, newSection).Set(c => c.UpdatedAt, DateTime.UtcNow);
             await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
+            var reloaded = await GetCourseByIdAsync(courseId);
+            if (reloaded != null) await SyncCourseHierarchySqlAsync(reloaded);
             return newSection.Id;
         }
 
@@ -363,7 +425,12 @@ namespace CourseService.Services
                 var result = await _mongoDb.Courses.ReplaceOneAsync(
                     c => c.CourseId == courseId && c.Version == expectedVersion,
                     course);
-                return result.MatchedCount > 0;
+                if (result.MatchedCount > 0)
+                {
+                    await SyncCourseHierarchySqlAsync(course);
+                    return true;
+                }
+                return false;
             }
             catch
             {
@@ -378,6 +445,11 @@ namespace CourseService.Services
                 .Set(c => c.UpdatedAt, DateTime.UtcNow)
                 .Inc(c => c.Version, 1);
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
+            if (result.ModifiedCount > 0)
+            {
+                var reloaded = await GetCourseByIdAsync(courseId);
+                if (reloaded != null) await SyncCourseHierarchySqlAsync(reloaded);
+            }
             return result.ModifiedCount > 0;
         }
 
@@ -395,6 +467,11 @@ namespace CourseService.Services
             var result = await _mongoDb.Courses.UpdateOneAsync(
                 c => c.CourseId == courseId && c.Version == course.Version,
                 update);
+            if (result.MatchedCount > 0)
+            {
+                var reloaded = await GetCourseByIdAsync(courseId);
+                if (reloaded != null) await SyncCourseHierarchySqlAsync(reloaded);
+            }
             return result.MatchedCount > 0;
         }
 
@@ -407,27 +484,54 @@ namespace CourseService.Services
             var section = course?.Sections.FirstOrDefault(s => s.Id == sectionId);
             if (section == null || course == null) return null;
 
+            NormalizeCourseHierarchy(course);
+            section = course.Sections.First(s => s.Id == sectionId);
             var normalizedUrl = CourseDomainRules.ValidateAndNormalizeContentUrl(request.Type, request.ContentUrl);
+
+            var targetChapter = !string.IsNullOrWhiteSpace(request.ChapterId)
+                ? section.Chapters.FirstOrDefault(ch => ch.Id == request.ChapterId)
+                : section.Chapters.OrderBy(ch => ch.OrderIndex).FirstOrDefault();
+
+            if (targetChapter == null)
+            {
+                targetChapter = new CourseChapter
+                {
+                    Id = $"ch-default-{section.Id}",
+                    Title = "General Chapter",
+                    OrderIndex = 0
+                };
+                section.Chapters.Add(targetChapter);
+            }
 
             var newItem = new CurriculumItem
             {
                 Title = request.Title,
+                Description = request.Description,
                 Type = request.Type,
                 ContentUrl = normalizedUrl,
+                ChapterId = targetChapter.Id,
+                AssessmentId = request.AssessmentId,
                 IsFreePreview = request.IsFreePreview,
                 DurationSeconds = request.DurationSeconds,
-                OrderIndex = section.Items.Count
+                OrderIndex = targetChapter.Contents.Count
             };
 
             long expectedVersion = course.Version;
-            section.Items.Add(newItem);
+            targetChapter.Contents.Add(newItem);
+            targetChapter.UpdatedAt = DateTime.UtcNow;
+            NormalizeCourseHierarchy(course);
             course.UpdatedAt = DateTime.UtcNow;
             course.Version++;
 
             var result = await _mongoDb.Courses.ReplaceOneAsync(
                 c => c.CourseId == courseId && c.Version == expectedVersion,
                 course);
-            return result.MatchedCount > 0 ? newItem.Id : null;
+            if (result.MatchedCount > 0)
+            {
+                await SyncCourseHierarchySqlAsync(course);
+                return newItem.Id;
+            }
+            return null;
         }
 
         public async Task<bool> PatchCurriculumItemAsync(string courseId, string sectionId, string itemId, object request)
@@ -487,12 +591,18 @@ namespace CourseService.Services
                 }
 
                 long expectedVersion = course.Version;
+                NormalizeCourseHierarchy(course);
                 course.UpdatedAt = DateTime.UtcNow;
                 course.Version++;
                 var result = await _mongoDb.Courses.ReplaceOneAsync(
                     c => c.CourseId == courseId && c.Version == expectedVersion,
                     course);
-                return result.MatchedCount > 0;
+                if (result.MatchedCount > 0)
+                {
+                    await SyncCourseHierarchySqlAsync(course);
+                    return true;
+                }
+                return false;
             }
             catch (ArgumentException)
             {
@@ -510,16 +620,29 @@ namespace CourseService.Services
             var section = course?.Sections.FirstOrDefault(s => s.Id == sectionId);
             if (section == null || course == null) return false;
 
-            int removed = section.Items.RemoveAll(i => i.Id == itemId);
+            NormalizeCourseHierarchy(course);
+            section = course.Sections.First(s => s.Id == sectionId);
+            int removed = 0;
+            foreach (var ch in section.Chapters)
+            {
+                removed += ch.Contents.RemoveAll(i => i.Id == itemId);
+            }
+            removed += section.Items.RemoveAll(i => i.Id == itemId);
             if (removed == 0) return false;
 
+            NormalizeCourseHierarchy(course);
             long expectedVersion = course.Version;
             course.UpdatedAt = DateTime.UtcNow;
             course.Version++;
             var result = await _mongoDb.Courses.ReplaceOneAsync(
                 c => c.CourseId == courseId && c.Version == expectedVersion,
                 course);
-            return result.MatchedCount > 0;
+            if (result.MatchedCount > 0)
+            {
+                await SyncCourseHierarchySqlAsync(course);
+                return true;
+            }
+            return false;
         }
 
         public async Task<bool> ReorderCurriculumItemsAsync(string courseId, string sectionId, List<string> orderedItemIds)
@@ -528,7 +651,21 @@ namespace CourseService.Services
             var section = course?.Sections.FirstOrDefault(s => s.Id == sectionId);
             if (section == null || course == null) return false;
 
+            NormalizeCourseHierarchy(course);
+            section = course.Sections.First(s => s.Id == sectionId);
             section.Items = CourseDomainRules.ReorderItems(section.Items, orderedItemIds);
+            // Update OrderIndex inside chapters too and avoid overwriting the newly ordered sequence
+            var orderMap = section.Items.Select((item, idx) => (item.Id, idx)).ToDictionary(x => x.Id, x => x.idx, StringComparer.Ordinal);
+            foreach (var ch in section.Chapters)
+            {
+                foreach (var content in ch.Contents)
+                {
+                    if (orderMap.TryGetValue(content.Id, out var newIdx))
+                        content.OrderIndex = newIdx;
+                }
+                ch.Contents = ch.Contents.OrderBy(i => i.OrderIndex).ToList();
+            }
+
             long expectedVersion = course.Version;
             course.UpdatedAt = DateTime.UtcNow;
             course.Version++;
@@ -536,7 +673,12 @@ namespace CourseService.Services
             var result = await _mongoDb.Courses.ReplaceOneAsync(
                 c => c.CourseId == courseId && c.Version == expectedVersion,
                 course);
-            return result.MatchedCount > 0;
+            if (result.MatchedCount > 0)
+            {
+                await SyncCourseHierarchySqlAsync(course);
+                return true;
+            }
+            return false;
         }
 
         // ==========================================
@@ -592,6 +734,7 @@ namespace CourseService.Services
                 ? catalog.Topics.FirstOrDefault(t => t.Id == request.TopicId)?.Name
                 : null;
 
+            var defaultLang = await ResolveStudentPreferredLanguageAsync(userId, request.Language, ct);
             var session = new CoursePracticeTestSession
             {
                 CourseId = courseId,
@@ -602,27 +745,11 @@ namespace CourseService.Services
                 TopicName = topName,
                 DifficultyId = string.IsNullOrWhiteSpace(request.DifficultyId) ? null : request.DifficultyId.Trim(),
                 Status = "InProgress",
+                DefaultLanguage = defaultLang,
                 TotalQuestions = selected.Count,
                 MaxScore = selected.Count,
                 StartedAtUtc = DateTime.UtcNow,
-                Items = selected.Select((q, qIdx) => new CoursePracticeQuestionItem
-                {
-                    QuestionId = q.Id,
-                    QuestionNo = qIdx + 1,
-                    QuestionText = q.QuestionText,
-                    Type = q.Type,
-                    Options = q.Options.Select((o, oIdx) => new CoursePracticeOptionItem
-                    {
-                        Id = o.Id,
-                        OptionNo = oIdx + 1,
-                        Text = o.Text
-                    }).ToList(),
-                    CodeSnippet = q.CodeSnippet,
-                    ImageUrl = q.ImageUrl,
-                    CorrectAnswer = q.CorrectAnswer,
-                    CorrectOptions = q.CorrectOptions ?? new List<string>(),
-                    Explanation = q.Explanation
-                }).ToList()
+                Items = selected.Select((q, qIdx) => MapPracticeItem(q, qIdx + 1)).ToList()
             };
 
             await _mongoDb.PracticeTestSessions.InsertOneAsync(session, cancellationToken: ct);
@@ -773,28 +900,42 @@ namespace CourseService.Services
             topicName = s.TopicName ?? "All Topics",
             difficultyId = s.DifficultyId,
             status = s.Status,
+            defaultLanguage = LanguageNormalizer.Normalize(s.DefaultLanguage),
+            questionLanguagePreferences = s.QuestionLanguagePreferences ?? new Dictionary<string, string>(),
             totalQuestions = s.TotalQuestions,
             score = s.Score,
             maxScore = s.MaxScore,
             percentage = s.Percentage,
             startedAtUtc = s.StartedAtUtc,
             submittedAtUtc = s.SubmittedAtUtc,
-            items = s.Items.Select(item => new
+            items = s.Items.Select(item =>
             {
-                questionId = item.QuestionId,
-                questionNo = item.QuestionNo,
-                questionText = item.QuestionText,
-                type = item.Type,
-                options = item.Options,
-                codeSnippet = item.CodeSnippet,
-                imageUrl = item.ImageUrl,
-                selectedOption = item.SelectedOption,
-                selectedOptions = item.SelectedOptions,
-                textAnswer = item.TextAnswer,
-                isCorrect = includeAnswers ? item.IsCorrect : false,
-                correctAnswer = includeAnswers ? item.CorrectAnswer : null,
-                correctOptions = includeAnswers ? item.CorrectOptions : new List<string>(),
-                explanation = includeAnswers ? item.Explanation : null
+                var qLang = (s.QuestionLanguagePreferences != null && s.QuestionLanguagePreferences.TryGetValue(item.QuestionId, out var pref))
+                    ? LanguageNormalizer.Normalize(pref, s.DefaultLanguage)
+                    : LanguageNormalizer.Normalize(s.DefaultLanguage);
+                return new
+                {
+                    questionId = item.QuestionId,
+                    questionNo = item.QuestionNo,
+                    selectedLanguage = qLang,
+                    questionText = item.QuestionText,
+                    questionTextHi = item.QuestionTextHi,
+                    instructions = item.Instructions,
+                    instructionsHi = item.InstructionsHi,
+                    availableLanguages = item.AvailableLanguages ?? new List<string> { "en" },
+                    type = item.Type,
+                    options = item.Options,
+                    codeSnippet = item.CodeSnippet,
+                    imageUrl = item.ImageUrl,
+                    selectedOption = item.SelectedOption,
+                    selectedOptions = item.SelectedOptions,
+                    textAnswer = item.TextAnswer,
+                    isCorrect = includeAnswers ? item.IsCorrect : false,
+                    correctAnswer = includeAnswers ? item.CorrectAnswer : null,
+                    correctOptions = includeAnswers ? item.CorrectOptions : new List<string>(),
+                    explanation = includeAnswers ? item.Explanation : null,
+                    explanationHi = includeAnswers ? item.ExplanationHi : null
+                };
             }).ToList()
         };
     }
