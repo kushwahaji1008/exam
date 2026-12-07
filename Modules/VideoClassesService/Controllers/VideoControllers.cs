@@ -351,7 +351,7 @@ namespace VideoClassesService.Controllers
             if (canManage || VideoAuthorizationHelper.IsAdmin(User))
                 return (true, lesson, course, string.Empty);
 
-            bool isPublished = course == null || course.Status == CourseStatus.Published;
+            bool isPublished = course != null && course.Status == CourseStatus.Published;
             if (isPublished && (lesson.IsFree || (course != null && course.IsFree)))
                 return (true, lesson, course, string.Empty);
 

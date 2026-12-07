@@ -149,7 +149,34 @@ namespace ExamService.Services
         public async Task<bool> DeleteSeriesAsync(string seriesId)
         {
             var result = await _mongoDb.ExamSeries.DeleteOneAsync(s => s.SeriesId == seriesId);
-            return result.DeletedCount > 0;
+            if (result.DeletedCount <= 0)
+                return false;
+
+            var orphanedExams = await _mongoDb.Exams
+                .Find(e => e.ExamSeriesId == seriesId)
+                .Project(e => new { e.Id, e.ExamId })
+                .ToListAsync();
+
+            if (orphanedExams.Count > 0)
+            {
+                await _mongoDb.Exams.UpdateManyAsync(
+                    e => e.ExamSeriesId == seriesId,
+                    Builders<Exam>.Update
+                        .Set(e => e.ExamSeriesId, string.Empty)
+                        .Set(e => e.UpdatedAt, DateTime.UtcNow));
+
+                if (_seriesPort != null)
+                {
+                    foreach (var ex in orphanedExams)
+                    {
+                        var canonical = string.IsNullOrWhiteSpace(ex.ExamId) ? ex.Id : ex.ExamId;
+                        if (!string.IsNullOrWhiteSpace(canonical))
+                            await _seriesPort.RemoveExamSeriesMappingSqlAsync(canonical);
+                    }
+                }
+            }
+
+            return true;
         }
 
         public async Task<(bool Success, string Message)> AddExamToSeriesAsync(string seriesId, string examId)

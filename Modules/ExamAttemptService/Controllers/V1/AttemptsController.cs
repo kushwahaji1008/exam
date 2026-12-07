@@ -598,6 +598,9 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Admin,SuperAdmin")]
         public async Task<IActionResult> InvalidateAttempt(string attemptId, [FromQuery] string? reason = null)
         {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var success = await _attemptService.InvalidateAttemptAsync(attemptId, reason ?? "Invalidated by administrator");
             return success ? Ok(new { message = "Attempt invalidated" }) : NotFound(new { message = "Attempt not found" });
         }
@@ -606,6 +609,9 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Admin,SuperAdmin")]
         public async Task<IActionResult> RestoreAttempt(string attemptId)
         {
+            var (_, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: true);
+            if (error != null) return error;
+
             var success = await _attemptService.RestoreAttemptAsync(attemptId);
             return success ? Ok(new { message = "Attempt restored" }) : NotFound(new { message = "Attempt not found" });
         }

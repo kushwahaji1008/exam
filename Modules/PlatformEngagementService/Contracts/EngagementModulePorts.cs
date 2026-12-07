@@ -92,5 +92,12 @@ public interface IEngagementDirectoryAndCatalogPort
 
     Task<CatalogAnalyticsSnapshot> GetCatalogAnalyticsSnapshotAsync(CancellationToken ct = default);
 
+    Task<CatalogCourseSummary?> GetCourseSummaryAsync(string courseId, CancellationToken ct = default);
+
+    Task<List<CatalogCourseSummary>> GetStudentEnrolledCourseSummariesAsync(
+        string userId,
+        IEnumerable<string>? additionalCourseIds = null,
+        CancellationToken ct = default);
+
     Task<MongoHealthSummary> GetMongoHealthSummaryAsync(CancellationToken ct = default);
 }

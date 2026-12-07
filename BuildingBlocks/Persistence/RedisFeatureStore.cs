@@ -10,6 +10,11 @@ namespace ExamPlatform.BuildingBlocks.Persistence;
 /// </summary>
 public sealed class RedisFeatureStore
 {
+    private const string AtomicZAddWithTtlLua =
+        "redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2]); redis.call('PEXPIRE', KEYS[1], ARGV[3]); return 1;";
+    private const string AtomicZIncrByWithTtlLua =
+        "local n = redis.call('ZINCRBY', KEYS[1], ARGV[1], ARGV[2]); redis.call('PEXPIRE', KEYS[1], ARGV[3]); return n;";
+
     private readonly IConnectionMultiplexer? _redis;
     private readonly ILogger<RedisFeatureStore> _logger;
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, double>> _memSortedSets = new(StringComparer.Ordinal);
@@ -30,9 +35,17 @@ public sealed class RedisFeatureStore
             try
             {
                 var db = _redis.GetDatabase();
-                await db.SortedSetAddAsync(key, member, score);
                 if (ttl.HasValue)
-                    await db.KeyExpireAsync(key, ttl.Value);
+                {
+                    await db.ScriptEvaluateAsync(
+                        AtomicZAddWithTtlLua,
+                        new RedisKey[] { key },
+                        new RedisValue[] { score, member, Math.Max(1000, (long)ttl.Value.TotalMilliseconds) });
+                }
+                else
+                {
+                    await db.SortedSetAddAsync(key, member, score);
+                }
                 return;
             }
             catch (Exception ex)
@@ -52,9 +65,16 @@ public sealed class RedisFeatureStore
             try
             {
                 var db = _redis.GetDatabase();
-                var next = await db.SortedSetIncrementAsync(key, member, delta);
                 if (ttl.HasValue)
-                    await db.KeyExpireAsync(key, ttl.Value);
+                {
+                    var res = await db.ScriptEvaluateAsync(
+                        AtomicZIncrByWithTtlLua,
+                        new RedisKey[] { key },
+                        new RedisValue[] { delta, member, Math.Max(1000, (long)ttl.Value.TotalMilliseconds) });
+                    var parsed = double.TryParse(res.ToString(), System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : delta;
+                    return (long)Math.Round(parsed);
+                }
+                var next = await db.SortedSetIncrementAsync(key, member, delta);
                 return (long)Math.Round(next);
             }
             catch (Exception ex)

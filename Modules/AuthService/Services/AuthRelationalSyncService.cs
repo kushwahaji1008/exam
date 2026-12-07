@@ -141,7 +141,10 @@ public sealed class AuthRelationalSyncService
             ttl = TimeSpan.FromHours(2);
 
         if (_cache != null)
+        {
+            await _cache.RemoveAsync($"auth:valid_jti:{jti}", ct);
             await _cache.SetAsync($"auth:revoked_jti:{jti}", "1", ttl, ct);
+        }
 
         if (_dbFactory != null && !string.IsNullOrWhiteSpace(userId))
         {

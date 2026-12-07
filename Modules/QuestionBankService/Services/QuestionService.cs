@@ -619,13 +619,28 @@ namespace QuestionBankService.Services
 
         #region 6. Subjects
 
-        public async Task<List<Subject>> GetSubjectsAsync(string? categoryId = null) =>
-            string.IsNullOrWhiteSpace(categoryId)
+        public async Task<List<Subject>> GetSubjectsAsync(string? categoryId = null)
+        {
+            if (string.IsNullOrWhiteSpace(categoryId) && _cache != null)
+            {
+                return await _cache.GetOrCreateAsync(
+                    "qb:subjects:all",
+                    ct => _mongoDb.Subjects.Find(_ => true).SortBy(s => s.Name).ToListAsync(ct),
+                    TimeSpan.FromMinutes(5)) ?? new List<Subject>();
+            }
+
+            return string.IsNullOrWhiteSpace(categoryId)
                 ? await _mongoDb.Subjects.Find(_ => true).SortBy(s => s.Name).ToListAsync()
                 : await _mongoDb.Subjects.Find(s => s.CategoryId == categoryId).SortBy(s => s.Name).ToListAsync();
+        }
 
         public async Task<Subject?> GetSubjectByIdAsync(string id) => await _mongoDb.Subjects.Find(s => s.Id == id).FirstOrDefaultAsync();
-        public async Task<Subject> CreateSubjectAsync(Subject subject) { await _mongoDb.Subjects.InsertOneAsync(subject); return subject; }
+        public async Task<Subject> CreateSubjectAsync(Subject subject)
+        {
+            await _mongoDb.Subjects.InsertOneAsync(subject);
+            if (_cache != null) await _cache.RemoveAsync("qb:subjects:all");
+            return subject;
+        }
 
         public async Task<bool> UpdateSubjectAsync(string id, Subject subject)
         {
@@ -634,10 +649,16 @@ namespace QuestionBankService.Services
             subject.Id = id;
             subject.CreatedAt = existing.CreatedAt;
             var res = await _mongoDb.Subjects.ReplaceOneAsync(s => s.Id == id, subject);
+            if (res.MatchedCount > 0 && _cache != null) await _cache.RemoveAsync("qb:subjects:all");
             return res.MatchedCount > 0;
         }
 
-        public async Task<bool> DeleteSubjectAsync(string id) { var res = await _mongoDb.Subjects.DeleteOneAsync(s => s.Id == id); return res.DeletedCount > 0; }
+        public async Task<bool> DeleteSubjectAsync(string id)
+        {
+            var res = await _mongoDb.Subjects.DeleteOneAsync(s => s.Id == id);
+            if (res.DeletedCount > 0 && _cache != null) await _cache.RemoveAsync("qb:subjects:all");
+            return res.DeletedCount > 0;
+        }
 
         #endregion
 

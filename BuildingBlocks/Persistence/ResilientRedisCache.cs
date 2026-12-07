@@ -20,11 +20,12 @@ public sealed class ResilientRedisCache : IPlatformCache
 
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
 
+    private const int LockStripeCount = 1024;
     private readonly IMemoryCache _localCache;
     private readonly ILogger<ResilientRedisCache> _logger;
     private readonly IConnectionMultiplexer? _redis;
     private readonly string _prefix;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim[] _lockStripes = Enumerable.Range(0, LockStripeCount).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly ConcurrentDictionary<string, (long Count, DateTime ExpiresAtUtc)> _localCounters = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> _localGenerations = new(StringComparer.Ordinal);
 
@@ -166,7 +167,8 @@ public sealed class ResilientRedisCache : IPlatformCache
             return existing;
 
         var fullKey = FullKey(key);
-        var gate = _locks.GetOrAdd(fullKey, _ => new SemaphoreSlim(1, 1));
+        var stripeIndex = (uint)StringComparer.Ordinal.GetHashCode(fullKey) % LockStripeCount;
+        var gate = _lockStripes[stripeIndex];
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -279,6 +281,14 @@ public sealed class ResilientRedisCache : IPlatformCache
 
         Interlocked.Increment(ref _fallbackServed);
         var now = DateTime.UtcNow;
+        if (_localCounters.Count > 2048)
+        {
+            foreach (var kv in _localCounters)
+            {
+                if (kv.Value.ExpiresAtUtc <= now)
+                    _localCounters.TryRemove(kv.Key, out _);
+            }
+        }
         var entry = _localCounters.AddOrUpdate(
             fullKey,
             _ => (1L, now.Add(window)),

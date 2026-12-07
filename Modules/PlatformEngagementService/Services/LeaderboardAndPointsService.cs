@@ -10,21 +10,39 @@ namespace PlatformEngagementService.Services;
 
 public sealed class LeaderboardAndPointsService
 {
+    private const string PointRulesCacheKey = "lb:point_rules:all";
     private readonly IDbContextFactory<PlatformRelationalDbContext> _dbFactory;
     private readonly IEngagementDirectoryAndCatalogPort _directory;
     private readonly RedisFeatureStore _redis;
     private readonly GamificationService? _gamification;
+    private readonly IPlatformCache? _cache;
 
     public LeaderboardAndPointsService(
         IDbContextFactory<PlatformRelationalDbContext> dbFactory,
         IEngagementDirectoryAndCatalogPort directory,
         RedisFeatureStore redis,
-        GamificationService? gamification = null)
+        GamificationService? gamification = null,
+        IPlatformCache? cache = null)
     {
         _dbFactory = dbFactory;
         _directory = directory;
         _redis = redis;
         _gamification = gamification;
+        _cache = cache;
+    }
+
+    public async Task<List<SqlPointRule>> GetCachedRulesAsync(PlatformRelationalDbContext db, CancellationToken ct)
+    {
+        if (_cache != null)
+        {
+            var cached = await _cache.GetOrCreateAsync(
+                PointRulesCacheKey,
+                async c => await db.PointRules.AsNoTracking().OrderBy(r => r.RuleKey).ToListAsync(c),
+                TimeSpan.FromMinutes(10),
+                ct);
+            if (cached != null) return cached;
+        }
+        return await db.PointRules.AsNoTracking().OrderBy(r => r.RuleKey).ToListAsync(ct);
     }
 
     public async Task<int> AwardPointsAsync(
@@ -53,7 +71,8 @@ public sealed class LeaderboardAndPointsService
 
         var (_, _, _, weekKey, monthKey) = EngagementSqlHelper.GetCalendarKeys(now, effectiveTz);
 
-        var rule = await db.PointRules.FirstOrDefaultAsync(r => r.RuleKey == ruleKey && r.IsActive, ct);
+        var allRules = await GetCachedRulesAsync(db, ct);
+        var rule = allRules.FirstOrDefault(r => string.Equals(r.RuleKey, ruleKey, StringComparison.OrdinalIgnoreCase) && r.IsActive);
         if (rule == null)
             return 0;
 
@@ -398,7 +417,7 @@ public sealed class LeaderboardAndPointsService
     public async Task<List<SqlPointRule>> GetPointRulesAsync(CancellationToken ct = default)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(ct);
-        return await db.PointRules.AsNoTracking().OrderBy(r => r.RuleKey).ToListAsync(ct);
+        return await GetCachedRulesAsync(db, ct);
     }
 
     public async Task<(bool Found, SqlPointRule? Rule)> UpdatePointRuleAsync(
@@ -417,6 +436,7 @@ public sealed class LeaderboardAndPointsService
         rule.UpdatedAtUtc = DateTime.UtcNow;
 
         await db.SaveChangesAsync(ct);
+        if (_cache != null) await _cache.RemoveAsync(PointRulesCacheKey, ct);
         return (true, rule);
     }
 

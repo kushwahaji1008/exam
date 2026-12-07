@@ -36,6 +36,10 @@ namespace CourseService.Services
                 new CreateIndexOptions { Name = "idx_courses_status_popular" }), _logger, cancellationToken);
 
             await MongoIndexHelper.EnsureIndexAsync(Courses, new CreateIndexModel<Course>(
+                Builders<Course>.IndexKeys.Descending(c => c.CreatedAt),
+                new CreateIndexOptions { Name = "idx_courses_createdAt_desc" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(Courses, new CreateIndexModel<Course>(
                 Builders<Course>.IndexKeys.Ascending(c => c.CreatedBy),
                 new CreateIndexOptions { Name = "idx_courses_createdBy" }), _logger, cancellationToken);
 
@@ -57,6 +61,10 @@ namespace CourseService.Services
             await MongoIndexHelper.EnsureIndexAsync(CourseAssessments, new CreateIndexModel<CourseAssessment>(
                 Builders<CourseAssessment>.IndexKeys.Ascending(a => a.CourseId).Ascending(a => a.ChapterId),
                 new CreateIndexOptions { Name = "idx_course_assessments_course_chapter" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(CourseAssessments, new CreateIndexModel<CourseAssessment>(
+                Builders<CourseAssessment>.IndexKeys.Ascending(a => a.CourseId).Ascending(a => a.IsArchived).Ascending(a => a.IsPublished),
+                new CreateIndexOptions { Name = "idx_course_assessments_course_pub" }), _logger, cancellationToken);
 
             await MongoIndexHelper.EnsureIndexAsync(CourseAssessmentAttempts, new CreateIndexModel<CourseAssessmentAttempt>(
                 Builders<CourseAssessmentAttempt>.IndexKeys.Ascending(a => a.AttemptId),

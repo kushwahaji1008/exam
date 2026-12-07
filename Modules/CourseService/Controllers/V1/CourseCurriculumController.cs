@@ -15,15 +15,18 @@ namespace CourseService.Controllers.V1
     {
         private readonly CourseManagementService _courseService;
         private readonly ICourseEnrollmentLookup? _enrollmentLookup;
+        private readonly ICourseMediaSigner? _mediaSigner;
         private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public CourseCurriculumController(
             CourseManagementService courseService,
             ICourseEnrollmentLookup? enrollmentLookup = null,
+            ICourseMediaSigner? mediaSigner = null,
             IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _courseService = courseService;
             _enrollmentLookup = enrollmentLookup;
+            _mediaSigner = mediaSigner;
             _scopeAuth = scopeAuth;
         }
 
@@ -47,15 +50,22 @@ namespace CourseService.Controllers.V1
             if (course.Status != CourseStatus.Published && !hasAccess)
                 return NotFound();
 
-            var items = section.Items.OrderBy(i => i.OrderIndex).Select(i => new CurriculumItem
+            var items = section.Items.OrderBy(i => i.OrderIndex).Select(i =>
             {
-                Id = i.Id,
-                Title = i.Title,
-                Type = i.Type,
-                ContentUrl = (hasAccess || (!string.IsNullOrEmpty(userId) && i.IsFreePreview)) ? i.ContentUrl : string.Empty,
-                OrderIndex = i.OrderIndex,
-                IsFreePreview = i.IsFreePreview,
-                DurationSeconds = i.DurationSeconds
+                var rawUrl = (hasAccess || (!string.IsNullOrEmpty(userId) && i.IsFreePreview)) ? i.ContentUrl : string.Empty;
+                var signedUrl = !string.IsNullOrEmpty(rawUrl) && !string.IsNullOrEmpty(userId) && _mediaSigner != null
+                    ? _mediaSigner.SignMediaUrl(rawUrl, userId)
+                    : rawUrl;
+                return new CurriculumItem
+                {
+                    Id = i.Id,
+                    Title = i.Title,
+                    Type = i.Type,
+                    ContentUrl = signedUrl,
+                    OrderIndex = i.OrderIndex,
+                    IsFreePreview = i.IsFreePreview,
+                    DurationSeconds = i.DurationSeconds
+                };
             });
 
             return Ok(items);

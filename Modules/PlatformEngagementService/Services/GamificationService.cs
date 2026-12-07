@@ -8,18 +8,78 @@ namespace PlatformEngagementService.Services;
 
 public sealed class GamificationService
 {
+    private const string ConfigCacheKey = "gamif:config:default";
+    private const string LevelsCacheKey = "gamif:levels:active";
+    private const string BadgesCacheKey = "gamif:badges:active";
+    private static readonly TimeSpan ConfigCacheTtl = TimeSpan.FromMinutes(10);
+
     private readonly IDbContextFactory<PlatformRelationalDbContext> _dbFactory;
     private readonly IEngagementDirectoryAndCatalogPort _directory;
     private readonly IRealtimeNotificationDispatcher? _notifier;
+    private readonly IPlatformCache? _cache;
 
     public GamificationService(
         IDbContextFactory<PlatformRelationalDbContext> dbFactory,
         IEngagementDirectoryAndCatalogPort directory,
-        IRealtimeNotificationDispatcher? notifier = null)
+        IRealtimeNotificationDispatcher? notifier = null,
+        IPlatformCache? cache = null)
     {
         _dbFactory = dbFactory;
         _directory = directory;
         _notifier = notifier;
+        _cache = cache;
+    }
+
+    private async Task<SqlGamificationConfig> GetCachedConfigAsync(PlatformRelationalDbContext db, CancellationToken ct)
+    {
+        if (_cache != null)
+        {
+            var cached = await _cache.GetOrCreateAsync(
+                ConfigCacheKey,
+                async c => await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(x => x.ConfigKey == "DEFAULT", c) ?? new SqlGamificationConfig(),
+                ConfigCacheTtl,
+                ct);
+            if (cached != null) return cached;
+        }
+        return await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
+            ?? new SqlGamificationConfig();
+    }
+
+    private async Task<List<SqlLevelDefinition>> GetCachedActiveLevelsAsync(PlatformRelationalDbContext db, CancellationToken ct)
+    {
+        if (_cache != null)
+        {
+            var cached = await _cache.GetOrCreateAsync(
+                LevelsCacheKey,
+                async c => await db.LevelDefinitions.AsNoTracking().Where(l => l.IsActive).OrderBy(l => l.SortOrder).ThenBy(l => l.MinPoints).ToListAsync(c),
+                ConfigCacheTtl,
+                ct);
+            if (cached != null) return cached;
+        }
+        return await db.LevelDefinitions.AsNoTracking().Where(l => l.IsActive).OrderBy(l => l.SortOrder).ThenBy(l => l.MinPoints).ToListAsync(ct);
+    }
+
+    private async Task<List<SqlBadgeDefinition>> GetCachedActiveBadgesAsync(PlatformRelationalDbContext db, CancellationToken ct)
+    {
+        if (_cache != null)
+        {
+            var cached = await _cache.GetOrCreateAsync(
+                BadgesCacheKey,
+                async c => await db.BadgeDefinitions.AsNoTracking().Where(b => b.IsActive).OrderBy(b => b.DisplayOrder).ToListAsync(c),
+                ConfigCacheTtl,
+                ct);
+            if (cached != null) return cached;
+        }
+        return await db.BadgeDefinitions.AsNoTracking().Where(b => b.IsActive).OrderBy(b => b.DisplayOrder).ToListAsync(ct);
+    }
+
+    private async Task InvalidateMetadataCacheAsync(CancellationToken ct)
+    {
+        if (_cache == null) return;
+        await Task.WhenAll(
+            _cache.RemoveAsync(ConfigCacheKey, ct),
+            _cache.RemoveAsync(LevelsCacheKey, ct),
+            _cache.RemoveAsync(BadgesCacheKey, ct));
     }
 
     public async Task<object> GetStudentGamificationSummaryAsync(string userId, CancellationToken ct = default)
@@ -29,19 +89,11 @@ public sealed class GamificationService
         var profile = await db.StudentStudyProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.UserId == userId, ct)
             ?? new SqlStudentStudyProfile { UserId = userId };
 
-        var config = await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
-            ?? new SqlGamificationConfig();
+        var config = await GetCachedConfigAsync(db, ct);
 
-        var levels = await db.LevelDefinitions.AsNoTracking()
-            .Where(l => l.IsActive)
-            .OrderBy(l => l.SortOrder)
-            .ThenBy(l => l.MinPoints)
-            .ToListAsync(ct);
+        var levels = await GetCachedActiveLevelsAsync(db, ct);
 
-        var badgeDefs = await db.BadgeDefinitions.AsNoTracking()
-            .Where(b => b.IsActive)
-            .OrderBy(b => b.DisplayOrder)
-            .ToListAsync(ct);
+        var badgeDefs = await GetCachedActiveBadgesAsync(db, ct);
 
         var earnedBadges = await db.StudentBadges.AsNoTracking()
             .Where(b => b.UserId == userId)
@@ -148,7 +200,7 @@ public sealed class GamificationService
         if (profile == null)
             return (0, null, "BEGINNER", "Beginner");
 
-        var badgeDefs = await db.BadgeDefinitions.Where(b => b.IsActive).OrderBy(b => b.DisplayOrder).ToListAsync(ct);
+        var badgeDefs = await GetCachedActiveBadgesAsync(db, ct);
         var earnedSet = (await db.StudentBadges
             .Where(b => b.UserId == userId)
             .Select(b => b.BadgeKey)
@@ -249,13 +301,8 @@ public sealed class GamificationService
         }
 
         // Level Progression Evaluation (Promotions & Configurable Non-Inactivity Demotions)
-        var config = await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
-            ?? new SqlGamificationConfig();
-        var levels = await db.LevelDefinitions.AsNoTracking()
-            .Where(l => l.IsActive)
-            .OrderBy(l => l.SortOrder)
-            .ThenBy(l => l.MinPoints)
-            .ToListAsync(ct);
+        var config = await GetCachedConfigAsync(db, ct);
+        var levels = await GetCachedActiveLevelsAsync(db, ct);
 
         if (levels.Count == 0)
             return (newlyAwarded, null, profile.CurrentLevelKey, profile.CurrentLevelName);
@@ -458,6 +505,7 @@ public sealed class GamificationService
         existing.UpdatedAtUtc = DateTime.UtcNow;
 
         await db.SaveChangesAsync(ct);
+        await InvalidateMetadataCacheAsync(ct);
         return existing;
     }
 
@@ -470,6 +518,7 @@ public sealed class GamificationService
         existing.IsActive = false;
         existing.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
+        await InvalidateMetadataCacheAsync(ct);
         return true;
     }
 
@@ -499,14 +548,14 @@ public sealed class GamificationService
         existing.UpdatedAtUtc = DateTime.UtcNow;
 
         await db.SaveChangesAsync(ct);
+        await InvalidateMetadataCacheAsync(ct);
         return (true, existing);
     }
 
     public async Task<SqlGamificationConfig> GetSettingsAsync(CancellationToken ct = default)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(ct);
-        return await db.GamificationConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.ConfigKey == "DEFAULT", ct)
-            ?? new SqlGamificationConfig();
+        return await GetCachedConfigAsync(db, ct);
     }
 
     public async Task<SqlGamificationConfig> UpdateSettingsAsync(
@@ -533,6 +582,7 @@ public sealed class GamificationService
         existing.UpdatedAtUtc = DateTime.UtcNow;
 
         await db.SaveChangesAsync(ct);
+        await InvalidateMetadataCacheAsync(ct);
         return existing;
     }
 }

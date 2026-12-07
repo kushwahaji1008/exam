@@ -82,7 +82,9 @@ namespace StorageService.Services
                 if (response.Status == Google.Apis.Upload.UploadStatus.Failed)
                     throw new InvalidOperationException("Google Drive upload failed.");
 
-                fileId = request.ResponseBody.Id;
+                fileId = request.ResponseBody?.Id ?? string.Empty;
+                if (string.IsNullOrEmpty(fileId))
+                    throw new InvalidOperationException("Google Drive upload succeeded without returning a file ID.");
             }
 
             if (_allowPublicRead || string.Equals(folderName, "profiles", StringComparison.OrdinalIgnoreCase))
@@ -100,19 +102,30 @@ namespace StorageService.Services
 
         public async Task<bool> DeleteFileAsync(string fileUrl)
         {
-            if (!_isConfigured || _driveService == null)
+            if (!_isConfigured || _driveService == null || string.IsNullOrWhiteSpace(fileUrl))
                 return false;
 
             try
             {
-                var fileId = fileUrl.Split("id=").LastOrDefault();
-                if (string.IsNullOrEmpty(fileId)) return false;
+                string? fileId = null;
+                if (Uri.TryCreate(fileUrl, UriKind.Absolute, out var uri))
+                {
+                    var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query);
+                    if (query.TryGetValue("id", out var idVals))
+                        fileId = idVals.FirstOrDefault();
+                }
+                else
+                {
+                    fileId = fileUrl.Split("id=", StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Split('&')[0];
+                }
+                if (string.IsNullOrWhiteSpace(fileId)) return false;
 
                 await _driveService.Files.Delete(fileId).ExecuteAsync();
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                _logger.LogWarning(ex, "Failed deleting Google Drive file {FileUrl}.", fileUrl);
                 return false;
             }
         }

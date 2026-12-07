@@ -140,9 +140,9 @@ public partial class ExamSeriesManagementService
 
         if (string.Equals(type, "Video", StringComparison.OrdinalIgnoreCase))
         {
-            var ytErr = YouTubeUrlHelper.RequireValidWatchUrl(contentUrl, nameof(request.ContentUrl));
-            if (!string.IsNullOrWhiteSpace(ytErr))
-                return (false, ytErr, null);
+            if (!YouTubeUrlHelper.TryNormalizeWatchUrl(contentUrl, out var canonicalVideoUrl))
+                return (false, "Invalid YouTube video URL.", null);
+            contentUrl = canonicalVideoUrl;
         }
         else if (string.Equals(type, "Note", StringComparison.OrdinalIgnoreCase))
         {
@@ -202,9 +202,9 @@ public partial class ExamSeriesManagementService
 
         if (string.Equals(mat.Type, "Video", StringComparison.OrdinalIgnoreCase))
         {
-            var ytErr = YouTubeUrlHelper.RequireValidWatchUrl(mat.ContentUrl, nameof(mat.ContentUrl));
-            if (!string.IsNullOrWhiteSpace(ytErr))
-                return (false, ytErr, null);
+            if (!YouTubeUrlHelper.TryNormalizeWatchUrl(mat.ContentUrl, out var canonicalVideoUrl))
+                return (false, "Invalid YouTube video URL.", null);
+            mat.ContentUrl = canonicalVideoUrl;
         }
 
         mat.UpdatedAt = DateTime.UtcNow;

@@ -144,10 +144,11 @@ public class CourseAssessmentsController : ControllerBase
         if (course == null) return NotFound(new { message = "Course not found." });
 
         var userId = CourseAuthorizationHelper.GetUserId(User);
-        if (!await CanStudentAccessCourseAsync(course, userId, ct))
+        bool isStaff = await CourseAuthorizationHelper.CanManageCourseAsync(course, User, _scopeAuth, "assessments", ct);
+        if (!isStaff && !await CanStudentAccessCourseAsync(course, userId, ct))
             return Forbid();
 
-        var detail = await _courseService.GetAssessmentDetailForStudentAsync(course.CourseId, assessmentId, userId, ct);
+        var detail = await _courseService.GetAssessmentDetailForStudentAsync(course.CourseId, assessmentId, userId, isStaff, ct);
         return detail != null ? Ok(new { success = true, data = detail }) : NotFound(new { message = "Assessment not found." });
     }
 

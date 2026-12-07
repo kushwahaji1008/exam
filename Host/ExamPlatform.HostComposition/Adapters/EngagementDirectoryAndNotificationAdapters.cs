@@ -291,6 +291,96 @@ public sealed class EngagementDirectoryAdapter : IEngagementDirectoryAndCatalogP
             results);
     }
 
+    public async Task<CatalogCourseSummary?> GetCourseSummaryAsync(string courseId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(courseId)) return null;
+
+        var c = await _courseDb.Courses
+            .Find(x => x.CourseId == courseId || x.Id == courseId)
+            .Project(x => new
+            {
+                x.CourseId,
+                x.Title,
+                x.Level,
+                x.CreatedBy,
+                x.Status,
+                x.CoursePrice,
+                x.DiscountCoursePrice,
+                x.Sections
+            })
+            .FirstOrDefaultAsync(ct);
+        if (c == null) return null;
+
+        var itemIds = (c.Sections ?? new List<CourseSection>())
+            .SelectMany(s => s.Items ?? new List<CurriculumItem>())
+            .Select(i => i.Id)
+            .ToList();
+
+        return new CatalogCourseSummary(
+            c.CourseId,
+            c.Title,
+            c.Level.ToString(),
+            c.CreatedBy,
+            c.Status == CourseStatus.Published,
+            c.CoursePrice,
+            c.DiscountCoursePrice,
+            itemIds.Count,
+            itemIds);
+    }
+
+    public async Task<List<CatalogCourseSummary>> GetStudentEnrolledCourseSummariesAsync(
+        string userId,
+        IEnumerable<string>? additionalCourseIds = null,
+        CancellationToken ct = default)
+    {
+        var enrolledCourseIds = await _enrollmentDb.Enrollments
+            .Find(e => e.UserId == userId && e.Status == EnrollmentStatus.Active)
+            .Project(e => e.CourseId)
+            .ToListAsync(ct);
+
+        var targetIds = enrolledCourseIds
+            .Concat(additionalCourseIds ?? Array.Empty<string>())
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (targetIds.Count == 0)
+            return new List<CatalogCourseSummary>();
+
+        var rows = await _courseDb.Courses
+            .Find(c => targetIds.Contains(c.CourseId) || targetIds.Contains(c.Id))
+            .Project(c => new
+            {
+                c.CourseId,
+                c.Title,
+                c.Level,
+                c.CreatedBy,
+                c.Status,
+                c.CoursePrice,
+                c.DiscountCoursePrice,
+                c.Sections
+            })
+            .ToListAsync(ct);
+
+        return rows.Select(c =>
+        {
+            var itemIds = (c.Sections ?? new List<CourseSection>())
+                .SelectMany(s => s.Items ?? new List<CurriculumItem>())
+                .Select(i => i.Id)
+                .ToList();
+            return new CatalogCourseSummary(
+                c.CourseId,
+                c.Title,
+                c.Level.ToString(),
+                c.CreatedBy,
+                c.Status == CourseStatus.Published,
+                c.CoursePrice,
+                c.DiscountCoursePrice,
+                itemIds.Count,
+                itemIds);
+        }).ToList();
+    }
+
     public async Task<MongoHealthSummary> GetMongoHealthSummaryAsync(CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();

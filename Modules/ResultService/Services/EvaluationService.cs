@@ -429,20 +429,25 @@ namespace ResultService.Services
 
             if (res.ModifiedCount > 0)
             {
-                foreach (var r in eligible)
+                var wonTransition = res.ModifiedCount == eligible.Count
+                    ? eligible
+                    : eligible.Where(e =>
+                        _mongoDb.Results.Find(r => r.Id == e.Id && r.PublishedAt == now).Any()).ToList();
+
+                foreach (var r in wonTransition)
                 {
                     await MarkResponseSheetDeclaredAsync(r.Id, now);
                 }
 
                 if (_evaluationSource != null)
                 {
-                    foreach (var r in eligible)
+                    foreach (var r in wonTransition)
                     {
                         await _evaluationSource.NotifyResultPublishedAsync(r.UserId, r.ExamId, r.TotalScore, r.MaxScore, r.IsPassed);
                     }
                 }
 
-                foreach (var r in eligible)
+                foreach (var r in wonTransition)
                 {
                     await EnqueuePostEvaluationJobsAsync(r.ExamId, r.Id, r.AttemptId, r.IsPassed);
                     await RecordPublishedExamPerformancePointsAsync(r, null, null);
@@ -737,21 +742,39 @@ namespace ResultService.Services
                 .Where(r => r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
                 .ToList();
 
-            var publishedAll = await _mongoDb.Results
-                .Find(r => r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
-                .SortByDescending(r => r.PublishedAt)
-                .Project(r => new
-                {
-                    r.Id,
-                    r.ExamId,
-                    r.UserId,
-                    r.TotalScore,
-                    r.MaxScore,
-                    r.IsPassed,
-                    r.PublishedAt,
-                    r.CalculatedAt
-                })
+            var recentPublishedExamIds = await _mongoDb.Results
+                .Aggregate()
+                .Match(r => r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
+                .Group(r => r.ExamId, g => new { ExamId = g.Key, LatestPub = g.Max(x => x.PublishedAt) })
+                .SortByDescending(x => x.LatestPub)
+                .Limit(50)
+                .Project(x => x.ExamId)
                 .ToListAsync();
+
+            var targetExamIds = myPublishedResults
+                .Select(r => r.ExamId)
+                .Concat(recentPublishedExamIds)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var publishedAll = targetExamIds.Count > 0
+                ? await _mongoDb.Results
+                    .Find(r => targetExamIds.Contains(r.ExamId) && r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
+                    .SortByDescending(r => r.PublishedAt)
+                    .Project(r => new
+                    {
+                        r.Id,
+                        r.ExamId,
+                        r.UserId,
+                        r.TotalScore,
+                        r.MaxScore,
+                        r.IsPassed,
+                        r.PublishedAt,
+                        r.CalculatedAt
+                    })
+                    .ToListAsync()
+                : new();
 
             var groupedByExam = publishedAll
                 .GroupBy(r => r.ExamId, StringComparer.Ordinal)

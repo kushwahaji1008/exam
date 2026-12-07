@@ -290,7 +290,6 @@ namespace ResultService.Controllers
             if (pdfBytes == null)
                 return NotFound(new { message = "Response sheet PDF could not be generated." });
 
-            Response.Headers.ContentDisposition = $"attachment; filename=\"ResponseSheet_{result.ExamId}_{result.UserId}.pdf\"";
             return File(pdfBytes, "application/pdf", $"ResponseSheet_{result.ExamId}_{result.UserId}.pdf");
         }
 

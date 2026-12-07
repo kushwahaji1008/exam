@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using ResultService.Models;
@@ -13,14 +14,24 @@ namespace ResultService.Controllers
     public class ResultQueriesController : ControllerBase
     {
         private readonly EvaluationService _evalService;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ResultQueriesController(EvaluationService evalService)
+        public ResultQueriesController(EvaluationService evalService, IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _evalService = evalService;
+            _scopeAuth = scopeAuth;
         }
 
-        private string? GetUserId() => User.FindFirst("userId")?.Value;
+        private string? GetUserId() => User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        private string? GetUserRole() => User.FindFirst(ClaimTypes.Role)?.Value ?? User.FindFirst("role")?.Value;
         private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+
+        private async Task<bool> CanViewUnpublishedExamAsync(string examId)
+        {
+            if (!IsStaff()) return false;
+            if (_scopeAuth == null || User.IsInRole("SuperAdmin")) return true;
+            return await _scopeAuth.CanAccessExamAsync(examId, GetUserId(), GetUserRole());
+        }
 
         [HttpGet("users/{userId}/results")]
         public async Task<IActionResult> GetUserResults(string userId)
@@ -41,8 +52,11 @@ namespace ResultService.Controllers
 
         [HttpGet("exams/{examId}/results")]
         [Authorize(Roles = "Admin,SuperAdmin,Teacher")]
-        public async Task<IActionResult> GetExamResults(string examId) =>
-            Ok(await _evalService.GetResultsByExamAsync(examId));
+        public async Task<IActionResult> GetExamResults(string examId)
+        {
+            if (!await CanViewUnpublishedExamAsync(examId)) return Forbid();
+            return Ok(await _evalService.GetResultsByExamAsync(examId));
+        }
 
         [HttpGet("my-ranks")]
         public async Task<IActionResult> GetMyRanks()
@@ -57,7 +71,7 @@ namespace ResultService.Controllers
         [HttpGet("exams/{examId}/ranking")]
         public async Task<IActionResult> GetExamRanking(string examId)
         {
-            var ranks = await _evalService.GetExamLeaderboardAsync(examId, 50, includeUnpublished: IsStaff());
+            var ranks = await _evalService.GetExamLeaderboardAsync(examId, 50, includeUnpublished: await CanViewUnpublishedExamAsync(examId));
             return Ok(new { ranks });
         }
 
@@ -69,7 +83,7 @@ namespace ResultService.Controllers
                 examId,
                 GetUserId(),
                 safeTop,
-                includeUnpublished: IsStaff());
+                includeUnpublished: await CanViewUnpublishedExamAsync(examId));
             return Ok(new
             {
                 examId = data.ExamId,

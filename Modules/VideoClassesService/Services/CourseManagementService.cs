@@ -54,6 +54,13 @@ namespace VideoClassesService.Services
             var existing = await GetCourseByIdAsync(courseId);
             if (existing == null) return false;
             updatedCourse.Id = existing.Id;
+            updatedCourse.InstructorId = existing.InstructorId;
+            updatedCourse.InstructorName = existing.InstructorName;
+            updatedCourse.Status = existing.Status;
+            updatedCourse.ChapterIds = existing.ChapterIds;
+            updatedCourse.TotalStudentsEnrolled = existing.TotalStudentsEnrolled;
+            updatedCourse.AverageRating = existing.AverageRating;
+            updatedCourse.TotalRatings = existing.TotalRatings;
             updatedCourse.CreatedAt = existing.CreatedAt;
             updatedCourse.UpdatedAt = DateTime.UtcNow;
             var result = await _mongoDb.Courses.ReplaceOneAsync(c => c.Id == courseId, updatedCourse);
@@ -108,6 +115,8 @@ namespace VideoClassesService.Services
             var existing = await GetChapterByIdAsync(chapterId);
             if (existing == null) return false;
             updatedChapter.Id = existing.Id;
+            updatedChapter.CourseId = existing.CourseId;
+            updatedChapter.LessonIds = existing.LessonIds;
             updatedChapter.CreatedAt = existing.CreatedAt;
             var result = await _mongoDb.Chapters.ReplaceOneAsync(c => c.Id == chapterId, updatedChapter);
             return result.MatchedCount > 0;
@@ -212,6 +221,9 @@ namespace VideoClassesService.Services
             NormalizeLessonMediaUrls(updatedLesson);
             updatedLesson.Id = existing.Id;
             updatedLesson.ChapterId = existing.ChapterId;
+            updatedLesson.ViewCount = existing.ViewCount;
+            updatedLesson.IsLive = existing.IsLive;
+            updatedLesson.LiveStreamUrl = existing.LiveStreamUrl;
             updatedLesson.CreatedAt = existing.CreatedAt;
             var result = await _mongoDb.Lessons.ReplaceOneAsync(l => l.Id == lessonId, updatedLesson);
             return result.MatchedCount > 0;

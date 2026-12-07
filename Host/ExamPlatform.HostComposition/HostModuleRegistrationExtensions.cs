@@ -124,7 +124,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<StorageService.Services.MongoDbService>());
         services.AddSingleton<StorageService.Services.MediaTicketService>();
         services.AddSingleton<StorageService.Services.LocalStorageService>();
-        services.AddScoped<StorageService.Services.GoogleDriveStorageService>();
+        services.AddSingleton<StorageService.Services.GoogleDriveStorageService>();
         services.AddScoped<StorageService.Services.IProfileAvatarSyncPort, ProfileAvatarSyncAdapter>();
         services.AddScoped<StorageService.Services.IStorageService, StorageService.Services.SmartStorageService>();
         services.AddScoped<CourseService.Services.ICourseMediaSigner, PlatformMediaSignerAdapter>();

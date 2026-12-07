@@ -153,7 +153,7 @@ namespace CourseService.Services
         }
 
         public async Task<Course?> GetCourseByIdAsync(string courseId) =>
-            await _mongoDb.Courses.Find(c => c.CourseId == courseId).FirstOrDefaultAsync();
+            await _mongoDb.Courses.Find(c => c.CourseId == courseId || c.Id == courseId).FirstOrDefaultAsync();
 
         public async Task<bool> DeleteCourseAsync(string courseId)
         {
@@ -379,8 +379,11 @@ namespace CourseService.Services
                 }
             };
 
-            var update = Builders<Course>.Update.Push(c => c.Sections, newSection).Set(c => c.UpdatedAt, DateTime.UtcNow);
-            await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);
+            var update = Builders<Course>.Update
+                .Push(c => c.Sections, newSection)
+                .Inc(c => c.Version, 1)
+                .Set(c => c.UpdatedAt, DateTime.UtcNow);
+            await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == course.CourseId, update);
             var reloaded = await GetCourseByIdAsync(courseId);
             if (reloaded != null) await SyncCourseHierarchySqlAsync(reloaded);
             return newSection.Id;

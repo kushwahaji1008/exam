@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using StorageService.Models;
@@ -40,7 +41,8 @@ namespace StorageService.Controllers.V1
             _avatarSyncPort = avatarSyncPort;
         }
 
-        private string? GetUserId() => User.FindFirst("userId")?.Value;
+        private string? GetUserId() =>
+            User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
         private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
 
         private async Task<(string? Url, IActionResult? Error)> UploadValidatedImageAsync(IFormFile? file, string folder, string ownerUserId)
@@ -175,7 +177,7 @@ namespace StorageService.Controllers.V1
             else
             {
                 Response.Headers["Content-Disposition"] = "inline";
-                Response.Headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate, max-age=0";
+                Response.Headers["Cache-Control"] = "private, no-cache, max-age=0";
                 Response.Headers["Pragma"] = "no-cache";
                 Response.Headers["X-Content-Type-Options"] = "nosniff";
             }
@@ -244,7 +246,7 @@ namespace StorageService.Controllers.V1
         {
             var header = new byte[12];
             using var stream = file.OpenReadStream();
-            int read = await stream.ReadAsync(header.AsMemory(0, header.Length));
+            int read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false);
 
             return ext switch
             {
@@ -259,10 +261,11 @@ namespace StorageService.Controllers.V1
 
         private static async Task<bool> HasValidPdfSignatureAsync(IFormFile file)
         {
-            var header = new byte[5];
+            var header = new byte[1024];
             using var stream = file.OpenReadStream();
-            int read = await stream.ReadAsync(header.AsMemory(0, header.Length));
-            return read >= 5 && header[0] == '%' && header[1] == 'P' && header[2] == 'D' && header[3] == 'F' && header[4] == '-';
+            int read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false);
+            if (read < 5) return false;
+            return header.AsSpan(0, read).IndexOf("%PDF-"u8) >= 0;
         }
     }
 

@@ -52,7 +52,7 @@ namespace StorageService.Services
         {
             if (string.IsNullOrWhiteSpace(fileUrl)) return false;
 
-            if (fileUrl.StartsWith("/api/v1/files/download/", StringComparison.OrdinalIgnoreCase))
+            if (MediaTicketService.TryParseLocalDownloadPath(fileUrl, out _, out _))
                 return await _localStorage.DeleteFileAsync(fileUrl);
 
             if (IsGoogleDriveActive())

@@ -39,6 +39,18 @@ namespace ExamAttemptService.Services
                 }), _logger, cancellationToken);
 
             await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+                Builders<ExamAttempt>.IndexKeys.Ascending(a => a.ExamId).Ascending(a => a.StudentId),
+                new CreateIndexOptions { Name = "idx_attempts_exam_student" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+                Builders<ExamAttempt>.IndexKeys.Ascending(a => a.ExamId).Ascending(a => a.Status),
+                new CreateIndexOptions { Name = "idx_attempts_exam_status" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
+                Builders<ExamAttempt>.IndexKeys.Descending(a => a.StartedAt),
+                new CreateIndexOptions { Name = "idx_attempts_startedAt_desc" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(ExamAttempts, new CreateIndexModel<ExamAttempt>(
                 Builders<ExamAttempt>.IndexKeys.Ascending(a => a.Status).Ascending(a => a.ExpiresAt),
                 new CreateIndexOptions { Name = "idx_attempts_status_expires" }), _logger, cancellationToken);
 

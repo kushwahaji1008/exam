@@ -70,6 +70,27 @@ namespace ExamService.Services
                 await _cache.RemoveAsync(ExamCacheKey(k));
         }
 
+        private async Task InvalidateExamFamilyCachesAsync(string rootId, string? extraKey = null)
+        {
+            if (_cache == null || string.IsNullOrWhiteSpace(rootId)) return;
+
+            var siblingIds = await _mongoDb.Exams
+                .Find(e => e.ExamId == rootId || e.ParentExamId == rootId)
+                .Project(e => new { e.Id, e.ExamId })
+                .ToListAsync();
+
+            var keys = new HashSet<string>(StringComparer.Ordinal) { rootId };
+            if (!string.IsNullOrWhiteSpace(extraKey)) keys.Add(extraKey);
+            foreach (var s in siblingIds)
+            {
+                if (!string.IsNullOrWhiteSpace(s.Id)) keys.Add(s.Id);
+                if (!string.IsNullOrWhiteSpace(s.ExamId)) keys.Add(s.ExamId);
+            }
+
+            foreach (var k in keys)
+                await _cache.RemoveAsync(ExamCacheKey(k));
+        }
+
         private static FilterDefinition<Exam> ExamKeyFilter(string examId) =>
             Builders<Exam>.Filter.Or(
                 Builders<Exam>.Filter.Eq(e => e.ExamId, examId),
@@ -1054,10 +1075,11 @@ namespace ExamService.Services
 
             var rootId = original.ParentExamId ?? original.ExamId;
 
-            var existingVersionStrings = await _mongoDb.Exams
+            var existingVersions = await _mongoDb.Exams
                 .Find(e => e.ExamId == rootId || e.ParentExamId == rootId)
-                .Project(e => e.Version)
+                .Project(e => new { e.Id, e.ExamId, e.Version })
                 .ToListAsync();
+            var existingVersionStrings = existingVersions.Select(v => v.Version).ToList();
 
             await _mongoDb.Exams.UpdateManyAsync(
                 e => e.ExamId == rootId || e.ParentExamId == rootId,
@@ -1077,6 +1099,17 @@ namespace ExamService.Services
             original.InstructionsHtml = ExamDomainRules.SanitizeInstructionsHtml(original.InstructionsHtml);
 
             await _mongoDb.Exams.InsertOneAsync(original);
+            if (_cache != null)
+            {
+                var keys = new HashSet<string>(StringComparer.Ordinal) { examId, rootId };
+                foreach (var v in existingVersions)
+                {
+                    if (!string.IsNullOrWhiteSpace(v.Id)) keys.Add(v.Id);
+                    if (!string.IsNullOrWhiteSpace(v.ExamId)) keys.Add(v.ExamId);
+                }
+                foreach (var k in keys)
+                    await _cache.RemoveAsync(ExamCacheKey(k));
+            }
             return original.ExamId;
         }
 
@@ -1096,7 +1129,7 @@ namespace ExamService.Services
                 .Set(e => e.UpdatedAt, DateTime.UtcNow);
             var result = await _mongoDb.Exams.UpdateOneAsync(e => e.Id == versionExam.Id, update);
             if (result.MatchedCount > 0)
-                await InvalidateExamCacheAsync(examId, versionExam);
+                await InvalidateExamFamilyCachesAsync(rootId, examId);
             return result.MatchedCount > 0;
         }
 

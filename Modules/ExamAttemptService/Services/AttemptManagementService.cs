@@ -62,14 +62,16 @@ namespace ExamAttemptService.Services
                 ? exam.ExamId
                 : examId;
 
-            // Return existing active attempt idempotently unless it has already passed its deadline
-            var existingActive = await _mongoDb.ExamAttempts
-                .Find(a => a.ExamId == canonicalExamId && a.StudentId == studentId &&
-                           (a.Status == AttemptStatus.NotStarted ||
-                            a.Status == AttemptStatus.InProgress ||
-                            a.Status == AttemptStatus.Paused ||
-                            a.Status == AttemptStatus.Submitting))
-                .FirstOrDefaultAsync();
+            // Single query checks both active attempt resume and single-attempt enforcement via idx_attempts_exam_student
+            var existingAttempts = await _mongoDb.ExamAttempts
+                .Find(a => a.ExamId == canonicalExamId && a.StudentId == studentId)
+                .ToListAsync();
+
+            var existingActive = existingAttempts.FirstOrDefault(a =>
+                a.Status == AttemptStatus.NotStarted ||
+                a.Status == AttemptStatus.InProgress ||
+                a.Status == AttemptStatus.Paused ||
+                a.Status == AttemptStatus.Submitting);
 
             if (existingActive != null)
             {
@@ -78,10 +80,7 @@ namespace ExamAttemptService.Services
             }
 
             // Single-attempt policy: a user can take a given exam only once (no re-exam allowed)
-            var existingPrior = await _mongoDb.ExamAttempts
-                .Find(a => a.ExamId == canonicalExamId && a.StudentId == studentId)
-                .FirstOrDefaultAsync();
-            if (existingPrior != null)
+            if (existingAttempts.Count > 0)
             {
                 return (false, "Re-exam is not allowed. You can take each exam only once.", null);
             }
@@ -881,7 +880,7 @@ namespace ExamAttemptService.Services
                         .AddToSet(a => a.VisitedQuestions, questionId)
                         .Set(a => a.LastSyncedAt, utcNow));
             }
-            else
+            else if (!attempt.LastSyncedAt.HasValue || (utcNow - attempt.LastSyncedAt.Value).TotalSeconds >= 20)
             {
                 await _mongoDb.ExamAttempts.UpdateOneAsync(
                     a => a.Id == attemptId,
@@ -1163,7 +1162,9 @@ namespace ExamAttemptService.Services
                 Timestamp = _dateTimeProvider.UtcNow
             };
 
-            await _mongoDb.AttemptActivityLogs.InsertOneAsync(logEntry);
+            await _mongoDb.AttemptActivityLogs
+                .WithWriteConcern(WriteConcern.W1)
+                .InsertOneAsync(logEntry);
             return true;
         }
 

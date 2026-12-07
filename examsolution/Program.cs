@@ -233,13 +233,6 @@ if (builder.Configuration.GetValue<bool?>("Worker:RunBackgroundWorkersInApiHost"
 
 var app = builder.Build();
 
-app.Use(async (context, next) =>
-{
-    Console.WriteLine($"[API HIT] {DateTime.Now:HH:mm:ss} {context.Request.Method} {context.Request.Path}");
-    await next();
-    Console.WriteLine($"[API DONE] Status: {context.Response.StatusCode}");
-});
-
 app.UseForwardedHeaders();
 app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseMiddleware<UnifiedExceptionMiddleware>();

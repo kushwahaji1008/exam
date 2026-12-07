@@ -43,6 +43,18 @@ public class MongoDbService : IMongoIndexDefinitionProvider
             new CreateIndexOptions { Unique = true, Name = "idx_users_userId" }), _logger, cancellationToken);
 
         await MongoIndexHelper.EnsureIndexAsync(Users, new CreateIndexModel<User>(
+            Builders<User>.IndexKeys.Ascending(u => u.IsDeleted).Ascending(u => u.EmailNormalized),
+            new CreateIndexOptions { Name = "idx_users_deleted_email_norm" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Users, new CreateIndexModel<User>(
+            Builders<User>.IndexKeys.Ascending(u => u.IsDeleted).Ascending(u => u.PendingEmail),
+            new CreateIndexOptions { Sparse = true, Name = "idx_users_deleted_pending_email" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Users, new CreateIndexModel<User>(
+            Builders<User>.IndexKeys.Ascending(u => u.IsDeleted).Descending(u => u.CreatedAt),
+            new CreateIndexOptions { Name = "idx_users_deleted_createdAt" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Users, new CreateIndexModel<User>(
             Builders<User>.IndexKeys.Ascending(u => u.IsDeleted).Ascending(u => u.Role).Ascending(u => u.IsActive).Descending(u => u.CreatedAt),
             new CreateIndexOptions { Name = "idx_users_deleted_role_active" }), _logger, cancellationToken);
 

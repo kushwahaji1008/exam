@@ -7,10 +7,12 @@ namespace AuthService.Services
     public class AuditService
     {
         private readonly MongoDbService _mongoDb;
+        private readonly ILogger<AuditService>? _logger;
 
-        public AuditService(MongoDbService mongoDb)
+        public AuditService(MongoDbService mongoDb, ILogger<AuditService>? logger = null)
         {
             _mongoDb = mongoDb;
+            _logger = logger;
         }
 
         // ==========================================
@@ -78,7 +80,14 @@ namespace AuthService.Services
                 IpAddress = ipAddress,
                 UserAgent = userAgent
             };
-            await _mongoDb.AuditLogs.InsertOneAsync(log);
+            try
+            {
+                await _mongoDb.AuditLogs.WithWriteConcern(WriteConcern.W1).InsertOneAsync(log);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "Non-fatal audit log write failure for user {UserId} ({ActionType}).", userId, actionType);
+            }
         }
 
         // ==========================================
@@ -142,7 +151,14 @@ namespace AuthService.Services
                 Details = details,
                 IpAddress = ipAddress
             };
-            await _mongoDb.SecurityEvents.InsertOneAsync(securityEvent);
+            try
+            {
+                await _mongoDb.SecurityEvents.WithWriteConcern(WriteConcern.W1).InsertOneAsync(securityEvent);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "Non-fatal security event log write failure for user {UserId} ({EventType}).", userId, eventType);
+            }
         }
     }
 }

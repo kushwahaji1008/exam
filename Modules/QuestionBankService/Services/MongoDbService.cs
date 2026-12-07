@@ -31,6 +31,22 @@ public class MongoDbService : IMongoIndexDefinitionProvider
             new CreateIndexOptions { Name = "idx_questions_bank_list" }), _logger, cancellationToken);
 
         await MongoIndexHelper.EnsureIndexAsync(Questions, new CreateIndexModel<Question>(
+            Builders<Question>.IndexKeys
+                .Ascending(q => q.IsDeleted)
+                .Ascending(q => q.IsActive)
+                .Ascending(q => q.IsExamExclusive)
+                .Ascending(q => q.Status)
+                .Descending(q => q.CreatedAt),
+            new CreateIndexOptions { Name = "idx_questions_active_deleted_list" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Questions, new CreateIndexModel<Question>(
+            Builders<Question>.IndexKeys
+                .Ascending(q => q.SubtopicId)
+                .Ascending(q => q.ChapterId)
+                .Ascending(q => q.CourseId),
+            new CreateIndexOptions { Sparse = true, Name = "idx_questions_extended_taxonomy" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Questions, new CreateIndexModel<Question>(
             Builders<Question>.IndexKeys.Ascending(q => q.CategoryId).Ascending(q => q.SubjectId).Ascending(q => q.TopicId),
             new CreateIndexOptions { Name = "idx_questions_cat_subj_topic" }), _logger, cancellationToken);
 

@@ -3,6 +3,7 @@ using CourseService.Services;
 using EnrollmentService.Services;
 using ExamAttemptService.Models;
 using ExamAttemptService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Common;
 using ExamPlatform.BuildingBlocks.Persistence.Relational;
 using ExamService.Controllers.V1;
@@ -1477,17 +1478,20 @@ public sealed class StaffResultsOverviewAdapter : IStaffResultsOverviewPort
     private readonly ExamAttemptService.Services.MongoDbService _attemptDb;
     private readonly ResultService.Services.MongoDbService _resultDb;
     private readonly AuthService.Services.MongoDbService _authDb;
+    private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
     public StaffResultsOverviewAdapter(
         ExamService.Services.MongoDbService examDb,
         ExamAttemptService.Services.MongoDbService attemptDb,
         ResultService.Services.MongoDbService resultDb,
-        AuthService.Services.MongoDbService authDb)
+        AuthService.Services.MongoDbService authDb,
+        IStaffScopeAuthorizationPort? scopeAuth = null)
     {
         _examDb = examDb;
         _attemptDb = attemptDb;
         _resultDb = resultDb;
         _authDb = authDb;
+        _scopeAuth = scopeAuth;
     }
 
     public async Task<List<StaffExamResultSummaryDto>> GetStaffExamResultSummariesAsync(
@@ -1543,6 +1547,9 @@ public sealed class StaffResultsOverviewAdapter : IStaffResultsOverviewPort
     {
         if (string.IsNullOrWhiteSpace(examId) || string.IsNullOrWhiteSpace(callerUserId))
             return false;
+
+        if (_scopeAuth != null)
+            return await _scopeAuth.CanAccessExamAsync(examId, callerUserId, "Teacher", cancellationToken);
 
         var exam = await _examDb.Exams
             .Find(e => e.ExamId == examId || e.Id == examId)

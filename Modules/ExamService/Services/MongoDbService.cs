@@ -47,6 +47,22 @@ public class MongoDbService : IMongoIndexDefinitionProvider
             new CreateIndexOptions { Sparse = true, Name = "idx_exams_parent_version" }), _logger, cancellationToken);
 
         await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Descending(e => e.CreatedAt),
+            new CreateIndexOptions { Name = "idx_exams_createdAt_desc" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.CourseId),
+            new CreateIndexOptions { Sparse = true, Name = "idx_exams_courseId" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.CreatedBy),
+            new CreateIndexOptions { Name = "idx_exams_createdBy" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
+            Builders<Exam>.IndexKeys.Ascending(e => e.AllowedStudents),
+            new CreateIndexOptions { Sparse = true, Name = "idx_exams_allowedStudents" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(Exams, new CreateIndexModel<Exam>(
             Builders<Exam>.IndexKeys.Ascending(e => e.ExamSeriesId).Descending(e => e.CreatedAt),
             new CreateIndexOptions { Sparse = true, Name = "idx_exams_seriesId" }), _logger, cancellationToken);
 
@@ -57,6 +73,14 @@ public class MongoDbService : IMongoIndexDefinitionProvider
         await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
             Builders<ExamSeries>.IndexKeys.Ascending(s => s.IsPublished).Descending(s => s.CreatedAt),
             new CreateIndexOptions { Name = "idx_exam_series_published" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
+            Builders<ExamSeries>.IndexKeys.Ascending(s => s.ExamIds),
+            new CreateIndexOptions { Name = "idx_exam_series_examIds" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
+            Builders<ExamSeries>.IndexKeys.Ascending(s => s.AssignedTeacherIds),
+            new CreateIndexOptions { Name = "idx_exam_series_assignedTeachers" }), _logger, cancellationToken);
 
         await MongoIndexHelper.EnsureIndexAsync(ExamSeries, new CreateIndexModel<ExamSeries>(
             Builders<ExamSeries>.IndexKeys.Ascending(s => s.IsArchived).Descending(s => s.CreatedAt),

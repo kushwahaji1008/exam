@@ -1,5 +1,7 @@
+using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -67,8 +69,9 @@ public static class RelationalDatabaseExtensions
             {
                 DataSource = sqlitePath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
-                Cache = SqliteCacheMode.Shared,
-                DefaultTimeout = 10
+                Cache = SqliteCacheMode.Default,
+                DefaultTimeout = 10,
+                Pooling = true
             };
             optionsSnapshot.Provider = "SqliteFallback";
             optionsSnapshot.ConnectionString = csb.ToString();
@@ -93,6 +96,7 @@ public static class RelationalDatabaseExtensions
                 {
                     sqlite.CommandTimeout(30);
                 });
+                builder.AddInterceptors(SqlitePragmaConnectionInterceptor.Instance);
             }
         }
 
@@ -270,4 +274,27 @@ public sealed class RelationalMigrationHostedService : IHostedService
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+internal sealed class SqlitePragmaConnectionInterceptor : DbConnectionInterceptor
+{
+    private const string ConnectionPragmas = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;";
+    public static readonly SqlitePragmaConnectionInterceptor Instance = new();
+
+    public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = ConnectionPragmas;
+        cmd.ExecuteNonQuery();
+    }
+
+    public override async Task ConnectionOpenedAsync(
+        DbConnection connection,
+        ConnectionEndEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = ConnectionPragmas;
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 }

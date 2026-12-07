@@ -166,8 +166,16 @@ namespace VideoClassesService.Services
                 return false; // Full
             }
 
+            var fb = Builders<LiveClass>.Filter;
+            var filter = fb.And(
+                fb.Eq(l => l.Id, liveClassId),
+                fb.Ne(l => l.Status, LiveClassStatus.Cancelled),
+                fb.Or(
+                    fb.AnyEq(l => l.AttendeeIds, studentId),
+                    fb.SizeLt(l => l.AttendeeIds, liveClass.MaxAttendees)));
+
             var update = Builders<LiveClass>.Update.AddToSet(l => l.AttendeeIds, studentId);
-            var result = await _mongoDb.LiveClasses.UpdateOneAsync(l => l.Id == liveClassId, update);
+            var result = await _mongoDb.LiveClasses.UpdateOneAsync(filter, update);
 
             return result.MatchedCount > 0;
         }
@@ -227,10 +235,14 @@ namespace VideoClassesService.Services
                 option.Votes++;
             }
 
-            var update = Builders<LiveClass>.Update.Set(l => l.Polls, liveClass.Polls);
-            var result = await _mongoDb.LiveClasses.UpdateOneAsync(l => l.Id == liveClassId, update);
+            var fb = Builders<LiveClass>.Filter;
+            var pollFilter = fb.And(
+                fb.Eq(l => l.Id, liveClassId),
+                fb.ElemMatch(l => l.Polls, p => p.Id == pollId && p.IsActive));
+            var update = Builders<LiveClass>.Update.Set("Polls.$.Options", poll.Options);
+            var result = await _mongoDb.LiveClasses.UpdateOneAsync(pollFilter, update);
 
-            return result.ModifiedCount > 0;
+            return result.MatchedCount > 0;
         }
     }
 }

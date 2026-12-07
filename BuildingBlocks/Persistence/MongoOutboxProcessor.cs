@@ -147,63 +147,73 @@ public static class MongoOutboxProcessor
             }
             catch (Exception ex)
             {
-                var nextRetry = msg.RetryCount + 1;
-                var shouldDeadLetter = nextRetry >= Math.Max(1, maxRetries);
-
-                if (shouldDeadLetter)
+                try
                 {
-                    await dlq.InsertOneAsync(new DeadLetterOutboxMessage
+                    var nextRetry = msg.RetryCount + 1;
+                    var shouldDeadLetter = nextRetry >= Math.Max(1, maxRetries);
+
+                    if (shouldDeadLetter)
                     {
-                        OriginalMessageId = msg.Id,
-                        SourceCollection = outboxCollectionName,
-                        ConsumerName = consumerName,
-                        EventType = msg.EventType,
-                        PayloadJson = msg.PayloadJson,
-                        CorrelationId = msg.CorrelationId,
-                        IdempotencyKey = msg.IdempotencyKey,
-                        RetryCount = nextRetry,
-                        LastError = ex.Message,
-                        OccurredOnUtc = msg.OccurredOnUtc,
-                        MovedAtUtc = DateTime.UtcNow
-                    }, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                        await dlq.InsertOneAsync(new DeadLetterOutboxMessage
+                        {
+                            OriginalMessageId = msg.Id,
+                            SourceCollection = outboxCollectionName,
+                            ConsumerName = consumerName,
+                            EventType = msg.EventType,
+                            PayloadJson = msg.PayloadJson,
+                            CorrelationId = msg.CorrelationId,
+                            IdempotencyKey = msg.IdempotencyKey,
+                            RetryCount = nextRetry,
+                            LastError = ex.Message,
+                            OccurredOnUtc = msg.OccurredOnUtc,
+                            MovedAtUtc = DateTime.UtcNow
+                        }, cancellationToken: CancellationToken.None).ConfigureAwait(false);
 
-                    await outbox.UpdateOneAsync(
-                        o => o.Id == msg.Id,
-                        Builders<OutboxMessage>.Update
-                            .Set(o => o.Status, OutboxMessageStatus.DeadLettered)
-                            .Set(o => o.RetryCount, nextRetry)
-                            .Set(o => o.LockedUntilUtc, default)
-                            .Set(o => o.LastError, ex.Message),
-                        cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                        await outbox.UpdateOneAsync(
+                            o => o.Id == msg.Id,
+                            Builders<OutboxMessage>.Update
+                                .Set(o => o.Status, OutboxMessageStatus.DeadLettered)
+                                .Set(o => o.RetryCount, nextRetry)
+                                .Set(o => o.LockedUntilUtc, default)
+                                .Set(o => o.LastError, ex.Message),
+                            cancellationToken: CancellationToken.None).ConfigureAwait(false);
 
-                    deadLettered++;
-                    logger?.LogError(
-                        ex,
-                        "Outbox message {MessageId} ({EventType}) from {Collection} moved to dead_letter_outbox after {Retries} retries.",
-                        msg.Id, msg.EventType, outboxCollectionName, nextRetry);
+                        deadLettered++;
+                        logger?.LogError(
+                            ex,
+                            "Outbox message {MessageId} ({EventType}) from {Collection} moved to dead_letter_outbox after {Retries} retries.",
+                            msg.Id, msg.EventType, outboxCollectionName, nextRetry);
+                    }
+                    else
+                    {
+                        var multiplier = 1 << Math.Min(6, nextRetry - 1);
+                        var baseMs = effectiveBaseDelay.TotalMilliseconds * multiplier;
+                        var jitterMs = Random.Shared.Next(0, Math.Max(1, (int)(effectiveBaseDelay.TotalMilliseconds * 0.4)));
+                        var cappedDelay = TimeSpan.FromMilliseconds(Math.Min(TimeSpan.FromMinutes(5).TotalMilliseconds, baseMs + jitterMs));
+
+                        await outbox.UpdateOneAsync(
+                            o => o.Id == msg.Id,
+                            Builders<OutboxMessage>.Update
+                                .Set(o => o.Status, OutboxMessageStatus.Pending)
+                                .Set(o => o.RetryCount, nextRetry)
+                                .Set(o => o.LockedUntilUtc, default)
+                                .Set(o => o.NextAttemptAtUtc, DateTime.UtcNow.Add(cappedDelay))
+                                .Set(o => o.LastError, ex.Message),
+                            cancellationToken: CancellationToken.None).ConfigureAwait(false);
+
+                        retried++;
+                        logger?.LogWarning(
+                            ex,
+                            "Outbox message {MessageId} ({EventType}) failed (attempt {Retry}/{MaxRetries}); rescheduled in {DelayMs}ms.",
+                            msg.Id, msg.EventType, nextRetry, maxRetries, (int)cappedDelay.TotalMilliseconds);
+                    }
                 }
-                else
+                catch (Exception retryEx)
                 {
-                    var multiplier = 1 << Math.Min(6, nextRetry - 1);
-                    var baseMs = effectiveBaseDelay.TotalMilliseconds * multiplier;
-                    var jitterMs = Random.Shared.Next(0, Math.Max(1, (int)(effectiveBaseDelay.TotalMilliseconds * 0.4)));
-                    var cappedDelay = TimeSpan.FromMilliseconds(Math.Min(TimeSpan.FromMinutes(5).TotalMilliseconds, baseMs + jitterMs));
-
-                    await outbox.UpdateOneAsync(
-                        o => o.Id == msg.Id,
-                        Builders<OutboxMessage>.Update
-                            .Set(o => o.Status, OutboxMessageStatus.Pending)
-                            .Set(o => o.RetryCount, nextRetry)
-                            .Set(o => o.LockedUntilUtc, default)
-                            .Set(o => o.NextAttemptAtUtc, DateTime.UtcNow.Add(cappedDelay))
-                            .Set(o => o.LastError, ex.Message),
-                        cancellationToken: CancellationToken.None).ConfigureAwait(false);
-
-                    retried++;
-                    logger?.LogWarning(
-                        ex,
-                        "Outbox message {MessageId} ({EventType}) failed (attempt {Retry}/{MaxRetries}); rescheduled in {DelayMs}ms.",
-                        msg.Id, msg.EventType, nextRetry, maxRetries, (int)cappedDelay.TotalMilliseconds);
+                    logger?.LogError(
+                        retryEx,
+                        "Failed to persist retry/DLQ state for outbox message {MessageId} ({EventType}) from {Collection}.",
+                        msg.Id, msg.EventType, outboxCollectionName);
                 }
             }
         }

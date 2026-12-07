@@ -101,11 +101,6 @@ namespace AuthService.Services
             if (existingUser != null && existingUser.IsEmailVerified)
                 return (false, "User with this email is already registered and verified.");
 
-            string generatedOtp = GenerateOtp();
-            DateTime expiryTime = DateTime.UtcNow.AddMinutes(10);
-            string hashedPassword = AuthRelationalSyncService.HashPassword(request.Password);
-            bool isApproved = (request.Role == UserRole.Student);
-
             User? referrer = null;
             if (!string.IsNullOrWhiteSpace(request.ReferralCode))
             {
@@ -120,6 +115,11 @@ namespace AuthService.Services
                 if (referrer.Email.Equals(normalizedEmail, StringComparison.OrdinalIgnoreCase))
                     return (false, "You cannot use your own referral code.");
             }
+
+            string generatedOtp = GenerateOtp();
+            DateTime expiryTime = DateTime.UtcNow.AddMinutes(10);
+            string hashedPassword = AuthRelationalSyncService.HashPassword(request.Password);
+            bool isApproved = (request.Role == UserRole.Student);
 
             if (existingUser != null && !existingUser.IsEmailVerified)
             {
@@ -341,14 +341,23 @@ namespace AuthService.Services
 
             user.ReferralCode = await EnsureReferralCodeAsync(user);
 
+            var now = DateTime.UtcNow;
             var newSession = CreateSession();
             var activeSessions = CleanupExpiredSessions(user.Sessions);
             activeSessions.Add(newSession);
 
+            user.EmailNormalized = normalizedEmail;
+            user.UserNameNormalized = IdentityDomainRules.NormalizeIdentifier(user.UserName);
+            user.LastLoginAt = now;
+            user.FailedLoginAttempts = 0;
+            user.IsLocked = false;
+            user.LockoutEnd = null;
+            user.Sessions = activeSessions;
+
             var update = Builders<User>.Update
-                .Set(u => u.EmailNormalized, normalizedEmail)
-                .Set(u => u.UserNameNormalized, IdentityDomainRules.NormalizeIdentifier(user.UserName))
-                .Set(u => u.LastLoginAt, DateTime.UtcNow)
+                .Set(u => u.EmailNormalized, user.EmailNormalized)
+                .Set(u => u.UserNameNormalized, user.UserNameNormalized)
+                .Set(u => u.LastLoginAt, user.LastLoginAt)
                 .Set(u => u.FailedLoginAttempts, 0)
                 .Set(u => u.IsLocked, false)
                 .Set(u => u.LockoutEnd, null)
@@ -356,7 +365,7 @@ namespace AuthService.Services
 
             await _mongoDb.Users.UpdateOneAsync(u => u.UserId == user.UserId, update);
             if (_relationalSync != null)
-                await _relationalSync.SyncUserByIdAsync(user.UserId);
+                await _relationalSync.SyncUserAsync(user);
 
             if (_auditService != null)
                 await _auditService.LogAuditAsync(user.UserId, "UserLoggedIn", $"User logged in (session {newSession.SessionId}).");
@@ -1639,17 +1648,21 @@ namespace AuthService.Services
 
             if (updates.Count > 0)
             {
-                await _mongoDb.Users.UpdateOneAsync(
+                var updated = await _mongoDb.Users.FindOneAndUpdateAsync(
                     u => u.UserId == userId && !u.IsDeleted,
-                    Builders<User>.Update.Combine(updates));
+                    Builders<User>.Update.Combine(updates),
+                    new FindOneAndUpdateOptions<User> { ReturnDocument = ReturnDocument.After });
+                if (updated == null) return (false, null);
+
                 if (_relationalSync != null)
-                    await _relationalSync.SyncUserByIdAsync(userId);
+                    await _relationalSync.SyncUserAsync(updated);
                 if (_auditService != null)
                     await _auditService.LogAuditAsync(userId, "PreferencesUpdated", "User updated language/timezone preferences.");
+
+                return (true, ToUserDto(updated));
             }
 
-            var updated = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
-            return updated != null ? (true, ToUserDto(updated)) : (false, null);
+            return (true, ToUserDto(user));
         }
 
         public static UserDto ToUserDto(User user)

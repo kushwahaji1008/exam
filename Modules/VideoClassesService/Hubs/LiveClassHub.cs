@@ -20,7 +20,9 @@ namespace VideoClassesService.Hubs
             _logger = logger;
         }
 
-        private string? GetUserId() => Context.User?.FindFirst("userId")?.Value;
+        private string? GetUserId() =>
+            Context.User?.FindFirst("userId")?.Value ??
+            Context.User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
         private string GetUserName() => Context.User?.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Unknown";
         private bool IsAdmin() => Context.User != null &&
             (Context.User.IsInRole("Admin") || Context.User.IsInRole("SuperAdmin"));
@@ -44,6 +46,23 @@ namespace VideoClassesService.Hubs
 
         public override async Task OnDisconnectedAsync(Exception? exception)
         {
+            if (Context.Items.TryGetValue("JoinedRooms", out var rawRooms) && rawRooms is HashSet<string> rooms)
+            {
+                var userId = GetUserId();
+                var userName = GetUserName();
+                foreach (var roomId in rooms.ToList())
+                {
+                    await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"liveclass_{roomId}");
+                    await Clients.Group($"liveclass_{roomId}").SendAsync("UserLeft", new
+                    {
+                        userId,
+                        userName,
+                        timestamp = DateTime.UtcNow
+                    });
+                }
+                rooms.Clear();
+            }
+
             if (Context.Items.Remove(ConnectedKey))
             {
                 ExamPlatformTelemetry.RecordSignalRConnectionDelta("liveclass", -1);
@@ -77,15 +96,18 @@ namespace VideoClassesService.Hubs
             var userId = GetUserId()!;
             var liveClass = await AuthorizeRoomAccessAsync(liveClassId);
 
-            if (!IsAdmin() &&
-                !string.Equals(liveClass.InstructorId, userId, StringComparison.Ordinal) &&
-                !liveClass.AttendeeIds.Contains(userId) &&
-                liveClass.AttendeeIds.Count >= liveClass.MaxAttendees)
+            if (!IsAdmin() && !string.Equals(liveClass.InstructorId, userId, StringComparison.Ordinal))
             {
-                throw new HubException("Live class has reached maximum attendee capacity.");
+                var joined = await _liveClassService.JoinLiveClassAsync(liveClass.Id, userId);
+                if (!joined)
+                    throw new HubException("Live class has reached maximum attendee capacity or is closed.");
             }
 
             await Groups.AddToGroupAsync(Context.ConnectionId, $"liveclass_{liveClass.Id}");
+            var joinedRooms = Context.Items.TryGetValue("JoinedRooms", out var existingObj) && existingObj is HashSet<string> set
+                ? set
+                : (HashSet<string>)(Context.Items["JoinedRooms"] = new HashSet<string>(StringComparer.Ordinal));
+            joinedRooms.Add(liveClass.Id);
 
             await Clients.Group($"liveclass_{liveClass.Id}").SendAsync("UserJoined", new
             {
@@ -98,6 +120,10 @@ namespace VideoClassesService.Hubs
         public async Task LeaveClass(string liveClassId)
         {
             if (string.IsNullOrWhiteSpace(liveClassId)) return;
+            var joinedRooms = Context.Items.TryGetValue("JoinedRooms", out var existingObj) ? existingObj as HashSet<string> : null;
+            if (joinedRooms == null || !joinedRooms.Remove(liveClassId))
+                return;
+
             await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"liveclass_{liveClassId}");
 
             await Clients.Group($"liveclass_{liveClassId}").SendAsync("UserLeft", new

@@ -76,7 +76,16 @@ namespace VideoClassesService.Services
                 LastAccessedAt = DateTime.UtcNow
             };
 
-            await _mongoDb.StudentProgress.InsertOneAsync(progress);
+            try
+            {
+                await _mongoDb.StudentProgress.InsertOneAsync(progress);
+            }
+            catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+            {
+                var duplicate = await GetStudentProgressAsync(studentId, courseId);
+                if (duplicate != null) return duplicate;
+                throw;
+            }
 
             var update = Builders<Course>.Update.Inc(c => c.TotalStudentsEnrolled, 1);
             await _mongoDb.Courses.UpdateOneAsync(c => c.Id == courseId, update);
@@ -99,6 +108,15 @@ namespace VideoClassesService.Services
                 .ToListAsync();
         }
 
+        private async Task<bool> IsLessonInCourseAsync(string courseId, string lessonId)
+        {
+            if (string.IsNullOrWhiteSpace(courseId) || string.IsNullOrWhiteSpace(lessonId))
+                return false;
+            var lesson = await _mongoDb.Lessons.Find(l => l.Id == lessonId).FirstOrDefaultAsync();
+            if (lesson == null) return false;
+            return await _mongoDb.Chapters.Find(c => c.Id == lesson.ChapterId && c.CourseId == courseId).AnyAsync();
+        }
+
         public async Task<bool> UpdateLessonProgressAsync(
             string studentId,
             string courseId,
@@ -106,6 +124,9 @@ namespace VideoClassesService.Services
             int watchedSeconds,
             int totalSeconds)
         {
+            if (lessonId.Contains('.') || lessonId.Contains('$') || !await IsLessonInCourseAsync(courseId, lessonId))
+                return false;
+
             var progress = await GetStudentProgressAsync(studentId, courseId);
             if (progress == null)
             {
@@ -151,63 +172,70 @@ namespace VideoClassesService.Services
                 }
             }
 
-            progress.LessonProgress[lessonId] = lessonProgress;
-            progress.TotalLessonsCompleted = progress.LessonProgress.Values.Count(lp => lp.IsCompleted);
-            progress.LastAccessedAt = DateTime.UtcNow;
-            progress.CurrentLessonId = lessonId;
-
-            if (progress.TotalLessons > 0)
-            {
-                progress.CompletionPercentage = Math.Min(100.0, Math.Round((progress.TotalLessonsCompleted / (double)progress.TotalLessons) * 100, 2));
-            }
-            else
-            {
-                progress.CompletionPercentage = lessonProgress.IsCompleted ? 100.0 : lessonProgress.ProgressPercentage;
-            }
-
-            var update = Builders<StudentProgress>.Update
-                .Set(p => p.LessonProgress, progress.LessonProgress)
+            // Update only this lesson's key atomically so parallel updates on other lessons do not overwrite notes/bookmarks/other lessons.
+            var updateLesson = Builders<StudentProgress>.Update
+                .Set($"LessonProgress.{lessonId}", lessonProgress)
                 .Set(p => p.TotalLessons, progress.TotalLessons)
-                .Set(p => p.TotalLessonsCompleted, progress.TotalLessonsCompleted)
-                .Set(p => p.CompletionPercentage, progress.CompletionPercentage)
-                .Set(p => p.LastAccessedAt, progress.LastAccessedAt)
-                .Set(p => p.CurrentLessonId, progress.CurrentLessonId);
+                .Set(p => p.LastAccessedAt, DateTime.UtcNow)
+                .Set(p => p.CurrentLessonId, lessonId);
 
-            var result = await _mongoDb.StudentProgress.UpdateOneAsync(
+            var updatedDoc = await _mongoDb.StudentProgress.FindOneAndUpdateAsync(
                 p => p.StudentId == studentId && p.CourseId == courseId,
-                update
-            );
+                updateLesson,
+                new FindOneAndUpdateOptions<StudentProgress> { ReturnDocument = ReturnDocument.After });
 
-            return result.MatchedCount > 0;
+            if (updatedDoc == null) return false;
+
+            int completedCount = updatedDoc.LessonProgress.Values.Count(lp => lp.IsCompleted);
+            double completionPct = updatedDoc.TotalLessons > 0
+                ? Math.Min(100.0, Math.Round((completedCount / (double)updatedDoc.TotalLessons) * 100, 2))
+                : (lessonProgress.IsCompleted ? 100.0 : lessonProgress.ProgressPercentage);
+
+            await _mongoDb.StudentProgress.UpdateOneAsync(
+                p => p.Id == updatedDoc.Id,
+                Builders<StudentProgress>.Update
+                    .Set(p => p.TotalLessonsCompleted, completedCount)
+                    .Set(p => p.CompletionPercentage, completionPct));
+
+            return true;
         }
 
         public async Task<bool> AddNoteAsync(string studentId, string courseId, string lessonId, Note note)
         {
+            if (lessonId.Contains('.') || lessonId.Contains('$') || !await IsLessonInCourseAsync(courseId, lessonId))
+                return false;
+
             var progress = await GetStudentProgressAsync(studentId, courseId);
             if (progress == null) return false;
 
-            if (!progress.LessonProgress.ContainsKey(lessonId))
-                progress.LessonProgress[lessonId] = new LessonProgress { LessonId = lessonId };
+            UpdateDefinition<StudentProgress> update = progress.LessonProgress.ContainsKey(lessonId)
+                ? Builders<StudentProgress>.Update.Push($"LessonProgress.{lessonId}.Notes", note)
+                : Builders<StudentProgress>.Update.Set($"LessonProgress.{lessonId}", new LessonProgress
+                {
+                    LessonId = lessonId,
+                    Notes = new List<Note> { note }
+                });
 
-            progress.LessonProgress[lessonId].Notes.Add(note);
-
-            var update = Builders<StudentProgress>.Update.Set(p => p.LessonProgress, progress.LessonProgress);
             var result = await _mongoDb.StudentProgress.UpdateOneAsync(p => p.StudentId == studentId && p.CourseId == courseId, update);
             return result.MatchedCount > 0;
         }
 
         public async Task<bool> AddBookmarkAsync(string studentId, string courseId, string lessonId, int timestamp)
         {
+            if (lessonId.Contains('.') || lessonId.Contains('$') || !await IsLessonInCourseAsync(courseId, lessonId))
+                return false;
+
             var progress = await GetStudentProgressAsync(studentId, courseId);
             if (progress == null) return false;
 
-            if (!progress.LessonProgress.ContainsKey(lessonId))
-                progress.LessonProgress[lessonId] = new LessonProgress { LessonId = lessonId };
+            UpdateDefinition<StudentProgress> update = progress.LessonProgress.ContainsKey(lessonId)
+                ? Builders<StudentProgress>.Update.AddToSet($"LessonProgress.{lessonId}.Bookmarks", timestamp)
+                : Builders<StudentProgress>.Update.Set($"LessonProgress.{lessonId}", new LessonProgress
+                {
+                    LessonId = lessonId,
+                    Bookmarks = new List<int> { timestamp }
+                });
 
-            if (!progress.LessonProgress[lessonId].Bookmarks.Contains(timestamp))
-                progress.LessonProgress[lessonId].Bookmarks.Add(timestamp);
-
-            var update = Builders<StudentProgress>.Update.Set(p => p.LessonProgress, progress.LessonProgress);
             var result = await _mongoDb.StudentProgress.UpdateOneAsync(p => p.StudentId == studentId && p.CourseId == courseId, update);
             return result.MatchedCount > 0;
         }

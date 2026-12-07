@@ -133,10 +133,11 @@ public partial class CourseManagementService
         var desiredChapterIds = course.Sections.SelectMany(s => s.Chapters).Select(ch => ch.Id).ToHashSet(StringComparer.Ordinal);
         var desiredContentIds = course.Sections.SelectMany(s => s.Chapters).SelectMany(ch => ch.Contents).Select(i => i.Id).ToHashSet(StringComparer.Ordinal);
 
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+
         db.CourseContents.RemoveRange(existingContents.Where(c => !desiredContentIds.Contains(c.ItemId)));
         db.CourseChapters.RemoveRange(existingChapters.Where(c => !desiredChapterIds.Contains(c.Id)));
         db.CourseSections.RemoveRange(existingSections.Where(s => !desiredSectionIds.Contains(s.Id)));
-        await db.SaveChangesAsync(ct);
 
         var secMap = existingSections.Where(s => desiredSectionIds.Contains(s.Id)).ToDictionary(s => s.Id, StringComparer.Ordinal);
         var chapMap = existingChapters.Where(c => desiredChapterIds.Contains(c.Id)).ToDictionary(c => c.Id, StringComparer.Ordinal);
@@ -163,7 +164,6 @@ public partial class CourseManagementService
                 sqlSec.UpdatedAtUtc = DateTime.UtcNow;
             }
         }
-        await db.SaveChangesAsync(ct);
 
         foreach (var sec in course.Sections)
         {
@@ -194,7 +194,6 @@ public partial class CourseManagementService
                 }
             }
         }
-        await db.SaveChangesAsync(ct);
 
         foreach (var sec in course.Sections)
         {
@@ -236,6 +235,7 @@ public partial class CourseManagementService
             }
         }
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
     }
 
     public async Task<object?> GetCourseTreeAsync(
@@ -248,6 +248,19 @@ public partial class CourseManagementService
     {
         var course = await GetCourseByIdAsync(courseId);
         if (course == null) return null;
+        return await GetCourseTreeAsync(course, userId, hasFullAccess, includeFreePreviewUrls, isStaff, null, ct);
+    }
+
+    public async Task<object?> GetCourseTreeAsync(
+        Course course,
+        string? userId,
+        bool hasFullAccess,
+        bool includeFreePreviewUrls,
+        bool isStaff,
+        Func<string, string>? urlSigner = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(course);
 
         NormalizeCourseHierarchy(course);
         var sanitized = CourseDomainRules.CreateSanitizedCourseView(course, hasFullAccess, includeFreePreviewUrls);
@@ -257,6 +270,12 @@ public partial class CourseManagementService
             .Find(a => a.CourseId == course.CourseId && !a.IsArchived && (isStaff || a.IsPublished))
             .ToListAsync(ct);
         var assessmentMap = assessments.ToDictionary(a => a.AssessmentId, StringComparer.Ordinal);
+
+        string ResolveSignedUrl(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return string.Empty;
+            return urlSigner != null ? urlSigner(rawUrl) : rawUrl;
+        }
 
         return new
         {
@@ -290,7 +309,7 @@ public partial class CourseManagementService
                             title = i.Title,
                             description = i.Description,
                             type = i.Type.ToString(),
-                            contentUrl = i.ContentUrl,
+                            contentUrl = ResolveSignedUrl(i.ContentUrl),
                             assessmentId = i.AssessmentId,
                             assessmentSummary = assessment == null ? null : new
                             {
@@ -388,29 +407,29 @@ public partial class CourseManagementService
         var chapter = section?.Chapters.FirstOrDefault(ch => ch.Id == chapterId);
         if (section == null || chapter == null) return (false, "Chapter not found.");
 
+        CourseChapter? moveDest = null;
         if (!string.IsNullOrWhiteSpace(moveContentsToChapterId))
         {
-            var dest = course.Sections.SelectMany(s => s.Chapters).FirstOrDefault(ch => ch.Id == moveContentsToChapterId && ch.Id != chapterId);
-            if (dest == null) return (false, "Destination chapter not found.");
-            foreach (var content in chapter.Contents)
-            {
-                content.ChapterId = dest.Id;
-                content.OrderIndex = dest.Contents.Count;
-                dest.Contents.Add(content);
-            }
+            moveDest = course.Sections.SelectMany(s => s.Chapters)
+                .FirstOrDefault(ch => ch.Id == moveContentsToChapterId && ch.Id != chapterId);
+            if (moveDest == null) return (false, "Destination chapter not found.");
         }
-        else if (chapter.Contents.Count > 0)
+
+        List<string> archiveAssessmentIds = new();
+        if (moveDest == null && chapter.Contents.Count > 0)
         {
-            var assessmentIds = chapter.Contents
+            archiveAssessmentIds = chapter.Contents
                 .Where(c => !string.IsNullOrWhiteSpace(c.AssessmentId))
                 .Select(c => c.AssessmentId!)
                 .ToList();
-            if (assessmentIds.Count > 0)
+        }
+        else if (moveDest != null && chapter.Contents.Count > 0)
+        {
+            foreach (var content in chapter.Contents)
             {
-                await _mongoDb.CourseAssessments.UpdateManyAsync(
-                    a => assessmentIds.Contains(a.AssessmentId) && a.CourseId == courseId,
-                    Builders<CourseAssessment>.Update.Set(a => a.IsArchived, true).Set(a => a.UpdatedAtUtc, DateTime.UtcNow),
-                    cancellationToken: ct);
+                content.ChapterId = moveDest.Id;
+                content.OrderIndex = moveDest.Contents.Count;
+                moveDest.Contents.Add(content);
             }
         }
 
@@ -419,6 +438,14 @@ public partial class CourseManagementService
 
         if (!await SaveCourseHierarchyAtomicAsync(course, ct))
             return (false, "Failed to delete chapter.");
+
+        if (archiveAssessmentIds.Count > 0)
+        {
+            await _mongoDb.CourseAssessments.UpdateManyAsync(
+                a => archiveAssessmentIds.Contains(a.AssessmentId) && a.CourseId == courseId,
+                Builders<CourseAssessment>.Update.Set(a => a.IsArchived, true).Set(a => a.UpdatedAtUtc, DateTime.UtcNow),
+                cancellationToken: ct);
+        }
 
         return (true, "Chapter deleted.");
     }
@@ -574,21 +601,23 @@ public partial class CourseManagementService
         var item = chapter.Contents.FirstOrDefault(i => i.Id == itemId);
         if (item == null) return (false, "Content item not found.");
 
-        if (!string.IsNullOrWhiteSpace(item.AssessmentId))
-        {
-            await _mongoDb.CourseAssessments.UpdateOneAsync(
-                a => a.AssessmentId == item.AssessmentId && a.CourseId == courseId,
-                Builders<CourseAssessment>.Update.Set(a => a.IsArchived, true).Set(a => a.UpdatedAtUtc, DateTime.UtcNow),
-                cancellationToken: ct);
-        }
-
+        var archivedAssessmentId = item.AssessmentId;
         chapter.Contents.RemoveAll(i => i.Id == itemId);
         chapter.UpdatedAt = DateTime.UtcNow;
         NormalizeCourseHierarchy(course);
 
-        return await SaveCourseHierarchyAtomicAsync(course, ct)
-            ? (true, "Content removed from chapter.")
-            : (false, "Failed to delete content item.");
+        if (!await SaveCourseHierarchyAtomicAsync(course, ct))
+            return (false, "Failed to delete content item.");
+
+        if (!string.IsNullOrWhiteSpace(archivedAssessmentId))
+        {
+            await _mongoDb.CourseAssessments.UpdateOneAsync(
+                a => a.AssessmentId == archivedAssessmentId && a.CourseId == courseId,
+                Builders<CourseAssessment>.Update.Set(a => a.IsArchived, true).Set(a => a.UpdatedAtUtc, DateTime.UtcNow),
+                cancellationToken: ct);
+        }
+
+        return (true, "Content removed from chapter.");
     }
 
     public async Task<(bool Success, string Message)> ReorderChapterContentsAsync(
@@ -656,6 +685,10 @@ public partial class CourseManagementService
         for (int i = 0; i < targetCh.Contents.Count; i++) targetCh.Contents[i].OrderIndex = i;
         for (int i = 0; i < sourceChapter.Contents.Count; i++) sourceChapter.Contents[i].OrderIndex = i;
 
+        NormalizeCourseHierarchy(course);
+        if (!await SaveCourseHierarchyAtomicAsync(course, ct))
+            return (false, "Failed to move content.");
+
         if (!string.IsNullOrWhiteSpace(item.AssessmentId))
         {
             await _mongoDb.CourseAssessments.UpdateOneAsync(
@@ -667,10 +700,7 @@ public partial class CourseManagementService
                 cancellationToken: ct);
         }
 
-        NormalizeCourseHierarchy(course);
-        return await SaveCourseHierarchyAtomicAsync(course, ct)
-            ? (true, "Content moved to target chapter.")
-            : (false, "Failed to move content.");
+        return (true, "Content moved to target chapter.");
     }
 
     private async Task<bool> SaveCourseHierarchyAtomicAsync(Course course, CancellationToken ct)
@@ -932,10 +962,11 @@ public partial class CourseManagementService
         string courseId,
         string assessmentId,
         string? userId,
+        bool isStaff = false,
         CancellationToken ct = default)
     {
         var assessment = await _mongoDb.CourseAssessments
-            .Find(a => a.CourseId == courseId && a.AssessmentId == assessmentId && !a.IsArchived)
+            .Find(a => a.CourseId == courseId && a.AssessmentId == assessmentId && !a.IsArchived && (isStaff || a.IsPublished))
             .FirstOrDefaultAsync(ct);
         if (assessment == null) return null;
 
@@ -1013,6 +1044,11 @@ public partial class CourseManagementService
         {
             if (DateTime.UtcNow <= active.ExpiresAtUtc)
                 return (true, 200, "Resumed active attempt.", ToAssessmentAttemptView(active, false));
+
+            await _mongoDb.CourseAssessmentAttempts.UpdateOneAsync(
+                a => a.Id == active.Id && a.Status == "InProgress",
+                Builders<CourseAssessmentAttempt>.Update.Set(a => a.Status, "Expired"),
+                cancellationToken: ct);
         }
 
         if (assessment.MaxAttempts > 0)
@@ -1100,8 +1136,19 @@ public partial class CourseManagementService
         if (attempt == null) return (false, false, null);
         if (!string.Equals(attempt.UserId, userId, StringComparison.Ordinal)) return (true, true, null);
 
-        if (attempt.Status == "Submitted")
+        if (attempt.Status is "Submitted" or "Expired")
             return (true, false, ToAssessmentAttemptView(attempt, true));
+
+        if (DateTime.UtcNow > attempt.ExpiresAtUtc.AddSeconds(15))
+        {
+            attempt.Status = "Expired";
+            attempt.SubmittedAtUtc = attempt.ExpiresAtUtc;
+            attempt.Score = 0;
+            attempt.Percentage = 0;
+            attempt.Passed = false;
+            await _mongoDb.CourseAssessmentAttempts.ReplaceOneAsync(a => a.Id == attempt.Id, attempt, cancellationToken: ct);
+            return (true, false, ToAssessmentAttemptView(attempt, false));
+        }
 
         var assessment = await _mongoDb.CourseAssessments
             .Find(a => a.AssessmentId == assessmentId && a.CourseId == courseId)

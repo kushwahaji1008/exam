@@ -61,12 +61,17 @@ public class CourseHierarchyController : ControllerBase
             (course.Status == CourseStatus.Published && course.GetEffectivePrice() <= 0m) ||
             (!string.IsNullOrWhiteSpace(userId) && _enrollmentLookup != null && await _enrollmentLookup.IsUserEnrolledAsync(userId, course.CourseId));
 
+        Func<string, string>? urlSigner = !string.IsNullOrWhiteSpace(userId) && _mediaSigner != null
+            ? url => _mediaSigner.SignMediaUrl(url, userId)
+            : null;
+
         var tree = await _courseService.GetCourseTreeAsync(
-            course.CourseId,
+            course,
             userId,
             hasAccess,
             includeFreePreviewUrls: hasAccess || course.Status == CourseStatus.Published,
             isStaff: canManage,
+            urlSigner: urlSigner,
             ct);
 
         return Ok(new { success = true, data = tree });

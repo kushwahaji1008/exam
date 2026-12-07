@@ -139,6 +139,10 @@ public sealed class AuthSecurityStampService : ITokenSecurityValidator
                 var revokedCached = await _cache.GetAsync<string>($"auth:revoked_jti:{jti}", cancellationToken);
                 if (!string.IsNullOrEmpty(revokedCached))
                     return false;
+
+                var validCached = await _cache.GetAsync<string>($"auth:valid_jti:{jti}", cancellationToken);
+                if (!string.IsNullOrEmpty(validCached))
+                    return true;
             }
 
             if (_dbFactory != null)
@@ -147,9 +151,15 @@ public sealed class AuthSecurityStampService : ITokenSecurityValidator
                 if (await db.RevokedTokens.AnyAsync(r => r.Jti == jti, cancellationToken))
                 {
                     if (_cache != null)
+                    {
+                        await _cache.RemoveAsync($"auth:valid_jti:{jti}", cancellationToken);
                         await _cache.SetAsync($"auth:revoked_jti:{jti}", "1", TimeSpan.FromMinutes(30), cancellationToken);
+                    }
                     return false;
                 }
+
+                if (_cache != null)
+                    await _cache.SetAsync($"auth:valid_jti:{jti}", "1", TimeSpan.FromMinutes(3), cancellationToken);
             }
         }
 
