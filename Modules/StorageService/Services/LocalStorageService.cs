@@ -17,10 +17,9 @@ namespace StorageService.Services
         {
             _logger = logger;
             var configuredRoot = configuration["Storage:LocalRoot"];
-            var rawRoot = string.IsNullOrWhiteSpace(configuredRoot)
-                ? Path.Combine(environment.ContentRootPath, "storage", "uploads")
-                : configuredRoot;
-            _rootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawRoot));
+            _rootPath = string.IsNullOrWhiteSpace(configuredRoot)
+                ? Path.GetFullPath(Path.Combine(environment.ContentRootPath, "storage", "uploads"))
+                : Path.GetFullPath(configuredRoot);
 
             Directory.CreateDirectory(_rootPath);
         }
@@ -35,14 +34,14 @@ namespace StorageService.Services
                 throw new InvalidOperationException("Unsupported file extension.");
 
             var targetFolder = Path.GetFullPath(Path.Combine(_rootPath, safeFolder));
-            if (!targetFolder.StartsWith(_rootPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            if (!targetFolder.StartsWith(_rootPath, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Invalid target folder.");
 
             Directory.CreateDirectory(targetFolder);
 
             var uniqueName = $"{Guid.NewGuid():N}_{DateTime.UtcNow.Ticks}{ext}";
             var fullPath = Path.GetFullPath(Path.Combine(targetFolder, uniqueName));
-            if (!fullPath.StartsWith(targetFolder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            if (!fullPath.StartsWith(targetFolder, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Invalid file path.");
 
             await using (var stream = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))

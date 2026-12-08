@@ -236,7 +236,7 @@ var app = builder.Build();
 app.UseForwardedHeaders();
 app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseMiddleware<UnifiedExceptionMiddleware>();
-// app.UseMiddleware<StructuredRequestLoggingMiddleware>();
+app.UseMiddleware<StructuredRequestLoggingMiddleware>();
 app.UseExamPlatformSecurityHeaders(app.Environment);
 
 // ==========================================
