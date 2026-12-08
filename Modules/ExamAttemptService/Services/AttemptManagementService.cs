@@ -872,19 +872,40 @@ namespace ExamAttemptService.Services
                 }
             }
 
+            var updates = new List<UpdateDefinition<ExamAttempt>>();
             if (!attempt.VisitedQuestions.Contains(questionId))
             {
-                await _mongoDb.ExamAttempts.UpdateOneAsync(
-                    a => a.Id == attemptId,
-                    Builders<ExamAttempt>.Update
-                        .AddToSet(a => a.VisitedQuestions, questionId)
-                        .Set(a => a.LastSyncedAt, utcNow));
+                updates.Add(Builders<ExamAttempt>.Update
+                    .AddToSet(a => a.VisitedQuestions, questionId)
+                    .Set(a => a.LastSyncedAt, utcNow));
             }
             else if (!attempt.LastSyncedAt.HasValue || (utcNow - attempt.LastSyncedAt.Value).TotalSeconds >= 20)
             {
+                updates.Add(Builders<ExamAttempt>.Update.Set(a => a.LastSyncedAt, utcNow));
+            }
+
+            if (request.TimeSpentSecondsDelta is > 0)
+            {
+                int clampedDelta = Math.Clamp(request.TimeSpentSecondsDelta.Value, 1, 3600);
+                if (!questionId.Contains('.') && !questionId.Contains('$'))
+                {
+                    updates.Add(Builders<ExamAttempt>.Update.Inc($"QuestionTimeSpentSeconds.{questionId}", clampedDelta));
+                }
+                else
+                {
+                    var timeMap = attempt.QuestionTimeSpentSeconds != null
+                        ? new Dictionary<string, int>(attempt.QuestionTimeSpentSeconds, StringComparer.Ordinal)
+                        : new Dictionary<string, int>(StringComparer.Ordinal);
+                    timeMap[questionId] = timeMap.GetValueOrDefault(questionId) + clampedDelta;
+                    updates.Add(Builders<ExamAttempt>.Update.Set(a => a.QuestionTimeSpentSeconds, timeMap));
+                }
+            }
+
+            if (updates.Count > 0)
+            {
                 await _mongoDb.ExamAttempts.UpdateOneAsync(
                     a => a.Id == attemptId,
-                    Builders<ExamAttempt>.Update.Set(a => a.LastSyncedAt, utcNow));
+                    Builders<ExamAttempt>.Update.Combine(updates));
             }
 
             return new SaveResponseResult
@@ -928,7 +949,8 @@ namespace ExamAttemptService.Services
                     SelectedOption = item.SelectedOption,
                     SelectedOptions = item.SelectedOptions ?? new List<string>(),
                     TextAnswer = item.TextAnswer,
-                    CodeAnswer = item.CodeAnswer
+                    CodeAnswer = item.CodeAnswer,
+                    TimeSpentSecondsDelta = item.TimeSpentSecondsDelta
                 });
                 if (!res.Success && !res.Conflict)
                     anySavedOrUnchanged = false;
@@ -1050,11 +1072,18 @@ namespace ExamAttemptService.Services
             return dto;
         }
 
-        public async Task<bool> SyncTimerAsync(string attemptId, int clientRemainingSeconds, string? currentQuestionId)
+        public async Task<bool> SyncTimerAsync(string attemptId, int clientRemainingSeconds, string? currentQuestionId, int? timeSpentSecondsDelta = null)
         {
             var update = Builders<ExamAttempt>.Update.Set(a => a.LastSyncedAt, _dateTimeProvider.UtcNow);
             if (!string.IsNullOrWhiteSpace(currentQuestionId))
+            {
                 update = update.AddToSet(a => a.VisitedQuestions, currentQuestionId);
+                if (timeSpentSecondsDelta is > 0 && !currentQuestionId.Contains('.') && !currentQuestionId.Contains('$'))
+                {
+                    int clampedDelta = Math.Clamp(timeSpentSecondsDelta.Value, 1, 3600);
+                    update = update.Inc($"QuestionTimeSpentSeconds.{currentQuestionId}", clampedDelta);
+                }
+            }
 
             var result = await _mongoDb.ExamAttempts.UpdateOneAsync(a => a.Id == attemptId, update);
             return result.MatchedCount > 0;

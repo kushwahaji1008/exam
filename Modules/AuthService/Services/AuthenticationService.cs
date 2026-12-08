@@ -1681,6 +1681,7 @@ namespace AuthService.Services
                 TimeZoneId = string.IsNullOrWhiteSpace(user.TimeZoneId) ? "UTC" : user.TimeZoneId,
                 CreatedByUserId = user.CreatedByUserId,
                 Role = user.Role,
+                IsActive = user.IsActive,
                 CreatedAt = user.CreatedAt,
                 LastLoginAt = user.LastLoginAt,
                 ProfilePicture = user.ProfilePicture,

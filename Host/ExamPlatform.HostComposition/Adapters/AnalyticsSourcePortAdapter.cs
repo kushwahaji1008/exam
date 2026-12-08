@@ -1,10 +1,14 @@
+using System.Globalization;
 using AnalyticsService.Services;
 using AuthService.Models;
 using CourseService.Models;
+using CourseService.Models.V1;
 using EnrollmentService.Models;
 using ExamAttemptService.Models;
 using ExamPlatform.BuildingBlocks.Common;
+using ExamPlatform.BuildingBlocks.Persistence.Relational;
 using ExamService.Models;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Driver;
 using ProctoringService.Models;
 using QuestionBankService.Models;
@@ -17,7 +21,7 @@ namespace ExamPlatform.HostComposition.Adapters;
 /// module schemas, field projections, and server-side MongoDB aggregations instead of raw
 /// cross-DB BsonDocument handles or full-collection C# scans.
 /// </summary>
-public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
+public sealed partial class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
 {
     private readonly AuthService.Services.MongoDbService _authDb;
     private readonly ExamService.Services.MongoDbService _examDb;
@@ -29,6 +33,7 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
     private readonly WalletService.Services.MongoDbService _walletDb;
     private readonly VideoClassesService.Services.MongoDbService _videoDb;
     private readonly ProctoringService.Services.MongoDbService _proctoringDb;
+    private readonly IDbContextFactory<PlatformRelationalDbContext>? _relationalDbFactory;
 
     public AnalyticsSourcePortAdapter(
         AuthService.Services.MongoDbService authDb,
@@ -40,7 +45,8 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
         EnrollmentService.Services.MongoDbService enrollmentDb,
         WalletService.Services.MongoDbService walletDb,
         VideoClassesService.Services.MongoDbService videoDb,
-        ProctoringService.Services.MongoDbService proctoringDb)
+        ProctoringService.Services.MongoDbService proctoringDb,
+        IDbContextFactory<PlatformRelationalDbContext>? relationalDbFactory = null)
     {
         _authDb = authDb;
         _examDb = examDb;
@@ -52,6 +58,7 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
         _walletDb = walletDb;
         _videoDb = videoDb;
         _proctoringDb = proctoringDb;
+        _relationalDbFactory = relationalDbFactory;
     }
 
     public async Task<AdminDashboardSnapshot> GetAdminDashboardAsync(CancellationToken ct = default)
@@ -67,19 +74,25 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             .Group(_ => 1, g => new { Count = g.Count(), Revenue = g.Sum(x => x.CoinsPaid) })
             .FirstOrDefaultAsync(ct);
 
+        var seriesEnrollmentAggTask = _enrollmentDb.ExamSeriesEnrollments.Aggregate()
+            .Match(e => e.Status == EnrollmentStatus.Active)
+            .Group(_ => 1, g => new { Count = g.Count(), Revenue = g.Sum(x => x.CoinsPaid) })
+            .FirstOrDefaultAsync(ct);
+
         await Task.WhenAll(
             totalUsersTask, activeExamsTask, totalExamsTask,
-            totalCoursesTask, totalAttemptsTask, enrollmentAggTask);
+            totalCoursesTask, totalAttemptsTask, enrollmentAggTask, seriesEnrollmentAggTask);
 
         var enrollmentAgg = await enrollmentAggTask;
+        var seriesEnrollmentAgg = await seriesEnrollmentAggTask;
         return new AdminDashboardSnapshot(
             await totalUsersTask,
             await activeExamsTask,
             await totalExamsTask,
             await totalCoursesTask,
             await totalAttemptsTask,
-            enrollmentAgg?.Count ?? 0L,
-            enrollmentAgg?.Revenue ?? 0m);
+            (enrollmentAgg?.Count ?? 0L) + (seriesEnrollmentAgg?.Count ?? 0L),
+            (enrollmentAgg?.Revenue ?? 0m) + (seriesEnrollmentAgg?.Revenue ?? 0m));
     }
 
     public async Task<StudentDashboardSnapshot> GetStudentDashboardAsync(string userId, CancellationToken ct = default)
@@ -273,14 +286,20 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             .Group(_ => 1, g => new { Count = g.Count(), TotalSales = g.Sum(e => e.CoinsPaid) })
             .FirstOrDefaultAsync(ct);
 
-        await Task.WhenAll(creditAggTask, enrollAggTask);
+        var seriesEnrollAggTask = _enrollmentDb.ExamSeriesEnrollments.Aggregate()
+            .Match(e => e.Status == EnrollmentStatus.Active)
+            .Group(_ => 1, g => new { Count = g.Count(), TotalSales = g.Sum(e => e.CoinsPaid) })
+            .FirstOrDefaultAsync(ct);
+
+        await Task.WhenAll(creditAggTask, enrollAggTask, seriesEnrollAggTask);
 
         var creditAgg = await creditAggTask;
         var enrollAgg = await enrollAggTask;
+        var seriesEnrollAgg = await seriesEnrollAggTask;
         return new RevenueStatsSnapshot(
-            enrollAgg?.TotalSales ?? 0m,
+            (enrollAgg?.TotalSales ?? 0m) + (seriesEnrollAgg?.TotalSales ?? 0m),
             creditAgg?.Total ?? 0m,
-            enrollAgg?.Count ?? 0L);
+            (enrollAgg?.Count ?? 0L) + (seriesEnrollAgg?.Count ?? 0L));
     }
 
     public async Task<ActivityHeatmapSnapshot> GetActivityHeatmapAsync(CancellationToken ct = default)
@@ -368,11 +387,12 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             .ToListAsync(ct);
 
         var studentResultsTask = _resultDb.Results
-            .Find(r => r.UserId == userId)
+            .Find(r => r.UserId == userId && r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
             .Project(r => new { r.TotalScore, r.MaxScore, r.IsPassed, r.Breakdown })
             .ToListAsync(ct);
 
         var peerAvgsTask = _resultDb.Results.Aggregate()
+            .Match(r => r.Status == ResultStatus.Published && !r.IsAwaitingAnswerKey)
             .Group(r => r.UserId, g => new
             {
                 UserId = g.Key,
@@ -381,18 +401,30 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             })
             .ToListAsync(ct);
 
-        var enrollmentsTask = _enrollmentDb.Enrollments.CountDocumentsAsync(e => e.UserId == userId, cancellationToken: ct);
+        var enrollmentsTask = _enrollmentDb.Enrollments.CountDocumentsAsync(
+            e => e.UserId == userId && e.Status == EnrollmentStatus.Active,
+            cancellationToken: ct);
+        var seriesEnrollmentsTask = _enrollmentDb.ExamSeriesEnrollments.CountDocumentsAsync(
+            e => e.UserId == userId && e.Status == EnrollmentStatus.Active,
+            cancellationToken: ct);
         var videoProgressTask = _videoDb.StudentProgress
             .Find(p => p.StudentId == userId)
             .Project(p => p.CompletionPercentage)
             .ToListAsync(ct);
+        var subjectsTask = _questionDb.Subjects.Find(_ => true).Project(s => new { s.Id, s.Name }).ToListAsync(ct);
+        var topicsTask = _questionDb.Topics.Find(_ => true).Project(t => new { t.Id, t.Name }).ToListAsync(ct);
 
-        await Task.WhenAll(attemptTimesTask, studentResultsTask, peerAvgsTask, enrollmentsTask, videoProgressTask);
+        await Task.WhenAll(
+            attemptTimesTask, studentResultsTask, peerAvgsTask,
+            enrollmentsTask, seriesEnrollmentsTask, videoProgressTask,
+            subjectsTask, topicsTask);
 
         var attemptTimes = await attemptTimesTask;
         var results = await studentResultsTask;
         var peerTotals = await peerAvgsTask;
         var videoPcts = await videoProgressTask;
+        var subjectNames = (await subjectsTask).ToDictionary(s => s.Id, s => s.Name, StringComparer.OrdinalIgnoreCase);
+        var topicNames = (await topicsTask).ToDictionary(t => t.Id, t => t.Name, StringComparer.OrdinalIgnoreCase);
 
         double totalScore = results.Sum(r => r.TotalScore);
         double avgPct = results.Count > 0
@@ -431,15 +463,22 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
         {
             var qMeta = await _questionDb.Questions
                 .Find(Builders<Question>.Filter.In(q => q.Id, qPerf.Keys.ToList()))
-                .Project(q => new { q.Id, q.Tags, q.SubjectId })
+                .Project(q => new { q.Id, q.Tags, q.SubjectId, q.TopicId })
                 .ToListAsync(ct);
 
             foreach (var q in qMeta)
             {
                 if (!qPerf.TryGetValue(q.Id, out var counts)) continue;
-                var label = q.Tags is { Count: > 0 } && !string.IsNullOrWhiteSpace(q.Tags[0])
-                    ? q.Tags[0]
-                    : (!string.IsNullOrWhiteSpace(q.SubjectId) ? q.SubjectId : "General");
+                string? label = null;
+                if (!string.IsNullOrWhiteSpace(q.TopicId) && topicNames.TryGetValue(q.TopicId, out var tName) && !string.IsNullOrWhiteSpace(tName))
+                    label = tName;
+                else if (q.Tags is { Count: > 0 } && !string.IsNullOrWhiteSpace(q.Tags[0]))
+                    label = q.Tags[0];
+                else if (!string.IsNullOrWhiteSpace(q.SubjectId) && subjectNames.TryGetValue(q.SubjectId, out var sName) && !string.IsNullOrWhiteSpace(sName))
+                    label = sName;
+                else
+                    label = "General";
+
                 var cur = topicStats.GetValueOrDefault(label);
                 topicStats[label] = (cur.Attempts + counts.Attempts, cur.Correct + counts.Correct);
             }
@@ -462,7 +501,7 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             coursePct,
             attemptTimes.Count,
             passed,
-            await enrollmentsTask,
+            (await enrollmentsTask) + (await seriesEnrollmentsTask),
             totalHours,
             topTopics,
             weakTopics);
@@ -505,14 +544,56 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
 
     public async Task<bool> CanTeacherAccessExamAsync(string examId, string userId, CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(userId)) return false;
+
         var exam = await _examDb.Exams
             .Find(e => e.ExamId == examId || e.Id == examId)
-            .Project(e => new { e.CreatedBy })
+            .Project(e => new { e.ExamId, e.CreatedBy, e.CourseId, e.ExamSeriesId })
             .FirstOrDefaultAsync(ct);
 
         if (exam == null) return true;
-        return !string.IsNullOrWhiteSpace(userId) &&
-               string.Equals(exam.CreatedBy, userId, StringComparison.Ordinal);
+        if (string.Equals(exam.CreatedBy, userId, StringComparison.Ordinal)) return true;
+
+        if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+        {
+            var series = await _examDb.ExamSeries
+                .Find(s => s.SeriesId == exam.ExamSeriesId)
+                .Project(s => new { s.CreatedBy, s.AssignedTeacherIds })
+                .FirstOrDefaultAsync(ct);
+            if (series != null && (string.Equals(series.CreatedBy, userId, StringComparison.Ordinal) ||
+                                   (series.AssignedTeacherIds?.Contains(userId, StringComparer.Ordinal) ?? false)))
+                return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(exam.CourseId))
+        {
+            var course = await _courseDb.Courses
+                .Find(c => c.CourseId == exam.CourseId)
+                .Project(c => new { c.CreatedBy, c.InstructorIds })
+                .FirstOrDefaultAsync(ct);
+            if (course != null && (string.Equals(course.CreatedBy, userId, StringComparison.Ordinal) ||
+                                   (course.InstructorIds?.Contains(userId, StringComparer.Ordinal) ?? false)))
+                return true;
+        }
+
+        if (_relationalDbFactory != null)
+        {
+            await using var db = await _relationalDbFactory.CreateDbContextAsync(ct);
+            if (!string.IsNullOrWhiteSpace(exam.CourseId))
+            {
+                bool assignedCourse = await db.CourseTeacherAssignments.AsNoTracking()
+                    .AnyAsync(a => a.CourseId == exam.CourseId && a.TeacherUserId == userId && a.IsActive, ct);
+                if (assignedCourse) return true;
+            }
+            if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+            {
+                bool assignedSeries = await db.SeriesTeacherAssignments.AsNoTracking()
+                    .AnyAsync(a => a.SeriesId == exam.ExamSeriesId && a.TeacherUserId == userId && a.IsActive, ct);
+                if (assignedSeries) return true;
+            }
+        }
+
+        return false;
     }
 
     public async Task<AdvancedExamAnalyticsSnapshot?> GetAdvancedExamAnalyticsAsync(string examId, CancellationToken ct = default)
@@ -727,28 +808,69 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
         string teacherUserId,
         CancellationToken ct = default)
     {
+        List<string> assignedCourseIds = new();
+        List<string> assignedSeriesIds = new();
+        if (_relationalDbFactory != null)
+        {
+            await using var db = await _relationalDbFactory.CreateDbContextAsync(ct);
+            assignedCourseIds = await db.CourseTeacherAssignments.AsNoTracking()
+                .Where(a => a.TeacherUserId == teacherUserId && a.IsActive)
+                .Select(a => a.CourseId)
+                .ToListAsync(ct);
+            assignedSeriesIds = await db.SeriesTeacherAssignments.AsNoTracking()
+                .Where(a => a.TeacherUserId == teacherUserId && a.IsActive)
+                .Select(a => a.SeriesId)
+                .ToListAsync(ct);
+        }
+
+        var courseFilter = Builders<Course>.Filter.Or(
+            Builders<Course>.Filter.Eq(c => c.CreatedBy, teacherUserId),
+            Builders<Course>.Filter.AnyEq(c => c.InstructorIds, teacherUserId),
+            assignedCourseIds.Count > 0
+                ? Builders<Course>.Filter.In(c => c.CourseId, assignedCourseIds)
+                : Builders<Course>.Filter.Where(_ => false));
+
+        var seriesFilter = Builders<ExamSeries>.Filter.Or(
+            Builders<ExamSeries>.Filter.Eq(s => s.CreatedBy, teacherUserId),
+            Builders<ExamSeries>.Filter.AnyEq(s => s.AssignedTeacherIds, teacherUserId),
+            assignedSeriesIds.Count > 0
+                ? Builders<ExamSeries>.Filter.In(s => s.SeriesId, assignedSeriesIds)
+                : Builders<ExamSeries>.Filter.Where(_ => false));
+
         var coursesTask = _courseDb.Courses
-            .Find(c => c.CreatedBy == teacherUserId || c.InstructorIds.Contains(teacherUserId))
+            .Find(courseFilter)
             .Project(c => new CourseProjection(c.CourseId, c.Title, c.Status.ToString(), c.CreatedBy, c.EnrollmentCount))
             .ToListAsync(ct);
         var seriesTask = _examDb.ExamSeries
-            .Find(s => s.CreatedBy == teacherUserId)
+            .Find(seriesFilter)
             .Project(s => new SeriesProjection(s.SeriesId, s.Title, s.IsPublished, s.ExamIds.Count, s.CreatedBy))
             .ToListAsync(ct);
-        var examsTask = _examDb.Exams
-            .Find(e => e.CreatedBy == teacherUserId)
-            .Project(e => new ExamProjection(e.ExamId, e.CourseId, e.Title, e.Status.ToString(), e.CreatedBy))
-            .ToListAsync(ct);
 
-        await Task.WhenAll(coursesTask, seriesTask, examsTask);
+        await Task.WhenAll(coursesTask, seriesTask);
 
         var courses = await coursesTask;
         var seriesList = await seriesTask;
-        var exams = await examsTask;
 
         var courseIds = courses.Select(c => c.CourseId).ToList();
         var seriesIds = seriesList.Select(s => s.SeriesId).ToList();
+
+        var examFilter = Builders<Exam>.Filter.Or(
+            Builders<Exam>.Filter.Eq(e => e.CreatedBy, teacherUserId),
+            courseIds.Count > 0 ? Builders<Exam>.Filter.In(e => e.CourseId, courseIds) : Builders<Exam>.Filter.Where(_ => false),
+            seriesIds.Count > 0 ? Builders<Exam>.Filter.In(e => e.ExamSeriesId, seriesIds) : Builders<Exam>.Filter.Where(_ => false));
+
+        var exams = await _examDb.Exams
+            .Find(examFilter)
+            .Project(e => new ExamProjection(e.ExamId, e.CourseId, e.Title, e.Status.ToString(), e.CreatedBy))
+            .ToListAsync(ct);
+
         var examIds = exams.Select(e => e.ExamId).ToList();
+        var assessmentsTask = courseIds.Count > 0
+            ? _courseDb.CourseAssessments
+                .Find(a => courseIds.Contains(a.CourseId) && !a.IsArchived)
+                .Project(a => a.CourseId)
+                .ToListAsync(ct)
+            : Task.FromResult(new List<string>());
 
         var courseEnrTask = courseIds.Count > 0
             ? _enrollmentDb.Enrollments
@@ -789,15 +911,18 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
                 .ToListAsync(ct)
             : Task.FromResult(new List<ProctoringAlertProjection>());
 
-        await Task.WhenAll(courseEnrTask, seriesEnrTask, attemptsTask, resultsTask, certTask, procTask);
+        await Task.WhenAll(courseEnrTask, seriesEnrTask, attemptsTask, resultsTask, certTask, procTask, assessmentsTask);
 
         var courseEnrollments = await courseEnrTask;
         var seriesEnrollments = await seriesEnrTask;
         var attempts = await attemptsTask;
         var results = await resultsTask;
         var procSessions = await procTask;
+        var assessmentsByCourse = (await assessmentsTask)
+            .GroupBy(cid => cid, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
-        var courseMetrics = BuildCourseMetrics(courses, exams, courseEnrollments);
+        var courseMetrics = BuildCourseMetrics(courses, exams, courseEnrollments, assessmentsByCourse);
         var seriesMetrics = BuildSeriesMetrics(seriesList, seriesEnrollments);
         var examMetrics = BuildExamSummaryItems(exams, attempts, results, procSessions);
         var trend = BuildDailyTrend14Days(attempts, courseEnrollments.Concat(seriesEnrollments));
@@ -877,11 +1002,15 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             .Project(r => new ResultMetricsProjection(r.ExamId, r.TotalScore, r.MaxScore, r.IsPassed))
             .ToListAsync(ct);
         var procTask = _proctoringDb.ProctoringSessions.Find(_ => true).ToListAsync(ct);
+        var assessmentsTask = _courseDb.CourseAssessments
+            .Find(a => !a.IsArchived)
+            .Project(a => a.CourseId)
+            .ToListAsync(ct);
 
         await Task.WhenAll(
             usersTask, coursesTask, seriesTask, examsTask, questionsTask,
             courseEnrTask, seriesEnrTask, walletCreditsTask, walletDebitsTask,
-            certTask, attemptsTask, resultsTask, procTask);
+            certTask, attemptsTask, resultsTask, procTask, assessmentsTask);
 
         var users = await usersTask;
         var courses = await coursesTask;
@@ -892,13 +1021,16 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
         var attempts = await attemptsTask;
         var results = await resultsTask;
         var procSessions = await procTask;
+        var assessmentsByCourse = (await assessmentsTask)
+            .GroupBy(cid => cid, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
         var procSummary = AggregateProctoringSummary(procSessions);
         var procProjections = procSessions
             .Select(s => new ProctoringAlertProjection(s.ExamId, s.Status, s.TotalViolations))
             .ToList();
 
-        var topCourses = BuildCourseMetrics(courses, exams, courseEnrs).Take(10).ToList();
+        var topCourses = BuildCourseMetrics(courses, exams, courseEnrs, assessmentsByCourse).Take(10).ToList();
         var topSeries = BuildSeriesMetrics(seriesList, seriesEnrs).Take(10).ToList();
         var topExams = BuildExamSummaryItems(exams, attempts, results, procProjections).Take(10).ToList();
         var trend = BuildDailyTrend14Days(attempts, courseEnrs.Concat(seriesEnrs));
@@ -1014,7 +1146,8 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
     private static List<AnalyticsCourseMetricItem> BuildCourseMetrics(
         List<CourseProjection> courses,
         List<ExamProjection> exams,
-        List<EnrollmentCoinProjection> enrollments)
+        List<EnrollmentCoinProjection> enrollments,
+        Dictionary<string, int>? assessmentsByCourse = null)
     {
         var enrByCourse = enrollments
             .GroupBy(e => e.TargetId, StringComparer.Ordinal)
@@ -1028,13 +1161,14 @@ public sealed class AnalyticsSourcePortAdapter : IAnalyticsSourcePort
             .Select(c =>
             {
                 var enr = enrByCourse.GetValueOrDefault(c.CourseId);
+                int assessmentCount = assessmentsByCourse?.GetValueOrDefault(c.CourseId) ?? 0;
                 return new AnalyticsCourseMetricItem(
                     c.CourseId,
                     c.Title,
                     c.Status,
                     Math.Max(c.EnrollmentCount, enr.Count),
                     enr.Revenue,
-                    examsByCourse.GetValueOrDefault(c.CourseId));
+                    examsByCourse.GetValueOrDefault(c.CourseId) + assessmentCount);
             })
             .OrderByDescending(x => x.Enrollments)
             .ThenByDescending(x => x.RevenueCoins)

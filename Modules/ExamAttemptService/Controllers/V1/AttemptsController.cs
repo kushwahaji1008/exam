@@ -138,6 +138,12 @@ namespace ExamAttemptService.Controllers
         [Authorize(Roles = "Admin,SuperAdmin")]
         public async Task<IActionResult> DeleteAttempt(string attemptId)
         {
+            var attempt = await _attemptService.GetAttemptMetadataOnlyAsync(attemptId);
+            if (attempt == null) return NotFound(new { message = "Attempt not found" });
+
+            var authError = await AuthorizeStaffExamAsync(attempt.ExamId);
+            if (authError != null) return authError;
+
             var deleted = await _attemptService.DeleteAttemptAsync(attemptId);
             return deleted ? Ok(new { message = $"Attempt {attemptId} deleted successfully" }) : NotFound(new { message = "Attempt not found" });
         }
@@ -311,7 +317,8 @@ namespace ExamAttemptService.Controllers
                 TextAnswer = request.TextAnswer,
                 CodeAnswer = request.CodeAnswer,
                 Revision = request.Revision,
-                ClientRequestId = request.ClientRequestId
+                ClientRequestId = request.ClientRequestId,
+                TimeSpentSecondsDelta = request.TimeSpentSecondsDelta
             });
 
             if (result.Status == "NOT_FOUND") return NotFound(new { message = result.Message });
@@ -436,7 +443,11 @@ namespace ExamAttemptService.Controllers
             var (attempt, error) = await LoadAuthorizedAttemptMetaAsync(attemptId, allowStaff: false);
             if (error != null) return error;
 
-            await _attemptService.SyncTimerAsync(attemptId, request.ClientRemainingSeconds, request.CurrentQuestionId);
+            await _attemptService.SyncTimerAsync(
+                attemptId,
+                request.ClientRemainingSeconds,
+                request.CurrentQuestionId,
+                request.TimeSpentSecondsDelta);
             var serverRemaining = await _attemptService.CalculateTimeRemainingSecondsAsync(attempt!);
             return Ok(new
             {

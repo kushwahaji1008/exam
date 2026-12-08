@@ -22,15 +22,21 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
     private readonly ExamService.Services.MongoDbService _examDb;
     private readonly CourseService.Services.MongoDbService _courseDb;
     private readonly IDbContextFactory<PlatformRelationalDbContext> _relationalDbFactory;
+    private readonly EnrollmentService.Services.MongoDbService? _enrollmentDb;
+    private readonly ExamAttemptService.Services.MongoDbService? _attemptDb;
 
     public StaffScopeAuthorizationAdapter(
         ExamService.Services.MongoDbService examDb,
         CourseService.Services.MongoDbService courseDb,
-        IDbContextFactory<PlatformRelationalDbContext> relationalDbFactory)
+        IDbContextFactory<PlatformRelationalDbContext> relationalDbFactory,
+        EnrollmentService.Services.MongoDbService? enrollmentDb = null,
+        ExamAttemptService.Services.MongoDbService? attemptDb = null)
     {
         _examDb = examDb;
         _courseDb = courseDb;
         _relationalDbFactory = relationalDbFactory;
+        _enrollmentDb = enrollmentDb;
+        _attemptDb = attemptDb;
     }
 
     public async Task<bool> CanAccessExamAsync(
@@ -44,13 +50,38 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
 
         var exam = await _examDb.Exams
             .Find(e => e.ExamId == examId || e.Id == examId)
-            .Project(e => new { e.CreatedBy })
+            .Project(e => new { e.CreatedBy, e.CourseId, e.ExamSeriesId })
             .FirstOrDefaultAsync(cancellationToken);
 
         // Preserve 404 behavior when exam does not exist
         if (exam == null) return true;
 
-        return await CanAccessCreatorAsync(exam.CreatedBy, callerUserId, callerRole, cancellationToken);
+        if (await CanAccessCreatorAsync(exam.CreatedBy, callerUserId, callerRole, cancellationToken))
+            return true;
+
+        if (string.Equals(callerRole, "Teacher", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId) &&
+                await CanManageSeriesAsync(exam.ExamSeriesId, callerUserId, callerRole, null, cancellationToken))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(exam.CourseId) &&
+                await CanManageCourseAsync(exam.CourseId, callerUserId, callerRole, null, cancellationToken))
+                return true;
+        }
+        else if (string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(callerUserId))
+        {
+            if (!string.IsNullOrWhiteSpace(exam.ExamSeriesId) &&
+                await CanManageSeriesAsync(exam.ExamSeriesId, callerUserId, callerRole, null, cancellationToken))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(exam.CourseId) &&
+                await CanManageCourseAsync(exam.CourseId, callerUserId, callerRole, null, cancellationToken))
+                return true;
+        }
+
+        return false;
     }
 
     public async Task<bool> CanAccessCreatorAsync(
@@ -127,8 +158,7 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
         string? requiredPermission = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
             return true;
 
         if (string.IsNullOrWhiteSpace(callerUserId) || string.IsNullOrWhiteSpace(courseId))
@@ -143,6 +173,27 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
 
         if (string.Equals(course.CreatedBy, callerUserId, StringComparison.Ordinal))
             return true;
+
+        if (string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            if (await CanAccessCreatorAsync(course.CreatedBy, callerUserId, callerRole, cancellationToken))
+                return true;
+
+            var eligibleTeachers = await GetEligibleTeacherIdsForAdminAsync(callerUserId, callerRole, cancellationToken);
+            if (eligibleTeachers.Contains(course.CreatedBy))
+                return true;
+
+            if (course.InstructorIds != null && course.InstructorIds.Any(id => eligibleTeachers.Contains(id)))
+                return true;
+
+            await using var adminDb = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+            var assigned = await adminDb.CourseTeacherAssignments
+                .AsNoTracking()
+                .Where(a => a.CourseId == course.CourseId && a.IsActive)
+                .Select(a => a.TeacherUserId)
+                .ToListAsync(cancellationToken);
+            return assigned.Any(id => eligibleTeachers.Contains(id));
+        }
 
         if (!string.Equals(callerRole, "Teacher", StringComparison.OrdinalIgnoreCase))
             return false;
@@ -176,8 +227,7 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
         string? requiredPermission = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
             return true;
 
         if (string.IsNullOrWhiteSpace(callerUserId) || string.IsNullOrWhiteSpace(seriesId))
@@ -192,6 +242,27 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
 
         if (string.Equals(series.CreatedBy, callerUserId, StringComparison.Ordinal))
             return true;
+
+        if (string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            if (await CanAccessCreatorAsync(series.CreatedBy, callerUserId, callerRole, cancellationToken))
+                return true;
+
+            var eligibleTeachers = await GetEligibleTeacherIdsForAdminAsync(callerUserId, callerRole, cancellationToken);
+            if (eligibleTeachers.Contains(series.CreatedBy))
+                return true;
+
+            if (series.AssignedTeacherIds != null && series.AssignedTeacherIds.Any(id => eligibleTeachers.Contains(id)))
+                return true;
+
+            await using var adminDb = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+            var assigned = await adminDb.SeriesTeacherAssignments
+                .AsNoTracking()
+                .Where(a => a.SeriesId == series.SeriesId && a.IsActive)
+                .Select(a => a.TeacherUserId)
+                .ToListAsync(cancellationToken);
+            return assigned.Any(id => eligibleTeachers.Contains(id));
+        }
 
         if (!string.Equals(callerRole, "Teacher", StringComparison.OrdinalIgnoreCase))
             return false;
@@ -289,6 +360,150 @@ public sealed class StaffScopeAuthorizationAdapter : IStaffScopeAuthorizationPor
         }
 
         return set;
+    }
+
+    public async Task<bool> CanAccessTargetUserAsync(
+        string targetUserId,
+        string? callerUserId,
+        string? callerRole,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(targetUserId) || string.IsNullOrWhiteSpace(callerUserId))
+            return false;
+
+        if (string.Equals(callerUserId, targetUserId, StringComparison.Ordinal))
+            return true;
+
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        await using var db = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+        var target = await db.UserDirectory.AsNoTracking()
+            .Where(u => u.UserId == targetUserId)
+            .Select(u => new { u.Role, u.CreatedByUserId, u.IsDeleted })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        // Let callers handle 404 when user is completely absent, except if Admin queries non-Students/Teachers
+        if (target == null) return true;
+
+        if (string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            if (target.Role is not ("Student" or "Teacher"))
+                return false;
+
+            if (string.Equals(target.CreatedByUserId, callerUserId, StringComparison.Ordinal))
+                return true;
+
+            if (target.Role == "Teacher")
+                return await CanAccessCreatorAsync(targetUserId, callerUserId, "Admin", cancellationToken);
+
+            var visibleTeachers = await GetEligibleTeacherIdsForAdminAsync(callerUserId, "Admin", cancellationToken);
+            if (!string.IsNullOrWhiteSpace(target.CreatedByUserId) && visibleTeachers.Contains(target.CreatedByUserId))
+                return true;
+
+            visibleTeachers.Add(callerUserId);
+            return await IsStudentAssociatedWithTeachersAsync(targetUserId, visibleTeachers, db, cancellationToken);
+        }
+
+        if (string.Equals(callerRole, "Teacher", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.Equals(target.Role, "Student", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (string.Equals(target.CreatedByUserId, callerUserId, StringComparison.Ordinal))
+                return true;
+
+            return await IsStudentAssociatedWithTeachersAsync(
+                targetUserId,
+                new HashSet<string>(StringComparer.Ordinal) { callerUserId },
+                db,
+                cancellationToken);
+        }
+
+        return false;
+    }
+
+    private async Task<bool> IsStudentAssociatedWithTeachersAsync(
+        string studentUserId,
+        HashSet<string> teacherIds,
+        PlatformRelationalDbContext db,
+        CancellationToken ct)
+    {
+        if (teacherIds.Count == 0) return false;
+        var tList = teacherIds.ToList();
+
+        var assignedCourses = await db.CourseTeacherAssignments.AsNoTracking()
+            .Where(a => a.IsActive && tList.Contains(a.TeacherUserId))
+            .Select(a => a.CourseId)
+            .ToListAsync(ct);
+
+        var assignedSeries = await db.SeriesTeacherAssignments.AsNoTracking()
+            .Where(a => a.IsActive && tList.Contains(a.TeacherUserId))
+            .Select(a => a.SeriesId)
+            .ToListAsync(ct);
+
+        var courseIds = await _courseDb.Courses
+            .Find(Builders<CourseService.Models.V1.Course>.Filter.Or(
+                Builders<CourseService.Models.V1.Course>.Filter.In(c => c.CreatedBy, tList),
+                Builders<CourseService.Models.V1.Course>.Filter.AnyIn(c => c.InstructorIds, tList),
+                assignedCourses.Count > 0
+                    ? Builders<CourseService.Models.V1.Course>.Filter.In(c => c.CourseId, assignedCourses)
+                    : Builders<CourseService.Models.V1.Course>.Filter.Where(_ => false)))
+            .Project(c => c.CourseId)
+            .ToListAsync(ct);
+
+        if (_enrollmentDb != null && courseIds.Count > 0)
+        {
+            bool enrolledCourse = await _enrollmentDb.Enrollments
+                .Find(Builders<EnrollmentService.Models.Enrollment>.Filter.And(
+                    Builders<EnrollmentService.Models.Enrollment>.Filter.Eq(e => e.UserId, studentUserId),
+                    Builders<EnrollmentService.Models.Enrollment>.Filter.In(e => e.CourseId, courseIds)))
+                .AnyAsync(ct);
+            if (enrolledCourse) return true;
+        }
+
+        var seriesIds = await _examDb.ExamSeries
+            .Find(Builders<ExamSeries>.Filter.Or(
+                Builders<ExamSeries>.Filter.In(s => s.CreatedBy, tList),
+                Builders<ExamSeries>.Filter.AnyIn(s => s.AssignedTeacherIds, tList),
+                assignedSeries.Count > 0
+                    ? Builders<ExamSeries>.Filter.In(s => s.SeriesId, assignedSeries)
+                    : Builders<ExamSeries>.Filter.Where(_ => false)))
+            .Project(s => s.SeriesId)
+            .ToListAsync(ct);
+
+        if (_enrollmentDb != null && seriesIds.Count > 0)
+        {
+            bool enrolledSeries = await _enrollmentDb.ExamSeriesEnrollments
+                .Find(Builders<EnrollmentService.Models.ExamSeriesEnrollment>.Filter.And(
+                    Builders<EnrollmentService.Models.ExamSeriesEnrollment>.Filter.Eq(e => e.UserId, studentUserId),
+                    Builders<EnrollmentService.Models.ExamSeriesEnrollment>.Filter.In(e => e.SeriesId, seriesIds)))
+                .AnyAsync(ct);
+            if (enrolledSeries) return true;
+        }
+
+        if (_attemptDb != null)
+        {
+            var examIds = await _examDb.Exams
+                .Find(Builders<Exam>.Filter.Or(
+                    Builders<Exam>.Filter.In(e => e.CreatedBy, tList),
+                    courseIds.Count > 0 ? Builders<Exam>.Filter.In(e => e.CourseId, courseIds) : Builders<Exam>.Filter.Where(_ => false),
+                    seriesIds.Count > 0 ? Builders<Exam>.Filter.In(e => e.ExamSeriesId, seriesIds) : Builders<Exam>.Filter.Where(_ => false)))
+                .Project(e => e.ExamId)
+                .ToListAsync(ct);
+
+            if (examIds.Count > 0)
+            {
+                bool hasAttempt = await _attemptDb.ExamAttempts
+                    .Find(Builders<ExamAttempt>.Filter.And(
+                        Builders<ExamAttempt>.Filter.Eq(a => a.StudentId, studentUserId),
+                        Builders<ExamAttempt>.Filter.In(a => a.ExamId, examIds)))
+                    .AnyAsync(ct);
+                if (hasAttempt) return true;
+            }
+        }
+
+        return false;
     }
 }
 

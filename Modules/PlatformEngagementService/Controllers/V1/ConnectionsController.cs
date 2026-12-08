@@ -65,7 +65,7 @@ public sealed class ConnectionsController : ControllerBase
     }
 
     [HttpPost("request-teacher")]
-    [Authorize(Roles = "Admin")]
+    [Authorize(Roles = "Admin,SuperAdmin")]
     public async Task<IActionResult> RequestTeacher(
         [FromBody] CreateConnectionRequestDto request,
         CancellationToken ct = default)
@@ -81,7 +81,7 @@ public sealed class ConnectionsController : ControllerBase
     }
 
     [HttpPost("{connectionId:guid}/respond")]
-    [Authorize(Roles = "Teacher,Admin")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> Respond(
         Guid connectionId,
         [FromBody] RespondConnectionDto request,
@@ -97,7 +97,7 @@ public sealed class ConnectionsController : ControllerBase
     }
 
     [HttpPost("{connectionId:guid}/cancel")]
-    [Authorize(Roles = "Teacher,Admin")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> Cancel(Guid connectionId, CancellationToken ct = default)
     {
         var userId = GetUserId();
@@ -123,7 +123,7 @@ public sealed class ConnectionsController : ControllerBase
     }
 
     [HttpGet("my")]
-    [Authorize(Roles = "Teacher,Admin")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> GetMyConnections(CancellationToken ct = default)
     {
         var userId = GetUserId();

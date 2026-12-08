@@ -64,6 +64,22 @@ namespace NotificationService.Services
             await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
                 Builders<SupportRequest>.IndexKeys.Ascending(s => s.Status).Descending(s => s.CreatedAt),
                 new CreateIndexOptions { Name = "idx_support_req_status_ts" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Ascending(s => s.CourseId).Descending(s => s.CreatedAt),
+                new CreateIndexOptions { Sparse = true, Name = "idx_support_req_course_ts" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Ascending(s => s.ExamSeriesId).Descending(s => s.CreatedAt),
+                new CreateIndexOptions { Sparse = true, Name = "idx_support_req_series_ts" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Ascending(s => s.AssignedTeacherId).Descending(s => s.CreatedAt),
+                new CreateIndexOptions { Sparse = true, Name = "idx_support_req_teacher_ts" }), _logger, cancellationToken);
+
+            await MongoIndexHelper.EnsureIndexAsync(SupportRequests, new CreateIndexModel<SupportRequest>(
+                Builders<SupportRequest>.IndexKeys.Descending(s => s.UpdatedAt),
+                new CreateIndexOptions { Sparse = true, Name = "idx_support_req_updated_ts" }), _logger, cancellationToken);
         }
 
         public IMongoDatabase Database => _database;

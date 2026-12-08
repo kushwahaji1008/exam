@@ -79,5 +79,22 @@ namespace ResultService.Services
         Task<StaffExamSubmissionsResponseDto?> GetExamStudentSubmissionsAsync(
             string examId,
             CancellationToken cancellationToken = default);
+
+        Task<List<StaffExamResultSummaryDto>> GetStaffExamResultSummariesScopedAsync(
+            string callerUserId,
+            string? callerRole,
+            CancellationToken cancellationToken = default) =>
+            GetStaffExamResultSummariesAsync(
+                callerUserId,
+                string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase),
+                cancellationToken);
+
+        Task<bool> CanStaffAccessExamAsync(
+            string examId,
+            string callerUserId,
+            string? callerRole,
+            CancellationToken cancellationToken = default) =>
+            CanTeacherAccessExamAsync(examId, callerUserId, cancellationToken);
     }
 }

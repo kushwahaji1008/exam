@@ -15,9 +15,15 @@ public partial class ExamSeriesManagementService
         string? requiredPermission = null,
         CancellationToken ct = default)
     {
-        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
             return true;
+
+        if (string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_scopeAuth != null)
+                return await _scopeAuth.CanManageSeriesAsync(series.SeriesId, callerUserId, callerRole, requiredPermission, ct);
+            return true;
+        }
 
         if (string.IsNullOrWhiteSpace(callerUserId))
             return false;

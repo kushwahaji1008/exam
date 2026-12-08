@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using AuthService.Models;
@@ -13,12 +14,21 @@ namespace AuthService.Controllers.V1
     {
         private readonly AuditService _auditService;
         private readonly ILogger<AuditSecurityController> _logger;
+        private readonly UserService? _userService;
 
-        public AuditSecurityController(AuditService auditService, ILogger<AuditSecurityController> logger)
+        public AuditSecurityController(
+            AuditService auditService,
+            ILogger<AuditSecurityController> logger,
+            UserService? userService = null)
         {
             _auditService = auditService;
             _logger = logger;
+            _userService = userService;
         }
+
+        private string? GetCallerId() =>
+            User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        private bool IsSuperAdmin() => User.IsInRole("SuperAdmin");
 
         // ==========================================
         // 1. AUDIT LOGS
@@ -44,6 +54,17 @@ namespace AuthService.Controllers.V1
         [HttpGet("users/{userId}/audit-logs")]
         public async Task<IActionResult> GetUserAuditLogs(string userId, [FromQuery] AuditFilterRequest filter)
         {
+            if (!IsSuperAdmin() &&
+                !string.Equals(userId, GetCallerId(), StringComparison.Ordinal) &&
+                _userService != null)
+            {
+                var targetRole = await _userService.GetUserRoleAsync(userId);
+                if (targetRole.HasValue && targetRole.Value is not (UserRole.Student or UserRole.Teacher))
+                {
+                    return Forbid();
+                }
+            }
+
             // Retrieves all actions performed BY the user, or actions performed ON the user
             var logs = await _auditService.GetUserAuditLogsAsync(userId, filter);
             if (logs == null) return NotFound(new { message = "User not found or no logs available" });
@@ -56,14 +77,15 @@ namespace AuthService.Controllers.V1
         // ==========================================
 
         [HttpGet("security-events")]
+        [Authorize(Roles = "SuperAdmin")]
         public async Task<IActionResult> GetAllSecurityEvents([FromQuery] SecurityEventFilterRequest filter)
         {
-            // TODO: Implement filtering for failed logins, password changes, MFA failures, etc.
             var events = await _auditService.GetAllSecurityEventsAsync(filter);
             return Ok(events);
         }
 
         [HttpGet("security-events/{eventId}")]
+        [Authorize(Roles = "SuperAdmin")]
         public async Task<IActionResult> GetSecurityEventById(string eventId)
         {
             var securityEvent = await _auditService.GetSecurityEventByIdAsync(eventId);

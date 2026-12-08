@@ -210,9 +210,24 @@ public sealed class PresenceAndMonitoringService
             : catalog.Exams.Where(e => visibleCreators.Contains(e.CreatedBy)).ToList();
 
         if (!string.IsNullOrWhiteSpace(courseId))
-            scopedCourses = scopedCourses.Where(c => c.CourseId == courseId.Trim()).ToList();
+        {
+            var cFilter = courseId.Trim();
+            scopedCourses = scopedCourses.Where(c => c.CourseId == cFilter).ToList();
+            if (string.IsNullOrWhiteSpace(seriesId))
+            {
+                scopedSeries = new List<CatalogSeriesSummary>();
+                scopedExams = scopedExams.Where(e => e.CourseId == cFilter).ToList();
+            }
+        }
         if (!string.IsNullOrWhiteSpace(seriesId))
-            scopedSeries = scopedSeries.Where(s => s.SeriesId == seriesId.Trim()).ToList();
+        {
+            var sFilter = seriesId.Trim();
+            scopedSeries = scopedSeries.Where(s => s.SeriesId == sFilter).ToList();
+            var seriesExamIds = scopedSeries.SelectMany(s => s.ExamIds ?? new List<string>()).ToHashSet(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(courseId))
+                scopedCourses = new List<CatalogCourseSummary>();
+            scopedExams = scopedExams.Where(e => e.ExamSeriesId == sFilter || seriesExamIds.Contains(e.ExamId)).ToList();
+        }
 
         var courseIdSet = scopedCourses.Select(c => c.CourseId).ToHashSet(StringComparer.Ordinal);
         var seriesIdSet = scopedSeries.Select(s => s.SeriesId).ToHashSet(StringComparer.Ordinal);
@@ -445,6 +460,7 @@ public sealed class PresenceAndMonitoringService
 
             var cExams = catalog.Exams.Where(e => e.CourseId == c.CourseId).Select(e => e.ExamId).ToHashSet(StringComparer.Ordinal);
             var attempts = catalog.Attempts.Count(a => cExams.Contains(a.ExamId));
+            int assessmentCount = catalog.AssessmentsByCourse?.GetValueOrDefault(c.CourseId) ?? 0;
 
             return new
             {
@@ -456,7 +472,7 @@ public sealed class PresenceAndMonitoringService
                 c.TotalCurriculumItems,
                 enrolledStudents = enrolledUsers.Count,
                 averageCompletionPercentage = avgCompletion,
-                linkedExamsCount = cExams.Count,
+                linkedExamsCount = cExams.Count + assessmentCount,
                 examAttemptsCount = attempts
             };
         }).ToList();

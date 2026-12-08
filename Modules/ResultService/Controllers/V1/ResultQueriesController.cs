@@ -36,18 +36,65 @@ namespace ResultService.Controllers
         [HttpGet("users/{userId}/results")]
         public async Task<IActionResult> GetUserResults(string userId)
         {
-            if (!IsStaff() && GetUserId() != userId) return Forbid();
+            var callerId = GetUserId();
+            if (!IsStaff() && callerId != userId) return Forbid();
+            if (IsStaff() && callerId != userId && !User.IsInRole("SuperAdmin") && _scopeAuth != null)
+            {
+                if (!await _scopeAuth.CanAccessTargetUserAsync(userId, callerId, GetUserRole(), HttpContext.RequestAborted))
+                    return Forbid();
+            }
+
             var results = await _evalService.GetResultsByUserAsync(userId);
             if (!IsStaff())
+            {
                 results = results.Where(r => r.Status == ResultStatus.Published).ToList();
+            }
+            else if (!User.IsInRole("SuperAdmin") && _scopeAuth != null && callerId != userId)
+            {
+                var allowedExamCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+                var filtered = new List<ExamResult>(results.Count);
+                foreach (var r in results)
+                {
+                    if (!allowedExamCache.TryGetValue(r.ExamId, out var allowed))
+                    {
+                        allowed = await _scopeAuth.CanAccessExamAsync(r.ExamId, callerId, GetUserRole(), HttpContext.RequestAborted);
+                        allowedExamCache[r.ExamId] = allowed;
+                    }
+                    if (allowed) filtered.Add(r);
+                }
+                results = filtered;
+            }
             return Ok(results);
         }
 
         [HttpGet("users/{userId}/certificates")]
         public async Task<IActionResult> GetUserCertificates(string userId)
         {
-            if (!IsStaff() && GetUserId() != userId) return Forbid();
-            return Ok(await _evalService.GetCertificatesByUserAsync(userId));
+            var callerId = GetUserId();
+            if (!IsStaff() && callerId != userId) return Forbid();
+            if (IsStaff() && callerId != userId && !User.IsInRole("SuperAdmin") && _scopeAuth != null)
+            {
+                if (!await _scopeAuth.CanAccessTargetUserAsync(userId, callerId, GetUserRole(), HttpContext.RequestAborted))
+                    return Forbid();
+            }
+
+            var certs = await _evalService.GetCertificatesByUserAsync(userId);
+            if (IsStaff() && !User.IsInRole("SuperAdmin") && _scopeAuth != null && callerId != userId)
+            {
+                var allowedExamCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+                var filtered = new List<Certificate>(certs.Count);
+                foreach (var c in certs)
+                {
+                    if (!allowedExamCache.TryGetValue(c.ExamId, out var allowed))
+                    {
+                        allowed = await _scopeAuth.CanAccessExamAsync(c.ExamId, callerId, GetUserRole(), HttpContext.RequestAborted);
+                        allowedExamCache[c.ExamId] = allowed;
+                    }
+                    if (allowed) filtered.Add(c);
+                }
+                certs = filtered;
+            }
+            return Ok(certs);
         }
 
         [HttpGet("exams/{examId}/results")]
@@ -101,6 +148,8 @@ namespace ResultService.Controllers
             var result = await _evalService.GetResultByAttemptAsync(attemptId);
             if (result == null) return NotFound(new { message = "Result not found for this attempt" });
             if (!IsStaff() && result.UserId != GetUserId()) return Forbid();
+            if (IsStaff() && result.UserId != GetUserId() && !await CanViewUnpublishedExamAsync(result.ExamId))
+                return Forbid();
             if (!IsStaff() && result.Status != ResultStatus.Published)
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Result has not been published yet." });
             return Ok(result);

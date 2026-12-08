@@ -1,3 +1,4 @@
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using ExamService.Models;
@@ -11,11 +12,16 @@ namespace ExamService.Controllers.V1
     {
         private readonly ExamSeriesManagementService _seriesService;
         private readonly ExamManagementService _examService;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public ExamSeriesController(ExamSeriesManagementService seriesService, ExamManagementService examService)
+        public ExamSeriesController(
+            ExamSeriesManagementService seriesService,
+            ExamManagementService examService,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _seriesService = seriesService;
             _examService = examService;
+            _scopeAuth = scopeAuth;
         }
 
         [HttpPost]
@@ -150,11 +156,13 @@ namespace ExamService.Controllers.V1
 
         [HttpDelete("{seriesId}")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-        public async Task<IActionResult> DeleteSeries(string seriesId)
+        public async Task<IActionResult> DeleteSeries(string seriesId, CancellationToken ct)
         {
             var series = await _seriesService.GetSeriesByIdAsync(seriesId);
             if (series == null) return NotFound(new { message = "Exam series not found." });
-            if (!ExamAuthorizationHelper.CanManage(User, series.CreatedBy)) return Forbid();
+            var userId = ExamAuthorizationHelper.GetUserId(User);
+            var role = ExamAuthorizationHelper.GetUserRole(User);
+            if (!await _seriesService.CanUserManageSeriesAsync(series, userId, role, "settings", ct)) return Forbid();
 
             var deleted = await _seriesService.DeleteSeriesAsync(seriesId);
             return deleted ? Ok(new { message = "Exam series deleted." }) : NotFound(new { message = "Exam series not found." });
@@ -172,7 +180,7 @@ namespace ExamService.Controllers.V1
 
             var exam = await _examService.GetExamByIdAsync(request.ExamId);
             if (exam == null) return BadRequest(new { message = "Exam not found." });
-            if (!ExamAuthorizationHelper.CanManage(User, exam.CreatedBy)) return Forbid();
+            if (!await ExamAuthorizationHelper.CanManageExamAsync(User, exam, _scopeAuth, ct)) return Forbid();
 
             var result = await _seriesService.AddExamToSeriesAsync(seriesId, request.ExamId);
             if (!result.Success) return BadRequest(new { message = result.Message });

@@ -1,4 +1,6 @@
 using System.ComponentModel.DataAnnotations;
+using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using WalletService.Services;
@@ -13,16 +15,23 @@ namespace WalletService.Controllers.V1
         private readonly WalletManager _walletManager;
         private readonly IWalletReferralService? _referralService;
         private readonly IWalletUserDirectory? _userDirectory;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
         public WalletController(
             WalletManager walletManager,
             IWalletReferralService? referralService = null,
-            IWalletUserDirectory? userDirectory = null)
+            IWalletUserDirectory? userDirectory = null,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _walletManager = walletManager;
             _referralService = referralService;
             _userDirectory = userDirectory;
+            _scopeAuth = scopeAuth;
         }
+
+        private string? GetCallerId() =>
+            User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        private bool CallerIsSuperAdmin() => User.IsInRole("SuperAdmin");
 
         [HttpGet("balance")]
         public async Task<IActionResult> GetMyBalance()
@@ -127,6 +136,21 @@ namespace WalletService.Controllers.V1
             if (_userDirectory != null && !await _userDirectory.UserExistsAsync(userId))
                 return NotFound(new { message = "Target user not found." });
 
+            if (!CallerIsSuperAdmin())
+            {
+                var targetRole = _userDirectory != null
+                    ? await _userDirectory.GetUserRoleAsync(userId)
+                    : null;
+                if (targetRole is "Admin" or "SuperAdmin" && !string.Equals(userId, GetCallerId(), StringComparison.Ordinal))
+                    return Forbid();
+
+                if (_scopeAuth != null && targetRole is not ("Student" or "Teacher") &&
+                    !await _scopeAuth.CanAccessTargetUserAsync(userId, GetCallerId(), "Admin"))
+                {
+                    return Forbid();
+                }
+            }
+
             var wallet = await _walletManager.GetBalanceAsync(userId);
             var (items, total) = await _walletManager.GetTransactionsAsync(userId, page, pageSize);
             return Ok(new
@@ -150,6 +174,21 @@ namespace WalletService.Controllers.V1
 
             if (_userDirectory != null && !await _userDirectory.UserExistsAsync(targetUserId, cancellationToken))
                 return NotFound(new { message = $"User '{targetUserId}' not found." });
+
+            if (!CallerIsSuperAdmin())
+            {
+                var targetRole = _userDirectory != null
+                    ? await _userDirectory.GetUserRoleAsync(targetUserId, cancellationToken)
+                    : null;
+                if (targetRole is "Admin" or "SuperAdmin" && !string.Equals(targetUserId, adminUserId, StringComparison.Ordinal))
+                    return Forbid();
+
+                if (_scopeAuth != null && targetRole is not ("Student" or "Teacher") &&
+                    !await _scopeAuth.CanAccessTargetUserAsync(targetUserId, adminUserId, "Admin", cancellationToken))
+                {
+                    return Forbid();
+                }
+            }
 
             var idempotencyKey = !string.IsNullOrWhiteSpace(request.IdempotencyKey)
                 ? request.IdempotencyKey.Trim()

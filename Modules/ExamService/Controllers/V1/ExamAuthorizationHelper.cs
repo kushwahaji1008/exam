@@ -41,16 +41,23 @@ namespace ExamService.Controllers.V1
             IStaffScopeAuthorizationPort? scopeAuth,
             CancellationToken ct = default)
         {
+            if (user.IsInRole("SuperAdmin")) return true;
+
+            var userId = GetUserId(user);
+            var role = GetUserRole(user);
+
+            if (user.IsInRole("Admin"))
+            {
+                if (scopeAuth != null)
+                    return await scopeAuth.CanAccessExamAsync(exam.ExamId, userId, "Admin", ct);
+                return true;
+            }
+
             if (CanManage(user, exam.CreatedBy)) return true;
-            if (!user.IsInRole("Teacher") || scopeAuth == null || string.IsNullOrWhiteSpace(exam.ExamSeriesId))
+            if (!user.IsInRole("Teacher") || scopeAuth == null)
                 return false;
 
-            return await scopeAuth.CanManageSeriesAsync(
-                exam.ExamSeriesId,
-                GetUserId(user),
-                GetUserRole(user),
-                "exams",
-                ct);
+            return await scopeAuth.CanAccessExamAsync(exam.ExamId, userId, role, ct);
         }
 
         public static bool CanStudentView(Exam exam, string? userId)

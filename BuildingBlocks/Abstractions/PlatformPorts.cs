@@ -65,6 +65,17 @@ public interface IStaffScopeAuthorizationPort
         string? callerUserId,
         string? callerRole,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Verifies whether a staff caller (Teacher/Admin/SuperAdmin) is permitted to view/manage the target user
+    /// within strict tenant/connection/enrollment scope (Admins cannot access other Admins or SuperAdmins).
+    /// </summary>
+    Task<bool> CanAccessTargetUserAsync(
+        string targetUserId,
+        string? callerUserId,
+        string? callerRole,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(true);
 }
 
 public sealed record RecordPlatformActivityCommand(

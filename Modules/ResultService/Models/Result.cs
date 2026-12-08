@@ -56,6 +56,10 @@ namespace ResultService.Models
         public bool IsCorrect { get; set; }
         public bool Attempted { get; set; }
         public bool NeedsManualGrading { get; set; } = false;
+        public string? SubjectId { get; set; }
+        public string? TopicId { get; set; }
+        public string? ChapterId { get; set; }
+        public int TimeSpentSeconds { get; set; } = 0;
         public string? EvaluatorId { get; set; }
         public string? OverrideReason { get; set; }
     }

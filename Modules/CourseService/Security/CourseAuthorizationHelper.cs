@@ -36,10 +36,17 @@ public static class CourseAuthorizationHelper
         string? requiredPermission = null,
         CancellationToken ct = default)
     {
-        if (IsAdmin(user))
+        if (user.IsInRole("SuperAdmin"))
             return true;
 
         var userId = GetUserId(user);
+        if (user.IsInRole("Admin"))
+        {
+            if (scopeAuth != null)
+                return await scopeAuth.CanManageCourseAsync(course.CourseId, userId, "Admin", requiredPermission, ct);
+            return true;
+        }
+
         if (string.IsNullOrWhiteSpace(userId))
             return false;
 

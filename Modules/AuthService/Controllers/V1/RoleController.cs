@@ -103,6 +103,12 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> AssignRoleToUser(string roleId, string userId)
         {
             if (await IsRestrictedTargetUserAsync(userId)) return Forbid();
+            if (!CallerIsSuperAdmin())
+            {
+                var roleObj = await _roleService.GetRoleByIdAsync(roleId);
+                if (roleObj != null && roleObj.Name is "Admin" or "SuperAdmin" or "System")
+                    return Forbid();
+            }
             if (_userService != null)
             {
                 var role = await _userService.GetUserRoleAsync(userId);

@@ -18,50 +18,88 @@ namespace AnalyticsService.Controllers
             _analytics = analytics;
         }
 
-        private string? GetUserId() => User.FindFirst("userId")?.Value;
-        private bool CanAccessUser(string userId)
+        private string? GetUserId() =>
+            User.FindFirst("userId")?.Value
+            ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value
+            ?? User.FindFirst("sub")?.Value;
+
+        private string GetPrimaryRole()
+        {
+            if (User.IsInRole("SuperAdmin")) return "SuperAdmin";
+            if (User.IsInRole("Admin")) return "Admin";
+            if (User.IsInRole("Teacher") || User.IsInRole("Instructor")) return "Teacher";
+            return "Student";
+        }
+
+        private async Task<bool> CanAccessUserAsync(string userId)
         {
             var caller = GetUserId();
             if (string.IsNullOrWhiteSpace(caller)) return false;
-            return string.Equals(caller, userId, StringComparison.Ordinal) ||
-                   User.IsInRole("Admin") ||
-                   User.IsInRole("SuperAdmin");
+            if (string.Equals(caller, userId, StringComparison.Ordinal)) return true;
+
+            var role = GetPrimaryRole();
+            if (role == "SuperAdmin") return true;
+            if (role is "Teacher" or "Admin")
+            {
+                return await _analytics.CanStaffAccessStudentAnalyticsAsync(caller, role, userId, HttpContext.RequestAborted);
+            }
+            return false;
         }
 
         [HttpGet]
         public async Task<IActionResult> GetUserSummary(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("overview")]
         public async Task<IActionResult> GetUserOverview(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("performance")]
         public async Task<IActionResult> GetPerformance(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("progress")]
         public async Task<IActionResult> GetProgress(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("accuracy")]
         public async Task<IActionResult> GetAccuracy(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("attempts")]
         public async Task<IActionResult> GetAttemptsHistory(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("time-spent")]
         public async Task<IActionResult> GetTimeSpent(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("strengths")]
         public async Task<IActionResult> GetStrengths(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
 
         [HttpGet("weaknesses")]
         public async Task<IActionResult> GetWeaknesses(string userId) =>
-            CanAccessUser(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+            await CanAccessUserAsync(userId) ? Ok(await _analytics.GetStudentAnalyticsAsync(userId)) : Forbid();
+
+        [HttpGet("weekly")]
+        public async Task<IActionResult> GetWeeklyAnalytics(
+            string userId,
+            [FromQuery] string? week = null,
+            [FromQuery] string? compareWeek = null)
+        {
+            if (!await CanAccessUserAsync(userId)) return Forbid();
+            return Ok(await _analytics.GetStudentCompleteAnalyticsAsync(userId, week, compareWeek, HttpContext.RequestAborted));
+        }
+
+        [HttpGet("complete")]
+        public async Task<IActionResult> GetCompleteAnalytics(
+            string userId,
+            [FromQuery] string? week = null,
+            [FromQuery] string? compareWeek = null)
+        {
+            if (!await CanAccessUserAsync(userId)) return Forbid();
+            return Ok(await _analytics.GetStudentCompleteAnalyticsAsync(userId, week, compareWeek, HttpContext.RequestAborted));
+        }
     }
 }

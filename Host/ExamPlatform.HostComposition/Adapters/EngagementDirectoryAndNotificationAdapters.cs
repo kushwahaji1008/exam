@@ -223,7 +223,12 @@ public sealed class EngagementDirectoryAdapter : IEngagementDirectoryAndCatalogP
             })
             .ToListAsync(ct);
 
-        await Task.WhenAll(coursesTask, seriesTask, examsTask, courseEnrTask, seriesEnrTask, attemptsTask, resultsTask);
+        var assessmentsTask = _courseDb.CourseAssessments
+            .Find(a => !a.IsArchived)
+            .Project(a => a.CourseId)
+            .ToListAsync(ct);
+
+        await Task.WhenAll(coursesTask, seriesTask, examsTask, courseEnrTask, seriesEnrTask, attemptsTask, resultsTask, assessmentsTask);
 
         var courses = (await coursesTask).Select(c =>
         {
@@ -282,13 +287,19 @@ public sealed class EngagementDirectoryAdapter : IEngagementDirectoryAndCatalogP
             r.IsPassed,
             r.Status.ToString())).ToList();
 
+        var assessmentsByCourse = (await assessmentsTask)
+            .Where(cid => !string.IsNullOrWhiteSpace(cid))
+            .GroupBy(cid => cid, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
         return new CatalogAnalyticsSnapshot(
             courses,
             series,
             exams,
             enrollments,
             attempts,
-            results);
+            results,
+            assessmentsByCourse);
     }
 
     public async Task<CatalogCourseSummary?> GetCourseSummaryAsync(string courseId, CancellationToken ct = default)

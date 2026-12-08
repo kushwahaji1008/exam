@@ -60,6 +60,7 @@ namespace ExamAttemptService.Models
 
         // Navigation tracking
         public HashSet<string> VisitedQuestions { get; set; } = new();
+        public Dictionary<string, int> QuestionTimeSpentSeconds { get; set; } = new();
 
         // Evaluation
         public int TimeSpentMinutes { get; set; }
@@ -201,6 +202,7 @@ namespace ExamAttemptService.Models
         public string? CodeAnswer { get; set; }
         public long? Revision { get; set; }
         public string? ClientRequestId { get; set; }
+        public int? TimeSpentSecondsDelta { get; set; }
     }
 
     public class SaveResponseRequest
@@ -211,6 +213,7 @@ namespace ExamAttemptService.Models
         public string? CodeAnswer { get; set; }
         public long? Revision { get; set; }
         public string? ClientRequestId { get; set; }
+        public int? TimeSpentSecondsDelta { get; set; }
     }
 
     public class SaveResponseResult
@@ -236,6 +239,7 @@ namespace ExamAttemptService.Models
     {
         public int ClientRemainingSeconds { get; set; }
         public string? CurrentQuestionId { get; set; }
+        public int? TimeSpentSecondsDelta { get; set; }
     }
 
     public class ExtendTimeRequest
@@ -273,6 +277,7 @@ namespace ExamAttemptService.Models
         public List<string> SelectedOptions { get; set; } = new();
         public string? TextAnswer { get; set; }
         public string? CodeAnswer { get; set; }
+        public int? TimeSpentSecondsDelta { get; set; }
     }
 
     #endregion

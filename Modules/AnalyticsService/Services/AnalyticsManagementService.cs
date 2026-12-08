@@ -460,6 +460,38 @@ namespace AnalyticsService.Services
                 lines.Add($"Average Score %: {summary.AveragePercentage}%");
                 lines.Add($"Passed Count: {summary.PassedCount}");
             }
+            else if (_sourcePort != null &&
+                     report.Type.Contains("Revenue", StringComparison.OrdinalIgnoreCase))
+            {
+                var rev = await _sourcePort.GetRevenueStatsAsync();
+                lines.Add($"Total Course & Series Sales (Coins): {rev.TotalCourseSales:0.##}");
+                lines.Add($"Total Wallet Credits (Coins): {rev.TotalWalletCredits:0.##}");
+                lines.Add($"Total Active Paid Enrollments: {rev.PaidEnrollments}");
+            }
+            else if (_sourcePort != null &&
+                     report.Type.Contains("Student", StringComparison.OrdinalIgnoreCase) &&
+                     (report.Filters.TryGetValue("studentId", out var studentId) ||
+                      report.Filters.TryGetValue("userId", out studentId)))
+            {
+                report.Filters.TryGetValue("week", out var wk);
+                var complete = await _sourcePort.GetStudentCompleteAnalyticsAsync(studentId, wk);
+                if (complete != null)
+                {
+                    lines.Add($"Student: {complete.FullName} ({complete.UserId})");
+                    lines.Add($"Published Exams: {complete.TotalPublishedExams} | Assessments: {complete.TotalAssessments} | Practice: {complete.TotalPracticeTests}");
+                    lines.Add($"Average %: {complete.AveragePercentage:0.##}% | Overall Accuracy: {complete.OverallAccuracy:0.##}% | Percentile: {complete.Percentile:0.#}%");
+                    lines.Add($"Active Week: {complete.SelectedWeek.Label} ({complete.SelectedWeek.WeekKey})");
+                    lines.Add($"Week Marks: {complete.SelectedWeek.MarksScored:0.##}/{complete.SelectedWeek.MaxMarks:0.##} ({complete.SelectedWeek.AveragePercentage:0.##}%) | Accuracy: {complete.SelectedWeek.AccuracyPercentage:0.##}%");
+                    foreach (var s in complete.SelectedWeek.SubjectBreakdown.Take(10))
+                    {
+                        lines.Add($"  Subject {s.SubjectName}: {s.CorrectCount}/{s.QuestionsTotal} correct ({s.AccuracyPercentage:0.#}%), Marks {s.MarksScored:0.##}/{s.MaxMarks:0.##}");
+                    }
+                    foreach (var t in complete.SelectedWeek.TopicsRequiringRevision.Take(8))
+                    {
+                        lines.Add($"  Revision Needed: {t.TopicName} ({t.AccuracyPercentage:0.#}% accuracy - {t.RevisionReason})");
+                    }
+                }
+            }
             else if (_sourcePort != null)
             {
                 var summary = await _sourcePort.GetPlatformReportSummaryAsync();
@@ -501,6 +533,71 @@ namespace AnalyticsService.Services
 
         public async Task<bool> CanTeacherAccessExamAsync(string examId, string userId) =>
             _sourcePort == null || await _sourcePort.CanTeacherAccessExamAsync(examId, userId);
+
+        public async Task<StudentCompleteAnalyticsSnapshot> GetStudentCompleteAnalyticsAsync(
+            string userId,
+            string? weekKey = null,
+            string? compareWeekKey = null,
+            CancellationToken ct = default)
+        {
+            if (_sourcePort != null)
+            {
+                var snap = await _sourcePort.GetStudentCompleteAnalyticsAsync(userId, weekKey, compareWeekKey, ct);
+                if (snap != null) return snap;
+            }
+
+            var nowUtc = DateTime.UtcNow;
+            var emptyWeek = new StudentWeekPerformanceSnapshot(
+                $"{System.Globalization.ISOWeek.GetYear(nowUtc):D4}-W{System.Globalization.ISOWeek.GetWeekOfYear(nowUtc):D2}",
+                "Current Week",
+                nowUtc.Date.AddDays(-(int)nowUtc.DayOfWeek),
+                nowUtc.Date.AddDays(7 - (int)nowUtc.DayOfWeek),
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                null, null, null, null, null,
+                new List<StudentSubjectWeeklyStat>(),
+                new List<StudentChapterWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>(),
+                new List<StudentWeeklyExamHistoryItem>(),
+                new List<StudentSubjectWeeklyStat>(),
+                new List<StudentSubjectWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>());
+
+            return new StudentCompleteAnalyticsSnapshot(
+                userId, string.Empty, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                emptyWeek.WeekKey, null,
+                new List<StudentWeekOption>(),
+                emptyWeek, null,
+                new List<StudentSubjectWeeklyStat>(),
+                new List<StudentChapterWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>(),
+                new List<StudentWeeklyExamHistoryItem>(),
+                new StudentTimeManagementSnapshot(0, 0, 0, new List<StudentTimeByCategoryItem>(), new List<StudentTimeByCategoryItem>()),
+                new List<StudentSubjectWeeklyStat>(),
+                new List<StudentSubjectWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>(),
+                new List<StudentTopicWeeklyStat>());
+        }
+
+        public Task<bool> CanStaffAccessStudentAnalyticsAsync(
+            string callerUserId,
+            string callerRole,
+            string studentUserId,
+            CancellationToken ct = default) =>
+            _sourcePort == null
+                ? Task.FromResult(true)
+                : _sourcePort.CanStaffAccessStudentAnalyticsAsync(callerUserId, callerRole, studentUserId, ct);
+
+        public Task<List<StaffStudentWeeklyOverviewItem>> GetStaffStudentsWeeklyOverviewAsync(
+            string callerUserId,
+            string callerRole,
+            string? weekKey = null,
+            CancellationToken ct = default) =>
+            _sourcePort == null
+                ? Task.FromResult(new List<StaffStudentWeeklyOverviewItem>())
+                : _sourcePort.GetStaffStudentsWeeklyOverviewAsync(callerUserId, callerRole, weekKey, ct);
 
         public async Task<AdvancedExamAnalyticsSnapshot?> GetAdvancedExamAnalyticsAsync(string examId) =>
             _sourcePort != null ? await _sourcePort.GetAdvancedExamAnalyticsAsync(examId) : null;

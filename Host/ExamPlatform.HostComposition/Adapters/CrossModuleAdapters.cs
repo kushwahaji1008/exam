@@ -489,7 +489,14 @@ public sealed class AttemptEvaluationSourceAdapter : IAttemptEvaluationSource
                 SelectedOption = ans?.SelectedOption,
                 SelectedOptions = ans?.SelectedOptions ?? new List<string>(),
                 TextAnswer = ans?.TextAnswer,
-                CodeAnswer = ans?.CodeAnswer
+                CodeAnswer = ans?.CodeAnswer,
+                SubjectId = q.SubjectId,
+                TopicId = q.TopicId,
+                ChapterId = q.ChapterId,
+                TimeSpentSeconds = attempt.QuestionTimeSpentSeconds != null &&
+                                   attempt.QuestionTimeSpentSeconds.TryGetValue(q.Id, out var secSpent)
+                    ? Math.Max(0, secSpent)
+                    : 0
             });
         }
 
@@ -1378,6 +1385,15 @@ public sealed class WalletUserDirectoryAdapter : IWalletUserDirectory
             .AnyAsync(cancellationToken);
     }
 
+    public async Task<string?> GetUserRoleAsync(string userId, CancellationToken cancellationToken = default)
+    {
+        var user = await _authDb.Users
+            .Find(u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted)
+            .Project(u => new { u.Role })
+            .FirstOrDefaultAsync(cancellationToken);
+        return user?.Role.ToString();
+    }
+
     public async Task NotifyCoinsGrantedAsync(string userId, decimal amount, string grantedBy, string reason, CancellationToken cancellationToken = default)
     {
         await _notificationService.SendNotificationAsync(new NotificationService.Models.SendNotificationRequest
@@ -1479,29 +1495,114 @@ public sealed class StaffResultsOverviewAdapter : IStaffResultsOverviewPort
     private readonly ResultService.Services.MongoDbService _resultDb;
     private readonly AuthService.Services.MongoDbService _authDb;
     private readonly IStaffScopeAuthorizationPort? _scopeAuth;
+    private readonly CourseService.Services.MongoDbService? _courseDb;
+    private readonly IDbContextFactory<PlatformRelationalDbContext>? _relationalDbFactory;
 
     public StaffResultsOverviewAdapter(
         ExamService.Services.MongoDbService examDb,
         ExamAttemptService.Services.MongoDbService attemptDb,
         ResultService.Services.MongoDbService resultDb,
         AuthService.Services.MongoDbService authDb,
-        IStaffScopeAuthorizationPort? scopeAuth = null)
+        IStaffScopeAuthorizationPort? scopeAuth = null,
+        CourseService.Services.MongoDbService? courseDb = null,
+        IDbContextFactory<PlatformRelationalDbContext>? relationalDbFactory = null)
     {
         _examDb = examDb;
         _attemptDb = attemptDb;
         _resultDb = resultDb;
         _authDb = authDb;
         _scopeAuth = scopeAuth;
+        _courseDb = courseDb;
+        _relationalDbFactory = relationalDbFactory;
     }
 
-    public async Task<List<StaffExamResultSummaryDto>> GetStaffExamResultSummariesAsync(
+    public Task<List<StaffExamResultSummaryDto>> GetStaffExamResultSummariesAsync(
         string callerUserId,
         bool isAdmin,
+        CancellationToken cancellationToken = default) =>
+        GetStaffExamResultSummariesScopedAsync(callerUserId, isAdmin ? "SuperAdmin" : "Teacher", cancellationToken);
+
+    public async Task<List<StaffExamResultSummaryDto>> GetStaffExamResultSummariesScopedAsync(
+        string callerUserId,
+        string? callerRole,
         CancellationToken cancellationToken = default)
     {
-        var examFilter = isAdmin
-            ? Builders<Exam>.Filter.Empty
-            : Builders<Exam>.Filter.Eq(e => e.CreatedBy, callerUserId);
+        FilterDefinition<Exam> examFilter;
+        if (string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
+        {
+            examFilter = Builders<Exam>.Filter.Empty;
+        }
+        else
+        {
+            HashSet<string>? visibleCreators = _scopeAuth != null
+                ? await _scopeAuth.GetVisibleTeacherIdsForStaffAsync(callerUserId, callerRole, cancellationToken)
+                : new HashSet<string>(StringComparer.Ordinal) { callerUserId };
+
+            if (visibleCreators == null)
+            {
+                examFilter = Builders<Exam>.Filter.Empty;
+            }
+            else
+            {
+                var creatorList = visibleCreators.ToList();
+                var assignedSeriesIds = new HashSet<string>(StringComparer.Ordinal);
+                var assignedCourseIds = new HashSet<string>(StringComparer.Ordinal);
+
+                if (_relationalDbFactory != null && creatorList.Count > 0)
+                {
+                    await using var db = await _relationalDbFactory.CreateDbContextAsync(cancellationToken);
+                    foreach (var sid in await db.SeriesTeacherAssignments.AsNoTracking()
+                        .Where(a => a.IsActive && creatorList.Contains(a.TeacherUserId))
+                        .Select(a => a.SeriesId).ToListAsync(cancellationToken))
+                        assignedSeriesIds.Add(sid);
+                    foreach (var cid in await db.CourseTeacherAssignments.AsNoTracking()
+                        .Where(a => a.IsActive && creatorList.Contains(a.TeacherUserId))
+                        .Select(a => a.CourseId).ToListAsync(cancellationToken))
+                        assignedCourseIds.Add(cid);
+                }
+
+                var seriesRows = creatorList.Count > 0
+                    ? await _examDb.ExamSeries
+                        .Find(Builders<ExamSeries>.Filter.Or(
+                            Builders<ExamSeries>.Filter.In(s => s.CreatedBy, creatorList),
+                            Builders<ExamSeries>.Filter.AnyIn(s => s.AssignedTeacherIds, creatorList),
+                            assignedSeriesIds.Count > 0
+                                ? Builders<ExamSeries>.Filter.In(s => s.SeriesId, assignedSeriesIds.ToList())
+                                : Builders<ExamSeries>.Filter.Where(_ => false)))
+                        .Project(s => new { s.SeriesId, s.ExamIds })
+                        .ToListAsync(cancellationToken)
+                    : new[] { new { SeriesId = "", ExamIds = new List<string>() } }.Take(0).ToList();
+
+                var seriesIds = seriesRows.Select(s => s.SeriesId).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+                var seriesLinkedExamIds = seriesRows.SelectMany(s => s.ExamIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+
+                var courseIds = _courseDb != null && creatorList.Count > 0
+                    ? await _courseDb.Courses
+                        .Find(Builders<CourseService.Models.V1.Course>.Filter.Or(
+                            Builders<CourseService.Models.V1.Course>.Filter.In(c => c.CreatedBy, creatorList),
+                            Builders<CourseService.Models.V1.Course>.Filter.AnyIn(c => c.InstructorIds, creatorList),
+                            assignedCourseIds.Count > 0
+                                ? Builders<CourseService.Models.V1.Course>.Filter.In(c => c.CourseId, assignedCourseIds.ToList())
+                                : Builders<CourseService.Models.V1.Course>.Filter.Where(_ => false)))
+                        .Project(c => c.CourseId)
+                        .ToListAsync(cancellationToken)
+                    : new List<string>();
+
+                var clauses = new List<FilterDefinition<Exam>>();
+                if (creatorList.Count > 0)
+                    clauses.Add(Builders<Exam>.Filter.In(e => e.CreatedBy, creatorList));
+                if (seriesIds.Count > 0)
+                    clauses.Add(Builders<Exam>.Filter.In(e => e.ExamSeriesId, seriesIds));
+                if (seriesLinkedExamIds.Count > 0)
+                    clauses.Add(Builders<Exam>.Filter.In(e => e.ExamId, seriesLinkedExamIds));
+                if (courseIds.Count > 0)
+                    clauses.Add(Builders<Exam>.Filter.In(e => e.CourseId, courseIds));
+
+                examFilter = clauses.Count > 0
+                    ? Builders<Exam>.Filter.Or(clauses)
+                    : Builders<Exam>.Filter.Where(_ => false);
+            }
+        }
 
         var exams = await _examDb.Exams
             .Find(examFilter)
@@ -1540,16 +1641,23 @@ public sealed class StaffResultsOverviewAdapter : IStaffResultsOverviewPort
             .ToList();
     }
 
-    public async Task<bool> CanTeacherAccessExamAsync(
+    public Task<bool> CanTeacherAccessExamAsync(
         string examId,
         string callerUserId,
+        CancellationToken cancellationToken = default) =>
+        CanStaffAccessExamAsync(examId, callerUserId, "Teacher", cancellationToken);
+
+    public async Task<bool> CanStaffAccessExamAsync(
+        string examId,
+        string callerUserId,
+        string? callerRole,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(examId) || string.IsNullOrWhiteSpace(callerUserId))
             return false;
 
         if (_scopeAuth != null)
-            return await _scopeAuth.CanAccessExamAsync(examId, callerUserId, "Teacher", cancellationToken);
+            return await _scopeAuth.CanAccessExamAsync(examId, callerUserId, callerRole, cancellationToken);
 
         var exam = await _examDb.Exams
             .Find(e => e.ExamId == examId || e.Id == examId)

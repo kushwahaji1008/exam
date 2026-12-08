@@ -27,7 +27,7 @@ namespace NotificationService.Controllers
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
         private bool IsStaff() => User.IsInRole("Teacher") || User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
-        private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+        private bool IsSuperAdmin() => User.IsInRole("SuperAdmin");
 
         [HttpPost]
         [Authorize]
@@ -48,6 +48,16 @@ namespace NotificationService.Controllers
             [FromBody] SendNotificationRequest request,
             [FromQuery] bool asyncMode = false)
         {
+            if (!IsSuperAdmin())
+            {
+                var targetRole = request.Role?.Trim() ?? string.Empty;
+                if (!string.IsNullOrEmpty(targetRole) &&
+                    !string.Equals(targetRole, "Student", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Forbid();
+                }
+            }
+
             var (result, jobId) = await _notificationService.SendBulkNotificationWithJobAsync(request, asyncMode);
             if (!string.IsNullOrEmpty(jobId))
                 return Accepted(new { message = "Bulk notification job queued", jobId, status = "Pending" });
@@ -95,10 +105,10 @@ namespace NotificationService.Controllers
 
             var existing = await _notificationService.GetNotificationByIdAsync(notificationId);
             if (existing == null) return NotFound(new { message = "Notification not found" });
-            if (!IsAdmin() && !string.Equals(existing.UserId, callerId, StringComparison.Ordinal))
+            if (!IsSuperAdmin() && !string.Equals(existing.UserId, callerId, StringComparison.Ordinal))
                 return Forbid();
 
-            var success = await _notificationService.MarkAsReadAsync(notificationId, IsAdmin() ? null : callerId);
+            var success = await _notificationService.MarkAsReadAsync(notificationId, IsSuperAdmin() ? null : callerId);
             return success ? Ok(new { message = "Marked as read" }) : BadRequest(new { message = "Failed to mark as read" });
         }
 
@@ -121,10 +131,10 @@ namespace NotificationService.Controllers
 
             var existing = await _notificationService.GetNotificationByIdAsync(notificationId);
             if (existing == null) return NotFound(new { message = "Notification not found" });
-            if (!IsAdmin() && !string.Equals(existing.UserId, callerId, StringComparison.Ordinal))
+            if (!IsSuperAdmin() && !string.Equals(existing.UserId, callerId, StringComparison.Ordinal))
                 return Forbid();
 
-            var success = await _notificationService.DeleteNotificationAsync(notificationId, IsAdmin() ? null : callerId);
+            var success = await _notificationService.DeleteNotificationAsync(notificationId, IsSuperAdmin() ? null : callerId);
             return success ? Ok(new { message = "Notification deleted" }) : BadRequest(new { message = "Failed to delete notification" });
         }
 

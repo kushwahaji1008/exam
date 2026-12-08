@@ -20,8 +20,13 @@ namespace ResultService.Controllers.V1
         private string? GetUserId() =>
             User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
-        private bool IsAdmin() =>
-            User.IsInRole("Admin") || User.IsInRole("SuperAdmin") || User.IsInRole("System");
+        private string? GetUserRole() =>
+            User.FindAll(ClaimTypes.Role).Select(c => c.Value).FirstOrDefault(v => !int.TryParse(v, out _))
+            ?? User.FindFirst(ClaimTypes.Role)?.Value
+            ?? User.FindFirst("role")?.Value;
+
+        private bool IsSuperAdmin() =>
+            User.IsInRole("SuperAdmin") || User.IsInRole("System");
 
         [HttpGet("staff-exams-summary")]
         public async Task<IActionResult> GetStaffExamsSummary(CancellationToken cancellationToken = default)
@@ -30,7 +35,7 @@ namespace ResultService.Controllers.V1
             if (string.IsNullOrWhiteSpace(callerId))
                 return Unauthorized(new { message = "User identity missing." });
 
-            var items = await _staffOverview.GetStaffExamResultSummariesAsync(callerId, IsAdmin(), cancellationToken);
+            var items = await _staffOverview.GetStaffExamResultSummariesScopedAsync(callerId, GetUserRole(), cancellationToken);
             return Ok(items);
         }
 
@@ -41,9 +46,9 @@ namespace ResultService.Controllers.V1
             if (string.IsNullOrWhiteSpace(callerId))
                 return Unauthorized(new { message = "User identity missing." });
 
-            if (!IsAdmin())
+            if (!IsSuperAdmin())
             {
-                var allowed = await _staffOverview.CanTeacherAccessExamAsync(examId, callerId, cancellationToken);
+                var allowed = await _staffOverview.CanStaffAccessExamAsync(examId, callerId, GetUserRole(), cancellationToken);
                 if (!allowed)
                     return Forbid();
             }

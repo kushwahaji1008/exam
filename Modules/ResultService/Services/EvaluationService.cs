@@ -70,6 +70,10 @@ namespace ResultService.Services
         public List<EvaluationOptionInput> Options { get; set; } = new();
         public string? CorrectAnswer { get; set; }
         public List<string> CorrectOptions { get; set; } = new();
+        public string? SubjectId { get; set; }
+        public string? TopicId { get; set; }
+        public string? ChapterId { get; set; }
+        public int TimeSpentSeconds { get; set; } = 0;
         public string? SelectedOption { get; set; }
         public List<string> SelectedOptions { get; set; } = new();
         public string? TextAnswer { get; set; }

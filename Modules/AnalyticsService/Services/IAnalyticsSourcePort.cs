@@ -274,6 +274,185 @@ public sealed record AdminAdvancedAnalyticsSnapshot(
     List<TeacherPerformanceSummaryItem> TeacherBreakdown,
     List<DailyActivityPoint> Trend14Days);
 
+public sealed record StudentWeekOption(
+    string WeekKey,
+    string Label,
+    DateTime StartUtc,
+    DateTime EndUtc,
+    int ExamsCount,
+    int PracticeCount,
+    double AveragePercentage,
+    double AccuracyPercentage,
+    double TotalMarksScored,
+    double TotalMaxMarks,
+    long StudyMinutes);
+
+public sealed record StudentSubjectWeeklyStat(
+    string SubjectId,
+    string SubjectName,
+    int QuestionsTotal,
+    int AttemptedCount,
+    int CorrectCount,
+    int IncorrectCount,
+    int UnattemptedCount,
+    double MarksScored,
+    double MaxMarks,
+    double AccuracyPercentage,
+    double Percentage,
+    int TimeSpentSeconds,
+    double AvgSecondsPerQuestion,
+    double? PreviousWeekAccuracy,
+    double? AccuracyDelta,
+    string StrengthStatus);
+
+public sealed record StudentChapterWeeklyStat(
+    string ChapterId,
+    string ChapterName,
+    string SubjectId,
+    string SubjectName,
+    int QuestionsTotal,
+    int AttemptedCount,
+    int CorrectCount,
+    int IncorrectCount,
+    int UnattemptedCount,
+    double MarksScored,
+    double MaxMarks,
+    double AccuracyPercentage,
+    int TimeSpentSeconds);
+
+public sealed record StudentTopicWeeklyStat(
+    string TopicId,
+    string TopicName,
+    string SubjectId,
+    string SubjectName,
+    int QuestionsTotal,
+    int AttemptedCount,
+    int CorrectCount,
+    int IncorrectCount,
+    int UnattemptedCount,
+    double MarksScored,
+    double MaxMarks,
+    double AccuracyPercentage,
+    int TimeSpentSeconds,
+    double AvgSecondsPerQuestion,
+    double? PreviousWeekAccuracy,
+    double? AccuracyDelta,
+    bool NeedsRevision,
+    string RevisionReason);
+
+public sealed record StudentWeeklyExamHistoryItem(
+    string RecordId,
+    string SourceType,
+    string Title,
+    string Subtitle,
+    DateTime DateUtc,
+    double MarksScored,
+    double MaxMarks,
+    double Percentage,
+    double AccuracyPercentage,
+    int CorrectCount,
+    int IncorrectCount,
+    int UnattemptedCount,
+    int TimeSpentMinutes,
+    bool Passed,
+    double? Percentile);
+
+public sealed record StudentWeekPerformanceSnapshot(
+    string WeekKey,
+    string Label,
+    DateTime StartUtc,
+    DateTime EndUtc,
+    int ExamsTaken,
+    int AssessmentsTaken,
+    int PracticeTestsTaken,
+    double MarksScored,
+    double MaxMarks,
+    double AveragePercentage,
+    double AccuracyPercentage,
+    int CorrectCount,
+    int IncorrectCount,
+    int UnattemptedCount,
+    int TotalExamMinutes,
+    int TotalStudyMinutes,
+    double AvgSecondsPerQuestion,
+    double? PreviousPercentage,
+    double? PercentageDelta,
+    double? PreviousAccuracy,
+    double? AccuracyDelta,
+    double? MarksDelta,
+    List<StudentSubjectWeeklyStat> SubjectBreakdown,
+    List<StudentChapterWeeklyStat> ChapterBreakdown,
+    List<StudentTopicWeeklyStat> TopicBreakdown,
+    List<StudentWeeklyExamHistoryItem> ExamHistory,
+    List<StudentSubjectWeeklyStat> StrongSubjects,
+    List<StudentSubjectWeeklyStat> WeakSubjects,
+    List<StudentTopicWeeklyStat> StrongTopics,
+    List<StudentTopicWeeklyStat> WeakTopics,
+    List<StudentTopicWeeklyStat> TopicsRequiringRevision);
+
+public sealed record StudentTimeByCategoryItem(
+    string Key,
+    string Name,
+    int QuestionsCount,
+    int TotalSeconds,
+    double AvgSecondsPerQuestion,
+    double AccuracyPercentage);
+
+public sealed record StudentTimeManagementSnapshot(
+    int TotalExamMinutes,
+    int TotalStudyMinutes,
+    double AvgSecondsPerQuestion,
+    List<StudentTimeByCategoryItem> BySubject,
+    List<StudentTimeByCategoryItem> ByTopic);
+
+public sealed record StudentCompleteAnalyticsSnapshot(
+    string UserId,
+    string FullName,
+    double TotalScore,
+    double MaxPossibleScore,
+    double AveragePercentage,
+    double OverallAccuracy,
+    double Percentile,
+    double Gpa,
+    double CourseCompletionRatePercentage,
+    int TotalPublishedExams,
+    int TotalAssessments,
+    int TotalPracticeTests,
+    int PassedCount,
+    int FailedCount,
+    int EnrolledCourses,
+    int TotalStudyHours,
+    string ActiveWeekKey,
+    string? CompareWeekKey,
+    List<StudentWeekOption> AvailableWeeks,
+    StudentWeekPerformanceSnapshot SelectedWeek,
+    StudentWeekPerformanceSnapshot? CompareWeek,
+    List<StudentSubjectWeeklyStat> OverallSubjectBreakdown,
+    List<StudentChapterWeeklyStat> OverallChapterBreakdown,
+    List<StudentTopicWeeklyStat> OverallTopicBreakdown,
+    List<StudentWeeklyExamHistoryItem> ExamTrendAndComparison,
+    StudentTimeManagementSnapshot TimeManagement,
+    List<StudentSubjectWeeklyStat> StrongSubjects,
+    List<StudentSubjectWeeklyStat> WeakSubjects,
+    List<StudentTopicWeeklyStat> StrongTopics,
+    List<StudentTopicWeeklyStat> WeakTopics,
+    List<StudentTopicWeeklyStat> TopicsRequiringRevision);
+
+public sealed record StaffStudentWeeklyOverviewItem(
+    string UserId,
+    string FullName,
+    string Email,
+    string RollNumber,
+    int EnrolledCourses,
+    int EnrolledSeries,
+    int ExamsTakenThisWeek,
+    double WeekAveragePercentage,
+    double WeekAccuracyPercentage,
+    int StudyMinutesThisWeek,
+    double OverallAveragePercentage,
+    string? WeakestTopic,
+    DateTime? LastActiveUtc);
+
 /// <summary>
 /// Port decoupling AnalyticsService from reading peer module MongoDB databases directly.
 /// Implemented in the host using server-side MongoDB aggregation pipelines.
@@ -318,4 +497,27 @@ public interface IAnalyticsSourcePort
             new List<AnalyticsExamSummaryItem>(),
             new List<TeacherPerformanceSummaryItem>(),
             new List<DailyActivityPoint>()));
+
+    Task<StudentCompleteAnalyticsSnapshot?> GetStudentCompleteAnalyticsAsync(
+        string userId,
+        string? weekKey = null,
+        string? compareWeekKey = null,
+        CancellationToken ct = default) =>
+        Task.FromResult<StudentCompleteAnalyticsSnapshot?>(null);
+
+    Task<bool> CanStaffAccessStudentAnalyticsAsync(
+        string callerUserId,
+        string callerRole,
+        string studentUserId,
+        CancellationToken ct = default) =>
+        Task.FromResult(string.Equals(callerRole, "SuperAdmin", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(callerRole, "Admin", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(callerUserId, studentUserId, StringComparison.Ordinal));
+
+    Task<List<StaffStudentWeeklyOverviewItem>> GetStaffStudentsWeeklyOverviewAsync(
+        string callerUserId,
+        string callerRole,
+        string? weekKey = null,
+        CancellationToken ct = default) =>
+        Task.FromResult(new List<StaffStudentWeeklyOverviewItem>());
 }

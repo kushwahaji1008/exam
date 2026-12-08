@@ -11,6 +11,8 @@ namespace WalletService.Services
     public interface IWalletUserDirectory
     {
         Task<bool> UserExistsAsync(string userId, CancellationToken cancellationToken = default);
+        Task<string?> GetUserRoleAsync(string userId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<string?>(null);
         Task NotifyCoinsGrantedAsync(string userId, decimal amount, string grantedBy, string reason, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
     }

@@ -64,6 +64,7 @@ public static class HostModuleRegistrationExtensions
         services.AddSingleton<NotificationService.Services.MongoDbService>();
         services.AddSingleton<IMongoIndexDefinitionProvider>(sp => sp.GetRequiredService<NotificationService.Services.MongoDbService>());
         services.AddScoped<NotificationService.Services.INotificationRecipientDirectory, NotificationRecipientDirectoryAdapter>();
+        services.AddScoped<NotificationService.Services.ISupportRequestScopePort, SupportRequestScopeAdapter>();
         services.AddScoped<NotificationService.Services.NotificationManagementService>();
         services.AddScoped<NotificationService.Services.SupportRequestService>();
         services.AddScoped<NotificationService.Services.EmailService>();

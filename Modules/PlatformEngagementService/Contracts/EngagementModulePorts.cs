@@ -62,7 +62,8 @@ public sealed record CatalogAnalyticsSnapshot(
     List<CatalogExamSummary> Exams,
     List<CatalogEnrollmentRecord> Enrollments,
     List<CatalogAttemptRecord> Attempts,
-    List<CatalogResultRecord> Results);
+    List<CatalogResultRecord> Results,
+    Dictionary<string, int>? AssessmentsByCourse = null);
 
 public sealed record MongoHealthSummary(
     bool Reachable,

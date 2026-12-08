@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using AnalyticsService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -12,10 +13,14 @@ namespace AnalyticsService.Controllers
     public class DashboardsController : ControllerBase
     {
         private readonly AnalyticsManagementService _analytics;
+        private readonly IStaffScopeAuthorizationPort? _scopeAuth;
 
-        public DashboardsController(AnalyticsManagementService analytics)
+        public DashboardsController(
+            AnalyticsManagementService analytics,
+            IStaffScopeAuthorizationPort? scopeAuth = null)
         {
             _analytics = analytics;
+            _scopeAuth = scopeAuth;
         }
 
         private string? GetUserId() => User.FindFirst("userId")?.Value;
@@ -47,11 +52,33 @@ namespace AnalyticsService.Controllers
         public async Task<IActionResult> GetTeacherAdvancedAnalytics([FromQuery] string? teacherId = null)
         {
             var isAdmin = User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
+            var callerId = GetUserId() ?? string.Empty;
             var effectiveTeacherId = isAdmin && !string.IsNullOrWhiteSpace(teacherId)
                 ? teacherId.Trim()
-                : (GetUserId() ?? string.Empty);
+                : callerId;
+
+            if (isAdmin && !User.IsInRole("SuperAdmin") &&
+                !string.IsNullOrWhiteSpace(teacherId) &&
+                !string.Equals(effectiveTeacherId, callerId, StringComparison.Ordinal) &&
+                _scopeAuth != null &&
+                !await _scopeAuth.CanAccessCreatorAsync(effectiveTeacherId, callerId, "Admin", HttpContext.RequestAborted))
+            {
+                return Forbid();
+            }
 
             return Ok(await _analytics.GetTeacherAdvancedAnalyticsAsync(effectiveTeacherId));
+        }
+
+        [HttpGet("staff/students")]
+        [Authorize(Roles = "Teacher,Instructor,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetStaffStudentsWeeklyOverview([FromQuery] string? week = null)
+        {
+            var userId = GetUserId() ?? string.Empty;
+            var role = User.IsInRole("SuperAdmin") ? "SuperAdmin"
+                : User.IsInRole("Admin") ? "Admin"
+                : "Teacher";
+            var items = await _analytics.GetStaffStudentsWeeklyOverviewAsync(userId, role, week, HttpContext.RequestAborted);
+            return Ok(items);
         }
     }
 }

@@ -123,8 +123,10 @@ public sealed class TeacherConnectionService
         var users = await _directory.GetUsersByIdsAsync(new[] { teacherUserId, adminUserId }, ct);
         if (!users.TryGetValue(teacherUserId, out var teacher) || !string.Equals(teacher.Role, "Teacher", StringComparison.OrdinalIgnoreCase))
             return (false, 404, "Target teacher account was not found.", null);
-        if (!users.TryGetValue(adminUserId, out var admin) || !string.Equals(admin.Role, "Admin", StringComparison.OrdinalIgnoreCase))
-            return (false, 404, "Target admin account was not found (only Admin role supports Teacher-Admin connections).", null);
+        if (!users.TryGetValue(adminUserId, out var admin) ||
+            (!string.Equals(admin.Role, "Admin", StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(admin.Role, "SuperAdmin", StringComparison.OrdinalIgnoreCase)))
+            return (false, 404, "Target admin account was not found (only Admin or SuperAdmin roles support Teacher-Admin connections).", null);
         if (!teacher.IsActive || !admin.IsActive)
             return (false, 400, "Both accounts must be active to establish a connection.", null);
 

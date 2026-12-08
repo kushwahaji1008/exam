@@ -77,7 +77,11 @@ namespace ResultService.Domain
                 Score = 0,
                 IsCorrect = false,
                 Attempted = false,
-                NeedsManualGrading = false
+                NeedsManualGrading = false,
+                SubjectId = q.SubjectId,
+                TopicId = q.TopicId,
+                ChapterId = q.ChapterId,
+                TimeSpentSeconds = Math.Max(0, q.TimeSpentSeconds)
             };
 
             var qType = q.QuestionType?.Trim() ?? string.Empty;

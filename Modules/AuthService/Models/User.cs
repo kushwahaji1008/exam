@@ -282,6 +282,7 @@ namespace AuthService.Models
         public string TimeZoneId { get; set; } = "UTC";
         public string? CreatedByUserId { get; set; }
         public UserRole Role { get; set; }
+        public bool IsActive { get; set; } = true;
         public DateTime CreatedAt { get; set; }
         public DateTime? LastLoginAt { get; set; }
         public string? ProfilePicture { get; set; }
