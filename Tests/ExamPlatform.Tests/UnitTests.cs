@@ -11,6 +11,7 @@ using ExamPlatform.BuildingBlocks.Common;
 using ExamPlatform.BuildingBlocks.Security;
 using ExamService.Domain;
 using ExamService.Models;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -612,12 +613,21 @@ public class UnitTests
         Assert.Equal(4, oFull);
     }
 
-    private sealed class StubHostEnvironment(string contentRootPath) : IHostEnvironment
+    // private sealed class StubHostEnvironment(string contentRootPath) : IHostEnvironment
+    // {
+    //     public string EnvironmentName { get; set; } = Environments.Development;
+    //     public string ApplicationName { get; set; } = "ExamPlatform.Tests";
+    //     public string ContentRootPath { get; set; } = contentRootPath;
+    //     public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    // }
+    private sealed class StubHostEnvironment(string contentRootPath) : IWebHostEnvironment
     {
         public string EnvironmentName { get; set; } = Environments.Development;
         public string ApplicationName { get; set; } = "ExamPlatform.Tests";
         public string ContentRootPath { get; set; } = contentRootPath;
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public string WebRootPath { get; set; } = Path.Combine(contentRootPath, "wwwroot");
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
     }
 
     [Fact]
