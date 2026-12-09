@@ -277,6 +277,82 @@ public partial class CourseManagementService
             return urlSigner != null ? urlSigner(rawUrl) : rawUrl;
         }
 
+        var allSectionIds = sanitized.Sections.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+        var childrenLookup = sanitized.Sections
+            .GroupBy(s => !string.IsNullOrWhiteSpace(s.ParentSectionId) && allSectionIds.Contains(s.ParentSectionId)
+                ? s.ParentSectionId!
+                : string.Empty, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.OrderBy(s => s.OrderIndex).ToList(), StringComparer.Ordinal);
+
+        object BuildSectionNode(CourseSection s, HashSet<string> visited)
+        {
+            var chapters = s.Chapters.OrderBy(ch => ch.OrderIndex).Select(ch => new
+            {
+                id = ch.Id,
+                title = ch.Title,
+                description = ch.Description,
+                orderIndex = ch.OrderIndex,
+                contents = ch.Contents.OrderBy(i => i.OrderIndex).Select(i =>
+                {
+                    assessmentMap.TryGetValue(i.AssessmentId ?? string.Empty, out var assessment);
+                    return new
+                    {
+                        id = i.Id,
+                        chapterId = ch.Id,
+                        sectionId = s.Id,
+                        title = i.Title,
+                        description = i.Description,
+                        type = i.Type.ToString(),
+                        contentUrl = ResolveSignedUrl(i.ContentUrl),
+                        localStoragePath = isStaff ? CourseDomainRules.ResolveLocalStoragePath(i.ContentUrl, i.LocalStoragePath) : null,
+                        assessmentId = i.AssessmentId,
+                        assessmentSummary = assessment == null ? null : new
+                        {
+                            assessment.AssessmentId,
+                            assessment.AssessmentType,
+                            assessment.DurationMinutes,
+                            questionCount = assessment.QuestionIds.Count,
+                            assessment.TotalMarks,
+                            assessment.PassingMarks,
+                            assessment.IsPublished
+                        },
+                        orderIndex = i.OrderIndex,
+                        isFreePreview = i.IsFreePreview,
+                        durationSeconds = i.DurationSeconds
+                    };
+                }).ToList()
+            }).ToList();
+
+            var subSections = new List<object>();
+            if (childrenLookup.TryGetValue(s.Id, out var kids))
+            {
+                foreach (var kid in kids)
+                {
+                    if (visited.Add(kid.Id))
+                        subSections.Add(BuildSectionNode(kid, visited));
+                }
+            }
+
+            return new
+            {
+                id = s.Id,
+                title = s.Title,
+                parentSectionId = s.ParentSectionId,
+                orderIndex = s.OrderIndex,
+                chapters,
+                subSections
+            };
+        }
+
+        var rootVisited = new HashSet<string>(StringComparer.Ordinal);
+        var rootSections = childrenLookup.TryGetValue(string.Empty, out var roots)
+            ? roots.Select(r =>
+            {
+                rootVisited.Add(r.Id);
+                return BuildSectionNode(r, rootVisited);
+            }).ToList()
+            : new List<object>();
+
         return new
         {
             courseId = sanitized.CourseId,
@@ -287,48 +363,7 @@ public partial class CourseManagementService
             level = sanitized.Level,
             hasAccess = hasFullAccess,
             createdBy = sanitized.CreatedBy,
-            sections = sanitized.Sections.OrderBy(s => s.OrderIndex).Select(s => new
-            {
-                id = s.Id,
-                title = s.Title,
-                orderIndex = s.OrderIndex,
-                chapters = s.Chapters.OrderBy(ch => ch.OrderIndex).Select(ch => new
-                {
-                    id = ch.Id,
-                    title = ch.Title,
-                    description = ch.Description,
-                    orderIndex = ch.OrderIndex,
-                    contents = ch.Contents.OrderBy(i => i.OrderIndex).Select(i =>
-                    {
-                        assessmentMap.TryGetValue(i.AssessmentId ?? string.Empty, out var assessment);
-                        return new
-                        {
-                            id = i.Id,
-                            chapterId = ch.Id,
-                            sectionId = s.Id,
-                            title = i.Title,
-                            description = i.Description,
-                            type = i.Type.ToString(),
-                            contentUrl = ResolveSignedUrl(i.ContentUrl),
-                            localStoragePath = isStaff ? CourseDomainRules.ResolveLocalStoragePath(i.ContentUrl, i.LocalStoragePath) : null,
-                            assessmentId = i.AssessmentId,
-                            assessmentSummary = assessment == null ? null : new
-                            {
-                                assessment.AssessmentId,
-                                assessment.AssessmentType,
-                                assessment.DurationMinutes,
-                                questionCount = assessment.QuestionIds.Count,
-                                assessment.TotalMarks,
-                                assessment.PassingMarks,
-                                assessment.IsPublished
-                            },
-                            orderIndex = i.OrderIndex,
-                            isFreePreview = i.IsFreePreview,
-                            durationSeconds = i.DurationSeconds
-                        };
-                    }).ToList()
-                }).ToList()
-            }).ToList()
+            sections = rootSections
         };
     }
 

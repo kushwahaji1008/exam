@@ -59,6 +59,7 @@ namespace CourseService.Models.V1
         
         [Required]
         public string Title { get; set; } = string.Empty;
+        public string? ParentSectionId { get; set; }
         public int OrderIndex { get; set; }
         
         public List<CurriculumItem> Items { get; set; } = new();
@@ -149,6 +150,7 @@ namespace CourseService.Models.V1
     public class CreateSectionRequest
     {
         [Required] public string Title { get; set; } = string.Empty;
+        public string? ParentSectionId { get; set; }
     }
 
     public class CreateCurriculumItemRequest

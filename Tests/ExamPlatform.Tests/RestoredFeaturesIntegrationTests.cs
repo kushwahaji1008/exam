@@ -591,5 +591,49 @@ public class RestoredFeaturesIntegrationTests : IClassFixture<ExamApiFactory>
             form.Add(c, "file", "big_thumb.png");
             Assert.Equal(HttpStatusCode.BadRequest, (await adminClient.PostAsync("/api/v1/Files/upload-thumbnail", form)).StatusCode);
         }
+
+        // 5. Nested sections in Courses & ExamSeries
+        var courseRootSec = (await (await adminClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections", new
+        {
+            title = "Root Module"
+        })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sectionId").GetString()!;
+
+        var courseSubSec = (await (await adminClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/sections", new
+        {
+            title = "Nested Sub-Module",
+            parentSectionId = courseRootSec
+        })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sectionId").GetString()!;
+
+        var cTree = (await adminClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{courseId}/tree")).GetProperty("data");
+        var rootNode = cTree.GetProperty("sections").EnumerateArray().First(s => s.GetProperty("id").GetString() == courseRootSec);
+        Assert.Contains(rootNode.GetProperty("subSections").EnumerateArray(), sub => sub.GetProperty("id").GetString() == courseSubSec);
+
+        // Series nested sections + exam placement inside nested sub-section
+        var sRootSec = (await (await adminClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/sections", new
+        {
+            title = "Series Root Section"
+        })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("section").GetProperty("id").GetString()!;
+
+        var sSubSec = (await (await adminClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/sections", new
+        {
+            title = "Series Sub-Section",
+            parentSectionId = sRootSec
+        })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("section").GetProperty("id").GetString()!;
+
+        var nestedExamResp = await adminClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/exams", new
+        {
+            title = "Nested Series Exam",
+            durationMinutes = 30,
+            totalMarks = 10,
+            passingMarks = 4,
+            examSeriesSectionId = sSubSec
+        });
+        nestedExamResp.EnsureSuccessStatusCode();
+        var nestedExamId = (await nestedExamResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        var sTree = (await adminClient.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series/{seriesId}/tree")).GetProperty("data");
+        var sRootNode = sTree.GetProperty("sections").EnumerateArray().First(s => s.GetProperty("id").GetString() == sRootSec);
+        var sSubNode = sRootNode.GetProperty("subSections").EnumerateArray().First(s => s.GetProperty("id").GetString() == sSubSec);
+        Assert.Contains(sSubNode.GetProperty("exams").EnumerateArray(), e => e.GetProperty("examId").GetString() == nestedExamId);
     }
 }

@@ -183,6 +183,7 @@ public class ExamSeriesContentController : ControllerBase
                 m.Type,
                 m.DurationSeconds,
                 m.OrderIndex,
+                m.SectionId,
                 m.IsFreePreview,
                 m.CreatedAt,
                 isLocked = !hasAccess && !m.IsFreePreview,
@@ -192,6 +193,95 @@ public class ExamSeriesContentController : ControllerBase
             .ToList();
 
         return Ok(new { success = true, hasAccess, materials });
+    }
+
+    [HttpGet("{seriesId}/tree")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetSeriesTree(string seriesId, CancellationToken ct)
+    {
+        var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+        if (series == null) return NotFound(new { success = false, message = "Exam Series not found." });
+
+        var userId = GetUserId();
+        var role = GetUserRole();
+        var staff = IsStaff();
+        var hasAccess = await _seriesService.UserCanAccessSeriesContentAsync(series, userId, staff, ct);
+
+        if (!series.IsPublished && (!staff || !await _seriesService.CanUserManageSeriesAsync(series, userId, role, null, ct)))
+            return Forbid();
+
+        var rawExams = await _seriesService.GetSeriesExamsScopedAsync(series, ct);
+        bool canManageSeriesExams = staff && await _seriesService.CanUserManageSeriesAsync(series, userId, role, "exams", ct);
+        var examDtos = staff
+            ? rawExams
+                .Where(e => e.Status != ExamStatus.Draft || ExamAuthorizationHelper.CanManage(User, e.CreatedBy) || canManageSeriesExams)
+                .Select(ExamManagementService.ToExamDto)
+                .Cast<object>()
+                .ToList()
+            : rawExams
+                .Where(e => ExamAuthorizationHelper.CanStudentView(e, userId))
+                .Select(ExamAuthorizationHelper.ToStudentSafeExam)
+                .ToList();
+
+        var tree = await _seriesService.GetSeriesTreeAsync(series, examDtos, userId, staff, hasAccess, ct);
+        return Ok(new { success = true, data = tree });
+    }
+
+    [HttpPost("{seriesId}/sections")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+    public async Task<IActionResult> CreateSeriesSection(
+        string seriesId,
+        [FromBody] CreateSeriesSectionRequest request,
+        CancellationToken ct)
+    {
+        if (!ModelState.IsValid) return BadRequest(ModelState);
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
+        if (err != null) return err;
+
+        var (ok, message, section) = await _seriesService.CreateSeriesSectionAsync(seriesId, request, ct);
+        return ok ? Ok(new { success = true, message, section }) : BadRequest(new { success = false, message });
+    }
+
+    [HttpPut("{seriesId}/sections/{sectionId}")]
+    [HttpPatch("{seriesId}/sections/{sectionId}")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+    public async Task<IActionResult> UpdateSeriesSection(
+        string seriesId,
+        string sectionId,
+        [FromBody] UpdateSeriesSectionRequest request,
+        CancellationToken ct)
+    {
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
+        if (err != null) return err;
+
+        var (ok, message, section) = await _seriesService.UpdateSeriesSectionAsync(seriesId, sectionId, request, ct);
+        return ok ? Ok(new { success = true, message, section }) : BadRequest(new { success = false, message });
+    }
+
+    [HttpDelete("{seriesId}/sections/{sectionId}")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+    public async Task<IActionResult> DeleteSeriesSection(string seriesId, string sectionId, CancellationToken ct)
+    {
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
+        if (err != null) return err;
+
+        var (ok, message) = await _seriesService.DeleteSeriesSectionAsync(seriesId, sectionId, ct);
+        return ok ? Ok(new { success = true, message }) : NotFound(new { success = false, message });
+    }
+
+    [HttpPut("{seriesId}/exams/{examId}/section")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+    public async Task<IActionResult> AssignExamSection(
+        string seriesId,
+        string examId,
+        [FromBody] AssignSeriesExamSectionRequest request,
+        CancellationToken ct)
+    {
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
+        if (err != null) return err;
+
+        var (ok, message) = await _seriesService.AssignExamToSeriesSectionAsync(seriesId, examId, request?.SectionId, ct);
+        return ok ? Ok(new { success = true, message }) : BadRequest(new { success = false, message });
     }
 
     [HttpPost("{seriesId}/materials")]

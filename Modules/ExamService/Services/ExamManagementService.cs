@@ -179,6 +179,7 @@ namespace ExamService.Services
                 ExamId = await GenerateUniqueExamIdAsync(),
                 CourseId = cleanCourseId,
                 ExamSeriesId = cleanSeriesId,
+                ExamSeriesSectionId = string.IsNullOrWhiteSpace(request.ExamSeriesSectionId) ? null : request.ExamSeriesSectionId.Trim(),
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
                 ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
@@ -396,6 +397,7 @@ namespace ExamService.Services
                 ? (existing.CourseId ?? string.Empty)
                 : string.Empty;
             updatedExam.ExamSeriesId = existing.ExamSeriesId ?? string.Empty;
+            updatedExam.ExamSeriesSectionId = existing.ExamSeriesSectionId;
             updatedExam.Title = string.IsNullOrWhiteSpace(updatedExam.Title) ? existing.Title : updatedExam.Title.Trim();
             updatedExam.Description ??= string.Empty;
             updatedExam.ThumbnailUrl = updatedExam.ThumbnailUrl?.Trim() ?? string.Empty;
@@ -569,6 +571,7 @@ namespace ExamService.Services
                 ExamId = await GenerateUniqueExamIdAsync(),
                 CourseId = string.Empty,
                 ExamSeriesId = cleanSeriesId,
+                ExamSeriesSectionId = string.IsNullOrWhiteSpace(request.ExamSeriesSectionId) ? null : request.ExamSeriesSectionId.Trim(),
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
                 ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
@@ -1218,6 +1221,7 @@ namespace ExamService.Services
                 ExamId = exam.ExamId,
                 CourseId = exam.CourseId,
                 ExamSeriesId = exam.ExamSeriesId ?? string.Empty,
+                ExamSeriesSectionId = exam.ExamSeriesSectionId,
                 Title = exam.Title,
                 Description = exam.Description,
                 ThumbnailUrl = exam.ThumbnailUrl ?? string.Empty,

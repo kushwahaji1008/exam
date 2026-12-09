@@ -89,6 +89,7 @@ namespace ExamService.Controllers.V1
             exam.ExamId,
             exam.CourseId,
             exam.ExamSeriesId,
+            exam.ExamSeriesSectionId,
             exam.Title,
             exam.Description,
             exam.ThumbnailUrl,

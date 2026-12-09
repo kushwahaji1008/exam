@@ -37,6 +37,7 @@ namespace ExamService.Models
         public bool RequireEnrollment { get; set; } = true;
 
         public List<string> ExamIds { get; set; } = new(); // Linked Exams (Tests)
+        public List<ExamSeriesSection> Sections { get; set; } = new();
         public List<ExamSeriesMaterial> Materials { get; set; } = new();
         public List<string> AssignedTeacherIds { get; set; } = new();
         public List<string> AssignedQuestionCategoryIds { get; set; } = new();
@@ -143,5 +144,36 @@ namespace ExamService.Models
     public class AddExamToSeriesRequest
     {
         [Required] public string ExamId { get; set; } = string.Empty;
+    }
+
+    public class ExamSeriesSection
+    {
+        [BsonId]
+        [BsonRepresentation(BsonType.String)]
+        public string Id { get; set; } = Guid.NewGuid().ToString();
+
+        [Required] public string Title { get; set; } = string.Empty;
+        public string? ParentSectionId { get; set; }
+        public int OrderIndex { get; set; }
+        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    public class CreateSeriesSectionRequest
+    {
+        [Required] public string Title { get; set; } = string.Empty;
+        public string? ParentSectionId { get; set; }
+        public int? OrderIndex { get; set; }
+    }
+
+    public class UpdateSeriesSectionRequest
+    {
+        public string? Title { get; set; }
+        public string? ParentSectionId { get; set; }
+        public int? OrderIndex { get; set; }
+    }
+
+    public class AssignSeriesExamSectionRequest
+    {
+        public string? SectionId { get; set; }
     }
 }

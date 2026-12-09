@@ -23,6 +23,7 @@ public class ExamSeriesMaterial
     public string ContentHtml { get; set; } = string.Empty;
     public int DurationSeconds { get; set; }
     public int OrderIndex { get; set; }
+    public string? SectionId { get; set; }
     public bool IsFreePreview { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? UpdatedAt { get; set; }
@@ -37,6 +38,7 @@ public class AddExamSeriesMaterialRequest
     public string? ContentHtml { get; set; }
     public int DurationSeconds { get; set; }
     public int OrderIndex { get; set; }
+    public string? SectionId { get; set; }
     public bool IsFreePreview { get; set; }
 }
 
@@ -49,6 +51,7 @@ public class UpdateExamSeriesMaterialRequest
     public string? ContentHtml { get; set; }
     public int? DurationSeconds { get; set; }
     public int? OrderIndex { get; set; }
+    public string? SectionId { get; set; }
     public bool? IsFreePreview { get; set; }
 }
 

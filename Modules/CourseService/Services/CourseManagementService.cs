@@ -424,10 +424,18 @@ namespace CourseService.Services
             var course = await GetCourseByIdAsync(courseId);
             if (course == null) return null;
 
+            string? parentId = string.IsNullOrWhiteSpace(request.ParentSectionId)
+                ? null
+                : request.ParentSectionId.Trim();
+            if (parentId != null && !course.Sections.Any(s => s.Id == parentId))
+                return null;
+
+            var siblingCount = course.Sections.Count(s => string.Equals(s.ParentSectionId, parentId, StringComparison.Ordinal));
             var newSection = new CourseSection
             {
-                Title = request.Title,
-                OrderIndex = course.Sections.Count,
+                Title = request.Title.Trim(),
+                ParentSectionId = parentId,
+                OrderIndex = siblingCount,
                 Chapters = new List<CourseChapter>
                 {
                     new()
@@ -479,6 +487,26 @@ namespace CourseService.Services
                     section.OrderIndex = idx;
                     changed = true;
                 }
+                if (data.TryGetValue("parentSectionId", out var parentEl) || data.TryGetValue("ParentSectionId", out parentEl))
+                {
+                    var nextParent = parentEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(parentEl.GetString())
+                        ? parentEl.GetString()!.Trim()
+                        : null;
+                    if (nextParent == sectionId) return false;
+                    if (nextParent != null)
+                    {
+                        if (!course.Sections.Any(s => s.Id == nextParent)) return false;
+                        // Prevent cycle: walk up ancestors of nextParent
+                        var cursor = nextParent;
+                        while (!string.IsNullOrWhiteSpace(cursor))
+                        {
+                            if (cursor == sectionId) return false;
+                            cursor = course.Sections.FirstOrDefault(s => s.Id == cursor)?.ParentSectionId;
+                        }
+                    }
+                    section.ParentSectionId = nextParent;
+                    changed = true;
+                }
 
                 if (!changed) return false;
 
@@ -503,8 +531,27 @@ namespace CourseService.Services
 
         public async Task<bool> DeleteSectionAsync(string courseId, string sectionId)
         {
+            var course = await GetCourseByIdAsync(courseId);
+            if (course == null) return false;
+
+            var toDelete = new HashSet<string>(StringComparer.Ordinal) { sectionId };
+            bool added;
+            do
+            {
+                added = false;
+                foreach (var s in course.Sections)
+                {
+                    if (!string.IsNullOrWhiteSpace(s.ParentSectionId) &&
+                        toDelete.Contains(s.ParentSectionId) &&
+                        toDelete.Add(s.Id))
+                    {
+                        added = true;
+                    }
+                }
+            } while (added);
+
             var update = Builders<Course>.Update
-                .PullFilter(c => c.Sections, s => s.Id == sectionId)
+                .PullFilter(c => c.Sections, s => toDelete.Contains(s.Id))
                 .Set(c => c.UpdatedAt, DateTime.UtcNow)
                 .Inc(c => c.Version, 1);
             var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update);

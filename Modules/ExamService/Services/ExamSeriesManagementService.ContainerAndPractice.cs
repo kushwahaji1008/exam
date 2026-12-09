@@ -164,6 +164,7 @@ public partial class ExamSeriesManagementService
             ContentHtml = contentHtml,
             DurationSeconds = Math.Max(0, request.DurationSeconds),
             OrderIndex = request.OrderIndex >= 0 ? request.OrderIndex : (series.Materials?.Count ?? 0),
+            SectionId = string.IsNullOrWhiteSpace(request.SectionId) ? null : request.SectionId.Trim(),
             IsFreePreview = request.IsFreePreview,
             CreatedAt = DateTime.UtcNow
         };
@@ -198,6 +199,7 @@ public partial class ExamSeriesManagementService
         if (request.ContentHtml != null) mat.ContentHtml = request.ContentHtml.Trim();
         if (request.DurationSeconds.HasValue) mat.DurationSeconds = Math.Max(0, request.DurationSeconds.Value);
         if (request.OrderIndex.HasValue) mat.OrderIndex = Math.Max(0, request.OrderIndex.Value);
+        if (request.SectionId != null) mat.SectionId = string.IsNullOrWhiteSpace(request.SectionId) ? null : request.SectionId.Trim();
         if (request.IsFreePreview.HasValue) mat.IsFreePreview = request.IsFreePreview.Value;
 
         if (string.Equals(mat.Type, "Video", StringComparison.OrdinalIgnoreCase))
@@ -489,6 +491,267 @@ public partial class ExamSeriesManagementService
     }
 
     private static string NormalizeToken(string raw) => raw.Trim();
+
+    // ==========================================
+    // NESTED SERIES SECTIONS TREE
+    // ==========================================
+    public async Task<(bool Success, string Message, ExamSeriesSection? Section)> CreateSeriesSectionAsync(
+        string seriesId,
+        CreateSeriesSectionRequest request,
+        CancellationToken ct = default)
+    {
+        var series = await GetSeriesByIdAsync(seriesId);
+        if (series == null) return (false, "Exam Series not found.", null);
+        if (series.IsArchived) return (false, "Cannot modify sections of an archived Exam Series.", null);
+
+        var title = request.Title?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(title))
+            return (false, "Section title is required.", null);
+
+        series.Sections ??= new List<ExamSeriesSection>();
+        var parentId = string.IsNullOrWhiteSpace(request.ParentSectionId) ? null : request.ParentSectionId.Trim();
+        if (parentId != null && !series.Sections.Any(s => s.Id == parentId))
+            return (false, "Parent section not found.", null);
+
+        var siblingCount = series.Sections.Count(s => string.Equals(s.ParentSectionId, parentId, StringComparison.Ordinal));
+        var section = new ExamSeriesSection
+        {
+            Title = title,
+            ParentSectionId = parentId,
+            OrderIndex = request.OrderIndex ?? siblingCount,
+            CreatedAt = DateTime.UtcNow
+        };
+
+        await _mongoDb.ExamSeries.UpdateOneAsync(
+            s => s.Id == series.Id,
+            Builders<ExamSeries>.Update
+                .Push(s => s.Sections, section)
+                .Set(s => s.UpdatedAt, DateTime.UtcNow),
+            cancellationToken: ct);
+
+        return (true, "Section created.", section);
+    }
+
+    public async Task<(bool Success, string Message, ExamSeriesSection? Section)> UpdateSeriesSectionAsync(
+        string seriesId,
+        string sectionId,
+        UpdateSeriesSectionRequest request,
+        CancellationToken ct = default)
+    {
+        var series = await GetSeriesByIdAsync(seriesId);
+        if (series == null) return (false, "Exam Series not found.", null);
+
+        series.Sections ??= new List<ExamSeriesSection>();
+        var section = series.Sections.FirstOrDefault(s => s.Id == sectionId);
+        if (section == null) return (false, "Section not found.", null);
+
+        if (!string.IsNullOrWhiteSpace(request.Title))
+            section.Title = request.Title.Trim();
+        if (request.OrderIndex.HasValue)
+            section.OrderIndex = Math.Max(0, request.OrderIndex.Value);
+
+        if (request.ParentSectionId != null)
+        {
+            var nextParent = string.IsNullOrWhiteSpace(request.ParentSectionId) ? null : request.ParentSectionId.Trim();
+            if (nextParent == sectionId)
+                return (false, "A section cannot be its own parent.", null);
+            if (nextParent != null)
+            {
+                if (!series.Sections.Any(s => s.Id == nextParent))
+                    return (false, "Destination parent section not found.", null);
+                var cursor = nextParent;
+                while (!string.IsNullOrWhiteSpace(cursor))
+                {
+                    if (cursor == sectionId)
+                        return (false, "Cyclic section nesting is not allowed.", null);
+                    cursor = series.Sections.FirstOrDefault(s => s.Id == cursor)?.ParentSectionId;
+                }
+            }
+            section.ParentSectionId = nextParent;
+        }
+
+        series.UpdatedAt = DateTime.UtcNow;
+        await _mongoDb.ExamSeries.ReplaceOneAsync(s => s.Id == series.Id, series, cancellationToken: ct);
+        return (true, "Section updated.", section);
+    }
+
+    public async Task<(bool Success, string Message)> DeleteSeriesSectionAsync(
+        string seriesId,
+        string sectionId,
+        CancellationToken ct = default)
+    {
+        var series = await GetSeriesByIdAsync(seriesId);
+        if (series == null) return (false, "Exam Series not found.");
+
+        series.Sections ??= new List<ExamSeriesSection>();
+        if (!series.Sections.Any(s => s.Id == sectionId))
+            return (false, "Section not found.");
+
+        var toDelete = new HashSet<string>(StringComparer.Ordinal) { sectionId };
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var sec in series.Sections)
+            {
+                if (!string.IsNullOrWhiteSpace(sec.ParentSectionId) &&
+                    toDelete.Contains(sec.ParentSectionId) &&
+                    toDelete.Add(sec.Id))
+                {
+                    added = true;
+                }
+            }
+        } while (added);
+
+        series.Sections = series.Sections.Where(s => !toDelete.Contains(s.Id)).ToList();
+        foreach (var mat in series.Materials ?? new List<ExamSeriesMaterial>())
+        {
+            if (!string.IsNullOrWhiteSpace(mat.SectionId) && toDelete.Contains(mat.SectionId))
+                mat.SectionId = null;
+        }
+        series.UpdatedAt = DateTime.UtcNow;
+
+        await _mongoDb.ExamSeries.ReplaceOneAsync(s => s.Id == series.Id, series, cancellationToken: ct);
+        await _mongoDb.Exams.UpdateManyAsync(
+            e => e.ExamSeriesId == series.SeriesId && e.ExamSeriesSectionId != null && toDelete.Contains(e.ExamSeriesSectionId),
+            Builders<Exam>.Update.Set(e => e.ExamSeriesSectionId, null).Set(e => e.UpdatedAt, DateTime.UtcNow),
+            cancellationToken: ct);
+
+        return (true, "Section and nested subsections deleted.");
+    }
+
+    public async Task<(bool Success, string Message)> AssignExamToSeriesSectionAsync(
+        string seriesId,
+        string examId,
+        string? sectionId,
+        CancellationToken ct = default)
+    {
+        var series = await GetSeriesByIdAsync(seriesId);
+        if (series == null) return (false, "Exam Series not found.");
+
+        var cleanSectionId = string.IsNullOrWhiteSpace(sectionId) ? null : sectionId.Trim();
+        if (cleanSectionId != null && !(series.Sections ?? new List<ExamSeriesSection>()).Any(s => s.Id == cleanSectionId))
+            return (false, "Target section not found in this Exam Series.");
+
+        var exam = await _mongoDb.Exams
+            .Find(e => (e.ExamId == examId || e.Id == examId) &&
+                       (e.ExamSeriesId == series.SeriesId || (series.ExamIds != null && series.ExamIds.Contains(e.ExamId))))
+            .FirstOrDefaultAsync(ct);
+        if (exam == null) return (false, "Exam not found in this Exam Series.");
+
+        await _mongoDb.Exams.UpdateOneAsync(
+            e => e.Id == exam.Id,
+            Builders<Exam>.Update
+                .Set(e => e.ExamSeriesSectionId, cleanSectionId)
+                .Set(e => e.UpdatedAt, DateTime.UtcNow),
+            cancellationToken: ct);
+
+        return (true, "Exam section assignment updated.");
+    }
+
+    public async Task<object> GetSeriesTreeAsync(
+        ExamSeries series,
+        IReadOnlyCollection<object> examDtos,
+        string? userId,
+        bool isStaff,
+        bool hasAccess,
+        CancellationToken ct = default)
+    {
+        var rawSections = (series.Sections ?? new List<ExamSeriesSection>()).OrderBy(s => s.OrderIndex).ToList();
+        var sectionIds = rawSections.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+
+        var childrenByParent = rawSections
+            .GroupBy(s => !string.IsNullOrWhiteSpace(s.ParentSectionId) && sectionIds.Contains(s.ParentSectionId)
+                ? s.ParentSectionId!
+                : string.Empty, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.OrderBy(s => s.OrderIndex).ToList(), StringComparer.Ordinal);
+
+        var exams = examDtos.ToList();
+        var materials = (series.Materials ?? new List<ExamSeriesMaterial>())
+            .OrderBy(m => m.OrderIndex)
+            .ThenBy(m => m.CreatedAt)
+            .Select(m => new
+            {
+                m.Id,
+                m.Title,
+                m.Description,
+                m.Type,
+                m.SectionId,
+                m.DurationSeconds,
+                m.OrderIndex,
+                m.IsFreePreview,
+                m.CreatedAt,
+                isLocked = !hasAccess && !m.IsFreePreview,
+                contentHtml = (hasAccess || m.IsFreePreview) ? m.ContentHtml : string.Empty,
+                hasResourceUrl = !string.IsNullOrWhiteSpace(m.ContentUrl)
+            }).ToList();
+
+        static string? ExtractSectionId(object dto)
+        {
+            var prop = dto.GetType().GetProperty("ExamSeriesSectionId");
+            return prop?.GetValue(dto) as string;
+        }
+
+        object BuildNode(ExamSeriesSection sec, HashSet<string> visited)
+        {
+            var secExams = exams
+                .Where(e => string.Equals(ExtractSectionId(e), sec.Id, StringComparison.Ordinal))
+                .ToList();
+            var secMaterials = materials
+                .Where(m => string.Equals(m.SectionId, sec.Id, StringComparison.Ordinal))
+                .ToList();
+            var subs = new List<object>();
+            if (childrenByParent.TryGetValue(sec.Id, out var kids))
+            {
+                foreach (var k in kids)
+                {
+                    if (visited.Add(k.Id))
+                        subs.Add(BuildNode(k, visited));
+                }
+            }
+
+            return new
+            {
+                id = sec.Id,
+                title = sec.Title,
+                parentSectionId = sec.ParentSectionId,
+                orderIndex = sec.OrderIndex,
+                exams = secExams,
+                materials = secMaterials,
+                subSections = subs
+            };
+        }
+
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var rootSections = childrenByParent.TryGetValue(string.Empty, out var roots)
+            ? roots.Select(r =>
+            {
+                visited.Add(r.Id);
+                return BuildNode(r, visited);
+            }).ToList()
+            : new List<object>();
+
+        var unsectionedExams = exams
+            .Where(e =>
+            {
+                var sid = ExtractSectionId(e);
+                return string.IsNullOrWhiteSpace(sid) || !sectionIds.Contains(sid);
+            }).ToList();
+
+        var unsectionedMaterials = materials
+            .Where(m => string.IsNullOrWhiteSpace(m.SectionId) || !sectionIds.Contains(m.SectionId))
+            .ToList();
+
+        return new
+        {
+            seriesId = series.SeriesId,
+            title = series.Title,
+            hasAccess,
+            sections = rootSections,
+            unsectionedExams,
+            unsectionedMaterials
+        };
+    }
 
     private static object ToSeriesPracticeView(ExamSeriesPracticeSession s, bool includeAnswers) => new
     {
