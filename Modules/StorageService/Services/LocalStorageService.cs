@@ -18,14 +18,11 @@ namespace StorageService.Services
         {
             _logger = logger;
 
-            // Points to /app in Docker and D:\Deploy\site75185\... on MonsterASP.NET
             _contentRootPath = Path.GetFullPath(environment.ContentRootPath);
 
-            // Always resolve inside wwwroot so MonsterASP.NET IIS and Docker both have write permissions
             var webRoot = string.IsNullOrWhiteSpace(environment.WebRootPath)
                 ? Path.Combine(_contentRootPath, "wwwroot")
-                : environment.WebRootPath;
-            webRoot = Path.GetFullPath(webRoot);
+                : Path.GetFullPath(environment.WebRootPath);
 
             var configuredRoot = configuration["Storage:LocalRoot"]?.Trim();
             if (string.IsNullOrWhiteSpace(configuredRoot))
@@ -38,14 +35,27 @@ namespace StorageService.Services
                     .Replace('/', Path.DirectorySeparatorChar)
                     .Replace('\\', Path.DirectorySeparatorChar);
 
-                // On Windows, "/app/uploads" has no drive letter ("D:\"), so it is NOT treated as an absolute path
-                var isAbsolutePath = OperatingSystem.IsWindows()
-                    ? Path.IsPathFullyQualified(normalized)
-                    : Path.IsPathRooted(normalized);
+                var isQualifiedWindowsPath = OperatingSystem.IsWindows() && Path.IsPathFullyQualified(normalized);
 
-                _rootPath = isAbsolutePath
-                    ? Path.GetFullPath(normalized)
-                    : Path.GetFullPath(Path.Combine(webRoot, normalized.TrimStart(Path.DirectorySeparatorChar)));
+                if (isQualifiedWindowsPath)
+                {
+                    _rootPath = Path.GetFullPath(normalized);
+                }
+                else
+                {
+                    // Strip leading slashes and accidental "app\" or "wwwroot\" prefixes from Docker env overrides
+                    var relative = normalized.TrimStart(Path.DirectorySeparatorChar);
+                    var appPrefix = "app" + Path.DirectorySeparatorChar;
+                    var wwwrootPrefix = "wwwroot" + Path.DirectorySeparatorChar;
+
+                    if (relative.StartsWith(appPrefix, StringComparison.OrdinalIgnoreCase))
+                        relative = relative[appPrefix.Length..];
+
+                    if (relative.StartsWith(wwwrootPrefix, StringComparison.OrdinalIgnoreCase))
+                        relative = relative[wwwrootPrefix.Length..];
+
+                    _rootPath = Path.GetFullPath(Path.Combine(webRoot, relative));
+                }
             }
 
             _logger.LogInformation("Storage root resolved to: {StorageRoot}", _rootPath);
