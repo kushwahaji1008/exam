@@ -20,9 +20,19 @@ namespace StorageService.Services
 
             _contentRootPath = Path.GetFullPath(environment.ContentRootPath);
 
+            // Base wwwroot path resolve karein
             var webRoot = string.IsNullOrWhiteSpace(environment.WebRootPath)
                 ? Path.Combine(_contentRootPath, "wwwroot")
                 : Path.GetFullPath(environment.WebRootPath);
+
+            webRoot = webRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            // Agar host environment ne khud double wwwroot\wwwroot de diya hai to single wwwroot rakhein
+            var doubleWebRoot = Path.Combine("wwwroot", "wwwroot");
+            if (webRoot.EndsWith(doubleWebRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                webRoot = webRoot[..^("wwwroot".Length + 1)];
+            }
 
             var configuredRoot = configuration["Storage:LocalRoot"]?.Trim();
             if (string.IsNullOrWhiteSpace(configuredRoot))
@@ -43,22 +53,31 @@ namespace StorageService.Services
                 }
                 else
                 {
-                    // Strip leading slashes and accidental "app\" or "wwwroot\" prefixes from Docker env overrides
+                    // Leading slashes aur repeated "app\" ya "wwwroot\" prefixes ko loop me strip karein
                     var relative = normalized.TrimStart(Path.DirectorySeparatorChar);
                     var appPrefix = "app" + Path.DirectorySeparatorChar;
                     var wwwrootPrefix = "wwwroot" + Path.DirectorySeparatorChar;
 
-                    if (relative.StartsWith(appPrefix, StringComparison.OrdinalIgnoreCase))
-                        relative = relative[appPrefix.Length..];
-
-                    if (relative.StartsWith(wwwrootPrefix, StringComparison.OrdinalIgnoreCase))
-                        relative = relative[wwwrootPrefix.Length..];
+                    bool stripped;
+                    do
+                    {
+                        stripped = false;
+                        if (relative.StartsWith(appPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            relative = relative[appPrefix.Length..];
+                            stripped = true;
+                        }
+                        if (relative.StartsWith(wwwrootPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            relative = relative[wwwrootPrefix.Length..];
+                            stripped = true;
+                        }
+                    } while (stripped);
 
                     _rootPath = Path.GetFullPath(Path.Combine(webRoot, relative));
                 }
             }
 
-            _logger.LogInformation("Storage root resolved to: {StorageRoot}", _rootPath);
 
             Directory.CreateDirectory(_rootPath);
             Directory.CreateDirectory(Path.Combine(_rootPath, "course-materials"));
