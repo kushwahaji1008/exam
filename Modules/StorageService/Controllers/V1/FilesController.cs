@@ -114,7 +114,21 @@ namespace StorageService.Controllers.V1
 
             var url = await _storageService.UploadFileAsync(file, "course-materials");
             await TrackUploadedAssetAsync(url, "course-materials", file, userId);
-            return Ok(new { url, message = "PDF uploaded successfully." });
+
+            var parsedName = MediaTicketService.TryParseLocalDownloadPath(url, out _, out var localName)
+                ? localName
+                : file.FileName;
+            var localPaths = _localStorage?.GetLocalPathsForUrl(url);
+
+            return Ok(new
+            {
+                url,
+                fileName = parsedName,
+                originalFileName = file.FileName,
+                localStoragePath = localPaths?.RelativePath,
+                fullLocalPath = localPaths?.FullPath,
+                message = "PDF uploaded successfully."
+            });
         }
 
         [HttpPost("upload-course-video")]
@@ -228,6 +242,7 @@ namespace StorageService.Controllers.V1
             var parsedName = MediaTicketService.TryParseLocalDownloadPath(url, out _, out var localName)
                 ? localName
                 : file.FileName;
+            var localPaths = _localStorage?.GetLocalPathsForUrl(url);
 
             await _mongoDb.RecordAssetAsync(new MediaAsset
             {
@@ -238,6 +253,7 @@ namespace StorageService.Controllers.V1
                 ContentType = file.ContentType ?? "application/octet-stream",
                 SizeBytes = file.Length,
                 Provider = MediaTicketService.TryParseLocalDownloadPath(url, out _, out _) ? "Local" : "External",
+                LocalStoragePath = localPaths?.RelativePath,
                 CreatedAt = DateTime.UtcNow
             });
         }

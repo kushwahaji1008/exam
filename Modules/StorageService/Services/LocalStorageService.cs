@@ -10,21 +10,49 @@ namespace StorageService.Services
             ".jpg", ".jpeg", ".png", ".webp", ".pdf"
         };
 
+        private readonly string _contentRootPath;
         private readonly string _rootPath;
         private readonly ILogger<LocalStorageService> _logger;
 
         public LocalStorageService(IConfiguration configuration, IHostEnvironment environment, ILogger<LocalStorageService> logger)
         {
             _logger = logger;
-            var configuredRoot = configuration["Storage:LocalRoot"];
-            _rootPath = string.IsNullOrWhiteSpace(configuredRoot)
-                ? Path.GetFullPath(Path.Combine(environment.ContentRootPath, "storage", "uploads"))
-                : Path.GetFullPath(configuredRoot);
+            _contentRootPath = Path.GetFullPath(environment.ContentRootPath);
+            var configuredRoot = configuration["Storage:LocalRoot"]?.Trim();
+            if (string.IsNullOrWhiteSpace(configuredRoot))
+            {
+                _rootPath = Path.GetFullPath(Path.Combine(_contentRootPath, "storage", "uploads"));
+            }
+            else
+            {
+                var normalized = configuredRoot
+                    .Replace('/', Path.DirectorySeparatorChar)
+                    .Replace('\\', Path.DirectorySeparatorChar);
+                _rootPath = Path.IsPathRooted(normalized)
+                    ? Path.GetFullPath(normalized)
+                    : Path.GetFullPath(Path.Combine(_contentRootPath, normalized));
+            }
 
             Directory.CreateDirectory(_rootPath);
+            Directory.CreateDirectory(Path.Combine(_rootPath, "course-materials"));
         }
 
         public string RootPath => _rootPath;
+
+        public (string RelativePath, string FullPath)? GetLocalPathsForUrl(string? fileUrl)
+        {
+            if (!MediaTicketService.TryParseLocalDownloadPath(fileUrl, out var folder, out var fileName))
+                return null;
+
+            var safeFolder = SanitizeSegment(folder, string.Empty);
+            if (string.IsNullOrEmpty(safeFolder) || fileName.Contains("..") || Path.GetFileName(fileName) != fileName)
+                return null;
+
+            var fullPath = Path.GetFullPath(Path.Combine(_rootPath, safeFolder, fileName));
+            var rel = Path.GetRelativePath(_contentRootPath, fullPath).Replace('\\', '/');
+            var displayRelative = !rel.StartsWith("..", StringComparison.Ordinal) ? rel : fullPath;
+            return (displayRelative, fullPath);
+        }
 
         public async Task<string> UploadFileAsync(IFormFile file, string folderName)
         {

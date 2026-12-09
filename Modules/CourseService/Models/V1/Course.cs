@@ -73,6 +73,7 @@ namespace CourseService.Models.V1
         public string Title { get; set; } = string.Empty;
         public CurriculumType Type { get; set; } // Video, Quiz, Document
         public string ContentUrl { get; set; } = string.Empty;
+        public string? LocalStoragePath { get; set; }
         public int OrderIndex { get; set; }
         public bool IsFreePreview { get; set; } = false;
         public int DurationSeconds { get; set; } = 0;

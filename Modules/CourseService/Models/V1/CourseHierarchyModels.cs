@@ -115,6 +115,7 @@ public class ChapterContentRequest
     public string? Description { get; set; }
     [Required] public CurriculumType Type { get; set; } = CurriculumType.Video;
     public string? ContentUrl { get; set; }
+    public string? LocalStoragePath { get; set; }
     public string? AssessmentId { get; set; }
     public bool IsFreePreview { get; set; }
     public int DurationSeconds { get; set; }

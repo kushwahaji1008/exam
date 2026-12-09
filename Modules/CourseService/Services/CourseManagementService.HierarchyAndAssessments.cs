@@ -310,6 +310,7 @@ public partial class CourseManagementService
                             description = i.Description,
                             type = i.Type.ToString(),
                             contentUrl = ResolveSignedUrl(i.ContentUrl),
+                            localStoragePath = isStaff ? CourseDomainRules.ResolveLocalStoragePath(i.ContentUrl, i.LocalStoragePath) : null,
                             assessmentId = i.AssessmentId,
                             assessmentSummary = assessment == null ? null : new
                             {
@@ -526,6 +527,7 @@ public partial class CourseManagementService
             Description = request.Description?.Trim(),
             Type = request.Type,
             ContentUrl = normalizedUrl,
+            LocalStoragePath = CourseDomainRules.ResolveLocalStoragePath(normalizedUrl, request.LocalStoragePath),
             ChapterId = chapter.Id,
             AssessmentId = request.AssessmentId?.Trim(),
             IsFreePreview = request.IsFreePreview,
@@ -563,6 +565,7 @@ public partial class CourseManagementService
 
         item.Type = request.Type;
         item.ContentUrl = CourseDomainRules.ValidateAndNormalizeContentUrl(request.Type, request.ContentUrl);
+        item.LocalStoragePath = CourseDomainRules.ResolveLocalStoragePath(item.ContentUrl, request.LocalStoragePath);
         if (!string.IsNullOrWhiteSpace(request.Title))
             item.Title = request.Title.Trim();
         if (request.Description != null)

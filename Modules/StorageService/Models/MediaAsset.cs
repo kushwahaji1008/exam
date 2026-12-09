@@ -18,5 +18,6 @@ public class MediaAsset : IOwnedResource
     public string ContentType { get; set; } = string.Empty;
     public long SizeBytes { get; set; }
     public string Provider { get; set; } = "Local";
+    public string? LocalStoragePath { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }

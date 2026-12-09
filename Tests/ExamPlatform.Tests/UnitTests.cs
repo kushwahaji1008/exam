@@ -2,6 +2,8 @@ using System.Text;
 using AnalyticsService.Services;
 using AuthService.Domain;
 using AuthService.Services;
+using CourseService.Domain;
+using CourseService.Models.V1;
 using EnrollmentService.Services;
 using ExamAttemptService.Domain;
 using ExamAttemptService.Models;
@@ -10,6 +12,9 @@ using ExamPlatform.BuildingBlocks.Security;
 using ExamService.Domain;
 using ExamService.Models;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using ProctoringService.Domain;
 using ProctoringService.Models;
 using ProctoringService.Services;
@@ -605,5 +610,60 @@ public class UnitTests
         Assert.Equal(2, oB);
         Assert.True(ExamDisplayIdHelper.TryResolveOptionNumber("70869200104", "708692001", out var oFull));
         Assert.Equal(4, oFull);
+    }
+
+    private sealed class StubHostEnvironment(string contentRootPath) : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = Environments.Development;
+        public string ApplicationName { get; set; } = "ExamPlatform.Tests";
+        public string ContentRootPath { get; set; } = contentRootPath;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+
+    [Fact]
+    public async Task LocalStorageService_RelativeRoot_ResolvesInsideContentRoot_And_CourseDocPathsWork()
+    {
+        var tempBackendRoot = Path.Combine(Path.GetTempPath(), $"exm_local_root_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempBackendRoot);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Storage:LocalRoot"] = "storage/uploads" })
+                .Build();
+            var env = new StubHostEnvironment(tempBackendRoot);
+            var storage = new LocalStorageService(config, env, NullLogger<LocalStorageService>.Instance);
+
+            var expectedMaterialsDir = Path.Combine(tempBackendRoot, "storage", "uploads", "course-materials");
+            Assert.True(Directory.Exists(expectedMaterialsDir));
+            Assert.Equal(Path.GetFullPath(Path.Combine(tempBackendRoot, "storage", "uploads")), storage.RootPath);
+
+            var pdfBytes = Encoding.ASCII.GetBytes("%PDF-1.4\n%TestDoc\n%%EOF");
+            await using var ms = new MemoryStream(pdfBytes);
+            var formFile = new Microsoft.AspNetCore.Http.FormFile(ms, 0, pdfBytes.Length, "file", "chapter1.pdf");
+
+            var downloadUrl = await storage.UploadFileAsync(formFile, "course-materials");
+            Assert.StartsWith("/api/v1/files/download/course-materials/", downloadUrl);
+
+            var resolved = storage.GetLocalPathsForUrl(downloadUrl);
+            Assert.NotNull(resolved);
+            Assert.StartsWith("storage/uploads/course-materials/", resolved!.Value.RelativePath);
+            Assert.True(File.Exists(resolved.Value.FullPath));
+            Assert.StartsWith(tempBackendRoot, resolved.Value.FullPath);
+
+            Assert.Equal(
+                "/api/v1/files/download/course-materials/sample.pdf",
+                CourseDomainRules.ValidateAndNormalizeContentUrl(CurriculumType.Document, "storage/uploads/course-materials/sample.pdf"));
+            Assert.Equal(
+                "/api/v1/files/download/course-materials/sample.pdf",
+                CourseDomainRules.ValidateAndNormalizeContentUrl(CurriculumType.Document, "/api/v1/files/download/course-materials/sample.pdf?ticket=abc.123"));
+            Assert.Equal(
+                "storage/uploads/course-materials/sample.pdf",
+                CourseDomainRules.ResolveLocalStoragePath("/api/v1/files/download/course-materials/sample.pdf?ticket=abc.123"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempBackendRoot))
+                Directory.Delete(tempBackendRoot, recursive: true);
+        }
     }
 }

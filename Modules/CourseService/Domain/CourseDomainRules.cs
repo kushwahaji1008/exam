@@ -20,13 +20,59 @@ public static class CourseDomainRules
 
         if (type is CurriculumType.PracticeTest or CurriculumType.UnitTest or CurriculumType.Test or CurriculumType.Quiz or CurriculumType.StudyNotes)
         {
-            return trimmed;
+            return string.IsNullOrWhiteSpace(trimmed) ? trimmed : NormalizeLocalDocumentUrl(trimmed);
         }
 
         if (string.IsNullOrWhiteSpace(trimmed))
             throw new ArgumentException("ContentUrl is required.");
 
-        return trimmed;
+        return NormalizeLocalDocumentUrl(trimmed);
+    }
+
+    public static string NormalizeLocalDocumentUrl(string trimmed)
+    {
+        var normalized = trimmed.Trim();
+        var cleanRel = normalized.Replace('\\', '/').TrimStart('/');
+        if (cleanRel.StartsWith("storage/uploads/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relParts = cleanRel["storage/uploads/".Length..].Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (relParts.Length == 2)
+                return $"/api/v1/files/download/{relParts[0]}/{relParts[1]}";
+        }
+
+        const string downloadMarker = "/api/v1/files/download/";
+        var idx = normalized.IndexOf(downloadMarker, StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            var qIdx = normalized.IndexOf('?', idx);
+            if (qIdx >= 0)
+                return normalized[..qIdx];
+        }
+
+        return normalized;
+    }
+
+    public static string? ResolveLocalStoragePath(string? contentUrl, string? explicitLocalPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitLocalPath))
+            return explicitLocalPath.Trim().Replace('\\', '/');
+
+        if (string.IsNullOrWhiteSpace(contentUrl))
+            return null;
+
+        var trimmed = contentUrl.Trim();
+        var qIdx = trimmed.IndexOf('?', StringComparison.Ordinal);
+        if (qIdx >= 0) trimmed = trimmed[..qIdx];
+
+        const string marker = "/api/v1/files/download/";
+        var idx = trimmed.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return null;
+
+        var relative = trimmed[(idx + marker.Length)..].Trim('/');
+        var parts = relative.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 2) return null;
+
+        return $"storage/uploads/{parts[0]}/{parts[1]}";
     }
 
     public static List<CourseChapter> ReorderChapters(
@@ -175,6 +221,7 @@ public static class CourseDomainRules
             Description = i.Description,
             Type = i.Type,
             ContentUrl = (includePreview && i.IsFreePreview) ? i.ContentUrl : string.Empty,
+            LocalStoragePath = null,
             ChapterId = i.ChapterId,
             AssessmentId = i.AssessmentId,
             OrderIndex = i.OrderIndex,
