@@ -14,27 +14,45 @@ namespace StorageService.Services
         private readonly string _rootPath;
         private readonly ILogger<LocalStorageService> _logger;
 
-        public LocalStorageService(IConfiguration configuration, IHostEnvironment environment, ILogger<LocalStorageService> logger)
+        public LocalStorageService(IConfiguration configuration, IWebHostEnvironment environment, ILogger<LocalStorageService> logger)
         {
             _logger = logger;
+
+            // Points to /app in Docker and D:\Deploy\site75185\... on MonsterASP.NET
             _contentRootPath = Path.GetFullPath(environment.ContentRootPath);
+
+            // Always resolve inside wwwroot so MonsterASP.NET IIS and Docker both have write permissions
+            var webRoot = string.IsNullOrWhiteSpace(environment.WebRootPath)
+                ? Path.Combine(_contentRootPath, "wwwroot")
+                : environment.WebRootPath;
+            webRoot = Path.GetFullPath(webRoot);
+
             var configuredRoot = configuration["Storage:LocalRoot"]?.Trim();
             if (string.IsNullOrWhiteSpace(configuredRoot))
             {
-                _rootPath = Path.GetFullPath(Path.Combine(_contentRootPath, "storage", "uploads"));
+                _rootPath = Path.Combine(webRoot, "storage", "uploads");
             }
             else
             {
                 var normalized = configuredRoot
                     .Replace('/', Path.DirectorySeparatorChar)
                     .Replace('\\', Path.DirectorySeparatorChar);
-                _rootPath = Path.IsPathRooted(normalized)
+
+                // On Windows, "/app/uploads" has no drive letter ("D:\"), so it is NOT treated as an absolute path
+                var isAbsolutePath = OperatingSystem.IsWindows()
+                    ? Path.IsPathFullyQualified(normalized)
+                    : Path.IsPathRooted(normalized);
+
+                _rootPath = isAbsolutePath
                     ? Path.GetFullPath(normalized)
-                    : Path.GetFullPath(Path.Combine(_contentRootPath, normalized));
+                    : Path.GetFullPath(Path.Combine(webRoot, normalized.TrimStart(Path.DirectorySeparatorChar)));
             }
+
+            _logger.LogInformation("Storage root resolved to: {StorageRoot}", _rootPath);
 
             Directory.CreateDirectory(_rootPath);
             Directory.CreateDirectory(Path.Combine(_rootPath, "course-materials"));
+            Directory.CreateDirectory(Path.Combine(_rootPath, "thumbnails"));
         }
 
         public string RootPath => _rootPath;
