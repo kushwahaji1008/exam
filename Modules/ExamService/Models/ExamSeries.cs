@@ -39,6 +39,8 @@ namespace ExamService.Models
         public List<string> ExamIds { get; set; } = new(); // Linked Exams (Tests)
         public List<ExamSeriesMaterial> Materials { get; set; } = new();
         public List<string> AssignedTeacherIds { get; set; } = new();
+        public List<string> AssignedQuestionCategoryIds { get; set; } = new();
+        public List<string> AssignedQuestionSubjectIds { get; set; } = new();
 
         [Required]
         public string CreatedBy { get; set; } = string.Empty;
@@ -113,6 +115,8 @@ namespace ExamService.Models
         public List<string>? ExamIds { get; set; }
         public List<string>? AssignedTeacherIds { get; set; }
         public List<SeriesTeacherPermissionInput>? TeacherAssignments { get; set; }
+        public List<string>? AssignedQuestionCategoryIds { get; set; }
+        public List<string>? AssignedQuestionSubjectIds { get; set; }
     }
 
     public class UpdateExamSeriesRequest
@@ -126,6 +130,14 @@ namespace ExamService.Models
         public List<string>? ExamIds { get; set; }
         public List<string>? AssignedTeacherIds { get; set; }
         public List<SeriesTeacherPermissionInput>? TeacherAssignments { get; set; }
+        public List<string>? AssignedQuestionCategoryIds { get; set; }
+        public List<string>? AssignedQuestionSubjectIds { get; set; }
+    }
+
+    public class UpdateSeriesQuestionScopeRequest
+    {
+        public List<string>? CategoryIds { get; set; }
+        public List<string>? SubjectIds { get; set; }
     }
 
     public class AddExamToSeriesRequest

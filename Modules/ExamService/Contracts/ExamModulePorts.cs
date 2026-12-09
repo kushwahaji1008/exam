@@ -76,12 +76,31 @@ namespace ExamService.Services
         Task SyncExamSeriesMappingSqlAsync(Exam exam, CancellationToken cancellationToken = default);
         Task RemoveExamSeriesMappingSqlAsync(string examId, CancellationToken cancellationToken = default);
         Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(CancellationToken cancellationToken = default);
+        Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(
+            IEnumerable<string>? allowedCategoryIds,
+            IEnumerable<string>? allowedSubjectIds,
+            CancellationToken cancellationToken = default) =>
+            GetPracticeCatalogAsync(cancellationToken);
         Task<List<SeriesPracticeSourceQuestion>> SelectPracticeQuestionsAsync(
             string? subjectId,
             string? topicId,
             string? difficultyId,
             int count,
             CancellationToken cancellationToken = default);
+        Task<List<SeriesPracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+            IEnumerable<string>? allowedCategoryIds,
+            IEnumerable<string>? allowedSubjectIds,
+            IEnumerable<string>? subjectIds,
+            IEnumerable<string>? topicIds,
+            string? difficultyId,
+            int count,
+            CancellationToken cancellationToken = default) =>
+            SelectPracticeQuestionsAsync(
+                subjectIds?.FirstOrDefault(),
+                topicIds?.FirstOrDefault(),
+                difficultyId,
+                count,
+                cancellationToken);
         Task<SeriesAnalyticsSummaryDto> GetSeriesAnalyticsAsync(
             ExamSeries series,
             List<Exam> exams,

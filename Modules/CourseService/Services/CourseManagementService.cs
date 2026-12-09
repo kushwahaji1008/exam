@@ -51,12 +51,31 @@ namespace CourseService.Services
     public interface ICoursePracticeQuestionPort
     {
         Task<PracticeBankCatalogDto> GetPracticeBankCatalogAsync(CancellationToken ct = default);
+        Task<PracticeBankCatalogDto> GetPracticeBankCatalogAsync(
+            IEnumerable<string>? allowedCategoryIds,
+            IEnumerable<string>? allowedSubjectIds,
+            CancellationToken ct = default) =>
+            GetPracticeBankCatalogAsync(ct);
         Task<List<PracticeSourceQuestion>> SelectPracticeQuestionsAsync(
             string? subjectId,
             string? topicId,
             string? difficultyId,
             int count,
             CancellationToken ct = default);
+        Task<List<PracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+            IEnumerable<string>? allowedCategoryIds,
+            IEnumerable<string>? allowedSubjectIds,
+            IEnumerable<string>? subjectIds,
+            IEnumerable<string>? topicIds,
+            string? difficultyId,
+            int count,
+            CancellationToken ct = default) =>
+            SelectPracticeQuestionsAsync(
+                subjectIds?.FirstOrDefault(),
+                topicIds?.FirstOrDefault(),
+                difficultyId,
+                count,
+                ct);
         Task<List<PracticeSourceQuestion>> GetQuestionsByIdsAsync(
             IEnumerable<string> questionIds,
             CancellationToken ct = default) =>
@@ -125,12 +144,37 @@ namespace CourseService.Services
                 CoursePrice = request.CoursePrice,
                 DiscountCoursePrice = request.DiscountCoursePrice,
                 CreatedBy = userId,
-                InstructorIds = new List<string> { userId }
+                InstructorIds = new List<string> { userId },
+                AssignedQuestionCategoryIds = CleanDistinctIds(request.AssignedQuestionCategoryIds),
+                AssignedQuestionSubjectIds = CleanDistinctIds(request.AssignedQuestionSubjectIds)
             };
 
             await _mongoDb.Courses.InsertOneAsync(course);
             await SyncCourseHierarchySqlAsync(course);
             return course;
+        }
+
+        private static List<string> CleanDistinctIds(IEnumerable<string>? ids) =>
+            (ids ?? Enumerable.Empty<string>())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Select(x => x.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+        public async Task<bool> UpdateCourseQuestionScopeAsync(
+            string courseId,
+            IEnumerable<string>? categoryIds,
+            IEnumerable<string>? subjectIds,
+            CancellationToken ct = default)
+        {
+            var update = Builders<Course>.Update
+                .Set(c => c.AssignedQuestionCategoryIds, CleanDistinctIds(categoryIds))
+                .Set(c => c.AssignedQuestionSubjectIds, CleanDistinctIds(subjectIds))
+                .Set(c => c.UpdatedAt, DateTime.UtcNow)
+                .Inc(c => c.Version, 1);
+
+            var result = await _mongoDb.Courses.UpdateOneAsync(c => c.CourseId == courseId, update, cancellationToken: ct);
+            return result.MatchedCount > 0;
         }
 
         public async Task<List<Course>> GetAllCoursesAsync(string? search = null)
@@ -260,6 +304,22 @@ namespace CourseService.Services
                                 }
                             }
                             updates.Add(Builders<Course>.Update.Set(c => c.InstructorIds, instructors));
+                            break;
+                        case "assignedquestioncategoryids" when val.ValueKind == JsonValueKind.Array:
+                            var catIds = val.EnumerateArray()
+                                .Where(e => e.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(e.GetString()))
+                                .Select(e => e.GetString()!.Trim())
+                                .Distinct(StringComparer.Ordinal)
+                                .ToList();
+                            updates.Add(Builders<Course>.Update.Set(c => c.AssignedQuestionCategoryIds, catIds));
+                            break;
+                        case "assignedquestionsubjectids" when val.ValueKind == JsonValueKind.Array:
+                            var subIds = val.EnumerateArray()
+                                .Where(e => e.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(e.GetString()))
+                                .Select(e => e.GetString()!.Trim())
+                                .Distinct(StringComparer.Ordinal)
+                                .ToList();
+                            updates.Add(Builders<Course>.Update.Set(c => c.AssignedQuestionSubjectIds, subIds));
                             break;
                     }
                 }
@@ -709,6 +769,14 @@ namespace CourseService.Services
                 ? _practicePort.GetPracticeBankCatalogAsync(ct)
                 : Task.FromResult(new PracticeBankCatalogDto(0, new List<PracticeSubjectInfo>(), new List<PracticeTopicInfo>()));
 
+        public Task<PracticeBankCatalogDto> GetPracticeBankCatalogAsync(Course course, CancellationToken ct = default) =>
+            _practicePort != null
+                ? _practicePort.GetPracticeBankCatalogAsync(
+                    course.AssignedQuestionCategoryIds,
+                    course.AssignedQuestionSubjectIds,
+                    ct)
+                : Task.FromResult(new PracticeBankCatalogDto(0, new List<PracticeSubjectInfo>(), new List<PracticeTopicInfo>()));
+
         public async Task<(bool Success, string Message, object? Session)> StartCoursePracticeTestAsync(
             string courseId,
             string userId,
@@ -718,11 +786,24 @@ namespace CourseService.Services
             if (_practicePort == null)
                 return (false, "Practice Question Bank is not configured.", null);
 
+            var course = await GetCourseByIdAsync(courseId);
+            var allowedCategories = course?.AssignedQuestionCategoryIds;
+            var allowedSubjects = course?.AssignedQuestionSubjectIds;
+
+            var mergedSubjectIds = CleanDistinctIds(
+                (request.SubjectIds ?? Enumerable.Empty<string>())
+                .Concat(string.IsNullOrWhiteSpace(request.SubjectId) ? Array.Empty<string>() : new[] { request.SubjectId }));
+            var mergedTopicIds = CleanDistinctIds(
+                (request.TopicIds ?? Enumerable.Empty<string>())
+                .Concat(string.IsNullOrWhiteSpace(request.TopicId) ? Array.Empty<string>() : new[] { request.TopicId }));
+
             int safeCount = Math.Clamp(request.QuestionCount > 0 ? request.QuestionCount : 10, 1, 50);
-            var catalog = await _practicePort.GetPracticeBankCatalogAsync(ct);
+            var catalog = await _practicePort.GetPracticeBankCatalogAsync(allowedCategories, allowedSubjects, ct);
             var selected = await _practicePort.SelectPracticeQuestionsAsync(
-                request.SubjectId,
-                request.TopicId,
+                allowedCategories,
+                allowedSubjects,
+                mergedSubjectIds,
+                mergedTopicIds,
                 request.DifficultyId,
                 safeCount,
                 ct);
@@ -730,22 +811,28 @@ namespace CourseService.Services
             if (selected.Count == 0)
                 return (false, "No practice questions with uploaded correct options match the selected Subject/Topic yet.", null);
 
-            var subName = !string.IsNullOrWhiteSpace(request.SubjectId)
-                ? catalog.Subjects.FirstOrDefault(s => s.Id == request.SubjectId)?.Name
-                : null;
-            var topName = !string.IsNullOrWhiteSpace(request.TopicId)
-                ? catalog.Topics.FirstOrDefault(t => t.Id == request.TopicId)?.Name
-                : null;
+            var subNames = mergedSubjectIds
+                .Select(id => catalog.Subjects.FirstOrDefault(s => s.Id == id)?.Name)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var topNames = mergedTopicIds
+                .Select(id => catalog.Topics.FirstOrDefault(t => t.Id == id)?.Name)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
             var defaultLang = await ResolveStudentPreferredLanguageAsync(userId, request.Language, ct);
             var session = new CoursePracticeTestSession
             {
                 CourseId = courseId,
                 UserId = userId,
-                SubjectId = string.IsNullOrWhiteSpace(request.SubjectId) ? null : request.SubjectId.Trim(),
-                SubjectName = subName,
-                TopicId = string.IsNullOrWhiteSpace(request.TopicId) ? null : request.TopicId.Trim(),
-                TopicName = topName,
+                SubjectId = mergedSubjectIds.FirstOrDefault(),
+                SubjectIds = mergedSubjectIds,
+                SubjectName = subNames.Count > 0 ? string.Join(", ", subNames) : null,
+                TopicId = mergedTopicIds.FirstOrDefault(),
+                TopicIds = mergedTopicIds,
+                TopicName = topNames.Count > 0 ? string.Join(", ", topNames) : null,
                 DifficultyId = string.IsNullOrWhiteSpace(request.DifficultyId) ? null : request.DifficultyId.Trim(),
                 Status = "InProgress",
                 DefaultLanguage = defaultLang,

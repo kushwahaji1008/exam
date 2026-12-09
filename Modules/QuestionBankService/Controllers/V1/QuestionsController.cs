@@ -56,6 +56,15 @@ namespace QuestionBankService.Controllers.V1
             return Ok(questions.Select(QuestionService.ToQuestionDto).ToList());
         }
 
+        [HttpGet("headings")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> GetQuestionBankHeadings(CancellationToken cancellationToken = default)
+        {
+            var (totalQuestions, categories, subjects, topics) =
+                await _questionService.GetHeadingsSummaryAsync(IsAdmin() ? null : GetUserId(), cancellationToken);
+            return Ok(new { totalQuestions, categories, subjects, topics });
+        }
+
         [HttpGet("paged")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> GetPagedQuestions(

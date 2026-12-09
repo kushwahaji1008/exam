@@ -42,6 +42,8 @@ namespace CourseService.Models.V1
         [Required]
         public string CreatedBy { get; set; } = string.Empty; // 9-Digit User ID
         public List<string> InstructorIds { get; set; } = new();
+        public List<string> AssignedQuestionCategoryIds { get; set; } = new();
+        public List<string> AssignedQuestionSubjectIds { get; set; } = new();
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime? UpdatedAt { get; set; }
@@ -134,6 +136,14 @@ namespace CourseService.Models.V1
 
         public List<string>? AssignedTeacherIds { get; set; }
         public List<CourseTeacherPermissionInput>? TeacherAssignments { get; set; }
+        public List<string>? AssignedQuestionCategoryIds { get; set; }
+        public List<string>? AssignedQuestionSubjectIds { get; set; }
+    }
+
+    public class UpdateCourseQuestionScopeRequest
+    {
+        public List<string>? CategoryIds { get; set; }
+        public List<string>? SubjectIds { get; set; }
     }
 
     public class CreateSectionRequest

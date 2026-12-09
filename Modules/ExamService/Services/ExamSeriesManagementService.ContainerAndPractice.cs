@@ -261,6 +261,11 @@ public partial class ExamSeriesManagementService
             ? _seriesPort.GetPracticeCatalogAsync(ct)
             : Task.FromResult(new SeriesPracticeCatalogDto(0, new List<SeriesPracticeSubjectInfo>(), new List<SeriesPracticeTopicInfo>()));
 
+    public Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(ExamSeries series, CancellationToken ct = default) =>
+        _seriesPort != null
+            ? _seriesPort.GetPracticeCatalogAsync(series.AssignedQuestionCategoryIds, series.AssignedQuestionSubjectIds, ct)
+            : Task.FromResult(new SeriesPracticeCatalogDto(0, new List<SeriesPracticeSubjectInfo>(), new List<SeriesPracticeTopicInfo>()));
+
     public async Task<(bool Success, string Message, object? Session)> StartSeriesPracticeTestAsync(
         string seriesId,
         string userId,
@@ -270,11 +275,24 @@ public partial class ExamSeriesManagementService
         if (_seriesPort == null)
             return (false, "Practice Question Bank is not configured.", null);
 
+        var series = await GetSeriesByIdAsync(seriesId);
+        var allowedCats = series?.AssignedQuestionCategoryIds;
+        var allowedSubs = series?.AssignedQuestionSubjectIds;
+
+        var mergedSubjectIds = CleanScopeIds(
+            (request.SubjectIds ?? Enumerable.Empty<string>())
+            .Concat(string.IsNullOrWhiteSpace(request.SubjectId) ? Array.Empty<string>() : new[] { request.SubjectId }));
+        var mergedTopicIds = CleanScopeIds(
+            (request.TopicIds ?? Enumerable.Empty<string>())
+            .Concat(string.IsNullOrWhiteSpace(request.TopicId) ? Array.Empty<string>() : new[] { request.TopicId }));
+
         var count = Math.Clamp(request.QuestionCount <= 0 ? 10 : request.QuestionCount, 1, 50);
-        var catalog = await _seriesPort.GetPracticeCatalogAsync(ct);
+        var catalog = await _seriesPort.GetPracticeCatalogAsync(allowedCats, allowedSubs, ct);
         var selected = await _seriesPort.SelectPracticeQuestionsAsync(
-            request.SubjectId,
-            request.TopicId,
+            allowedCats,
+            allowedSubs,
+            mergedSubjectIds,
+            mergedTopicIds,
             request.DifficultyId,
             count,
             ct);
@@ -282,17 +300,27 @@ public partial class ExamSeriesManagementService
         if (selected.Count == 0)
             return (false, "No practice questions with uploaded correct options match the selected Subject/Topic.", null);
 
-        var subjectName = catalog.Subjects.FirstOrDefault(s => s.Id == request.SubjectId)?.Name;
-        var topicName = catalog.Topics.FirstOrDefault(t => t.Id == request.TopicId)?.Name;
+        var subjectNames = mergedSubjectIds
+            .Select(id => catalog.Subjects.FirstOrDefault(s => s.Id == id)?.Name)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var topicNames = mergedTopicIds
+            .Select(id => catalog.Topics.FirstOrDefault(t => t.Id == id)?.Name)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         var session = new ExamSeriesPracticeSession
         {
             SeriesId = seriesId,
             UserId = userId,
-            SubjectId = request.SubjectId,
-            SubjectName = subjectName,
-            TopicId = request.TopicId,
-            TopicName = topicName,
+            SubjectId = mergedSubjectIds.FirstOrDefault(),
+            SubjectIds = mergedSubjectIds,
+            SubjectName = subjectNames.Count > 0 ? string.Join(", ", subjectNames) : null,
+            TopicId = mergedTopicIds.FirstOrDefault(),
+            TopicIds = mergedTopicIds,
+            TopicName = topicNames.Count > 0 ? string.Join(", ", topicNames) : null,
             DifficultyId = request.DifficultyId,
             TotalQuestions = selected.Count,
             MaxScore = selected.Count,

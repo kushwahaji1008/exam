@@ -449,6 +449,28 @@ namespace CourseService.Controllers.V1
         // 5. COURSE PRACTICE TESTS (Topic / Subject Auto-Generated from Question Bank)
         // ==========================================
 
+        [HttpPut("{courseId}/question-scope")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> UpdateCourseQuestionScope(
+            string courseId,
+            [FromBody] UpdateCourseQuestionScopeRequest request,
+            CancellationToken ct)
+        {
+            var existing = await _courseService.GetCourseByIdAsync(courseId);
+            if (existing == null) return NotFound(new { message = "Course not found." });
+            if (!await CourseAuthorizationHelper.CanManageCourseAsync(existing, User, _scopeAuth, "settings", ct))
+                return Forbid();
+
+            var updated = await _courseService.UpdateCourseQuestionScopeAsync(
+                existing.CourseId,
+                request?.CategoryIds,
+                request?.SubjectIds,
+                ct);
+            return updated
+                ? Ok(new { message = "Course practice question scope updated." })
+                : NotFound(new { message = "Course not found." });
+        }
+
         [HttpGet("{courseId}/practice/catalog")]
         [Authorize]
         public async Task<IActionResult> GetPracticeCatalog(string courseId, CancellationToken ct)
@@ -460,7 +482,7 @@ namespace CourseService.Controllers.V1
             if (course == null) return NotFound(new { message = "Course not found." });
             if (!await HasCourseAccessAsync(course, userId)) return Forbid();
 
-            var catalog = await _courseService.GetPracticeBankCatalogAsync(ct);
+            var catalog = await _courseService.GetPracticeBankCatalogAsync(course, ct);
             return Ok(catalog);
         }
 

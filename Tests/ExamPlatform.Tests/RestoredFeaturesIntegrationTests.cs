@@ -453,4 +453,143 @@ public class RestoredFeaturesIntegrationTests : IClassFixture<ExamApiFactory>
         Assert.Equal(teacherAId, matchedUser.GetProperty("userId").GetString());
         Assert.False(matchedUser.GetProperty("isActive").GetBoolean());
     }
+
+    [Fact]
+    public async Task PracticeMultiTopic_HeadingsAndPaged_And_CourseSeriesScope_Work()
+    {
+        var (adminClient, _, _, _) = await CreateAuthenticatedUserAsync(UserRole.Admin, "pr_adm");
+        var (studentClient, _, _, _) = await CreateAuthenticatedUserAsync(UserRole.Student, "pr_stu");
+
+        // Create 2 Categories, 2 Subjects, 2 Topics with Practice Questions
+        var catSci = (await (await adminClient.PostAsJsonAsync("/api/v1/question-categories", new { name = "Science_" + Guid.NewGuid().ToString("N")[..5] }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("category").GetProperty("id").GetString()!;
+        var catArt = (await (await adminClient.PostAsJsonAsync("/api/v1/question-categories", new { name = "Arts_" + Guid.NewGuid().ToString("N")[..5] }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("category").GetProperty("id").GetString()!;
+
+        var subPhys = (await (await adminClient.PostAsJsonAsync("/api/v1/subjects", new { name = "Physics", categoryId = catSci }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("subject").GetProperty("id").GetString()!;
+        var subMath = (await (await adminClient.PostAsJsonAsync("/api/v1/subjects", new { name = "Math", categoryId = catSci }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("subject").GetProperty("id").GetString()!;
+        var subHist = (await (await adminClient.PostAsJsonAsync("/api/v1/subjects", new { name = "History", categoryId = catArt }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("subject").GetProperty("id").GetString()!;
+
+        var topOpt = (await (await adminClient.PostAsJsonAsync("/api/v1/topics", new { name = "Optics", subjectId = subPhys }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("topic").GetProperty("id").GetString()!;
+        var topAlg = (await (await adminClient.PostAsJsonAsync("/api/v1/topics", new { name = "Algebra", subjectId = subMath }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("topic").GetProperty("id").GetString()!;
+        var topAnc = (await (await adminClient.PostAsJsonAsync("/api/v1/topics", new { name = "Ancient", subjectId = subHist }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("topic").GetProperty("id").GetString()!;
+
+        foreach (var (cid, sid, tid, label) in new[]
+        {
+            (catSci, subPhys, topOpt, "Optics Q"),
+            (catSci, subMath, topAlg, "Algebra Q"),
+            (catArt, subHist, topAnc, "History Q"),
+        })
+        {
+            (await adminClient.PostAsJsonAsync("/api/v1/questions", new
+            {
+                questionText = $"{label} {Guid.NewGuid():N}",
+                type = 0,
+                categoryId = cid,
+                subjectId = sid,
+                topicId = tid,
+                options = new[] { new { id = "opt1", text = "A" }, new { id = "opt2", text = "B" } },
+                correctAnswer = "opt1",
+                correctOptions = new[] { "opt1" }
+            })).EnsureSuccessStatusCode();
+        }
+
+        // 1. Headings endpoint returns lightweight counts and paged returns filtered page only
+        var headings = await adminClient.GetFromJsonAsync<JsonElement>("/api/v1/questions/headings");
+        Assert.True(headings.GetProperty("totalQuestions").GetInt64() >= 3);
+        var paged = await adminClient.GetFromJsonAsync<JsonElement>($"/api/v1/questions/paged?categoryId={catSci}&subjectId={subPhys}&page=1&pageSize=10");
+        Assert.True(paged.GetProperty("totalCount").GetInt64() >= 1);
+
+        // 2. Course with assigned Category/Subject scope restricts catalog & practice generation
+        var cResp = await adminClient.PostAsJsonAsync("/api/v1/courses", new
+        {
+            title = "Science Scoped Course",
+            description = "Practice scoped to Science subjects only",
+            coursePrice = 0m,
+            level = 0,
+            assignedQuestionCategoryIds = new[] { catSci }
+        });
+        cResp.EnsureSuccessStatusCode();
+        var courseId = (await cResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("courseId").GetString()!;
+        (await adminClient.PostAsync($"/api/v1/courses/{courseId}/publish", null)).EnsureSuccessStatusCode();
+
+        var catResp = await studentClient.GetFromJsonAsync<JsonElement>($"/api/v1/courses/{courseId}/practice/catalog");
+        var catSubs = catResp.GetProperty("subjects").EnumerateArray().Select(s => s.GetProperty("id").GetString()).ToList();
+        Assert.Contains(subPhys, catSubs);
+        Assert.Contains(subMath, catSubs);
+        Assert.DoesNotContain(subHist, catSubs);
+
+        // Attempting to start test with unassigned topic/subject returns 400 / empty
+        var forbiddenSubStart = await studentClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/practice/start", new
+        {
+            subjectIds = new[] { subHist },
+            topicIds = new[] { topAnc },
+            questionCount = 5
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, forbiddenSubStart.StatusCode);
+
+        // Multi-topic across multiple allowed subjects succeeds
+        var multiStart = await studentClient.PostAsJsonAsync($"/api/v1/courses/{courseId}/practice/start", new
+        {
+            subjectIds = new[] { subPhys, subMath },
+            topicIds = new[] { topOpt, topAlg },
+            questionCount = 5
+        });
+        multiStart.EnsureSuccessStatusCode();
+        var multiSession = (await multiStart.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("session");
+        Assert.Equal(2, multiSession.GetProperty("totalQuestions").GetInt32());
+
+        // 3. Series Question Scope update restricts series practice catalog
+        var sResp = await adminClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Arts Scoped Series",
+            description = "Scoped series",
+            price = 0m,
+            isPublished = true,
+            assignedQuestionCategoryIds = new[] { catArt },
+            assignedQuestionSubjectIds = new[] { subHist }
+        });
+        sResp.EnsureSuccessStatusCode();
+        var seriesId = (await sResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
+
+        // Series requires enrollment=true by default unless updated, or let's enroll free / put scope
+        (await adminClient.PutAsJsonAsync($"/api/v1/exam-series/{seriesId}/question-scope", new
+        {
+            categoryIds = new[] { catSci },
+            subjectIds = new[] { subPhys }
+        })).EnsureSuccessStatusCode();
+        var sCatalog = await adminClient.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series/{seriesId}/practice/catalog");
+        var sSubs = sCatalog.GetProperty("subjects").EnumerateArray().Select(s => s.GetProperty("id").GetString()).ToList();
+        Assert.Contains(subPhys, sSubs);
+        Assert.DoesNotContain(subHist, sSubs);
+
+        // 4. File size limits: 200KB for profile image, 500KB for thumbnail
+        var validPng = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00 };
+        var over200Kb = new byte[200 * 1024 + 100];
+        Array.Copy(validPng, over200Kb, validPng.Length);
+        var over500Kb = new byte[500 * 1024 + 100];
+        Array.Copy(validPng, over500Kb, validPng.Length);
+
+        using (var form = new MultipartFormDataContent())
+        {
+            var c = new ByteArrayContent(over200Kb);
+            c.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            form.Add(c, "file", "big_avatar.png");
+            Assert.Equal(HttpStatusCode.BadRequest, (await studentClient.PostAsync("/api/v1/Files/upload-profile-image", form)).StatusCode);
+        }
+
+        using (var form = new MultipartFormDataContent())
+        {
+            var c = new ByteArrayContent(over500Kb);
+            c.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            form.Add(c, "file", "big_thumb.png");
+            Assert.Equal(HttpStatusCode.BadRequest, (await adminClient.PostAsync("/api/v1/Files/upload-thumbnail", form)).StatusCode);
+        }
+    }
 }

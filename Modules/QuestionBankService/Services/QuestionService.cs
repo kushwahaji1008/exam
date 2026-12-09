@@ -2845,12 +2845,140 @@ namespace QuestionBankService.Services
             };
         }
 
-        public async Task<(List<Subject> Subjects, List<Topic> Topics, Dictionary<string, int> SubjectQuestionCounts, Dictionary<string, int> TopicQuestionCounts, int TotalPracticeQuestions)> GetPracticeBankMetadataAsync(CancellationToken ct = default)
+        public async Task<(long TotalQuestions, List<object> Categories, List<object> Subjects, List<object> Topics)> GetHeadingsSummaryAsync(
+            string? ownerFilterUserId = null,
+            CancellationToken ct = default)
+        {
+            var categoriesTask = GetCategoriesAsync();
+            var subjectsTask = GetSubjectsAsync();
+            var topicsTask = GetTopicsAsync();
+
+            var fb = Builders<Question>.Filter;
+            var filters = new List<FilterDefinition<Question>>
+            {
+                fb.Eq(q => q.IsActive, true),
+                fb.Ne(q => q.IsDeleted, true),
+                fb.Ne(q => q.IsExamExclusive, true)
+            };
+            if (!string.IsNullOrWhiteSpace(ownerFilterUserId))
+            {
+                filters.Add(fb.Or(
+                    fb.Eq(q => q.CreatedBy, ownerFilterUserId),
+                    fb.Eq(q => q.Status, QuestionStatus.Published)));
+            }
+
+            var lightTask = _mongoDb.Questions
+                .Find(fb.And(filters))
+                .Project(q => new { q.CategoryId, q.SubjectId, q.TopicId })
+                .ToListAsync(ct);
+
+            await Task.WhenAll(categoriesTask, subjectsTask, lightTask);
+
+            var catCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var subCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var topCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var rows = await lightTask;
+
+            foreach (var r in rows)
+            {
+                if (!string.IsNullOrWhiteSpace(r.CategoryId))
+                    catCounts[r.CategoryId] = catCounts.GetValueOrDefault(r.CategoryId) + 1;
+                if (!string.IsNullOrWhiteSpace(r.SubjectId))
+                    subCounts[r.SubjectId] = subCounts.GetValueOrDefault(r.SubjectId) + 1;
+                if (!string.IsNullOrWhiteSpace(r.TopicId))
+                    topCounts[r.TopicId] = topCounts.GetValueOrDefault(r.TopicId) + 1;
+            }
+
+            var catList = (await categoriesTask).Select(c => (object)new
+            {
+                id = c.Id,
+                name = c.Name,
+                description = c.Description,
+                questionCount = catCounts.GetValueOrDefault(c.Id)
+            }).ToList();
+
+            var subList = (await subjectsTask).Select(s => (object)new
+            {
+                id = s.Id,
+                name = s.Name,
+                categoryId = s.CategoryId,
+                questionCount = subCounts.GetValueOrDefault(s.Id)
+            }).ToList();
+
+            var topList = (await topicsTask).Select(t => (object)new
+            {
+                id = t.Id,
+                name = t.Name,
+                subjectId = t.SubjectId,
+                questionCount = topCounts.GetValueOrDefault(t.Id)
+            }).ToList();
+
+            return (rows.Count, catList, subList, topList);
+        }
+
+        public Task<(List<Subject> Subjects, List<Topic> Topics, Dictionary<string, int> SubjectQuestionCounts, Dictionary<string, int> TopicQuestionCounts, int TotalPracticeQuestions)> GetPracticeBankMetadataAsync(CancellationToken ct = default) =>
+            GetPracticeBankMetadataAsync(null, null, ct);
+
+        private FilterDefinition<Question>? BuildAssignedScopeFilter(
+            IReadOnlyCollection<string> allowedCatIds,
+            IReadOnlyCollection<string> allowedSubIds,
+            IReadOnlyCollection<Subject> allSubjects)
+        {
+            if (allowedCatIds.Count == 0 && allowedSubIds.Count == 0)
+                return null;
+
+            var fb = Builders<Question>.Filter;
+            var scopeFilters = new List<FilterDefinition<Question>>();
+
+            if (allowedSubIds.Count > 0)
+                scopeFilters.Add(fb.In(q => q.SubjectId, allowedSubIds));
+
+            if (allowedCatIds.Count > 0)
+            {
+                var catsWithExplicitSubjects = allSubjects
+                    .Where(s => allowedSubIds.Contains(s.Id) && !string.IsNullOrWhiteSpace(s.CategoryId))
+                    .Select(s => s.CategoryId!)
+                    .ToHashSet(StringComparer.Ordinal);
+
+                var wholeCats = allowedCatIds
+                    .Where(cid => !catsWithExplicitSubjects.Contains(cid))
+                    .ToList();
+
+                if (wholeCats.Count > 0)
+                    scopeFilters.Add(fb.In(q => q.CategoryId, wholeCats));
+            }
+
+            return scopeFilters.Count switch
+            {
+                0 => null,
+                1 => scopeFilters[0],
+                _ => fb.Or(scopeFilters)
+            };
+        }
+
+        public async Task<(List<Subject> Subjects, List<Topic> Topics, Dictionary<string, int> SubjectQuestionCounts, Dictionary<string, int> TopicQuestionCounts, int TotalPracticeQuestions)> GetPracticeBankMetadataAsync(
+            IEnumerable<string>? allowedCategoryIds,
+            IEnumerable<string>? allowedSubjectIds,
+            CancellationToken ct = default)
         {
             var subjectsTask = GetSubjectsAsync();
             var topicsTask = GetTopicsAsync();
+            var allSubjects = await subjectsTask;
+
+            var allowedCats = (allowedCategoryIds ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToHashSet(StringComparer.Ordinal);
+            var allowedSubs = (allowedSubjectIds ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToHashSet(StringComparer.Ordinal);
+
             var fb = Builders<Question>.Filter;
-            var eligibleFilter = fb.And(
+            var filters = new List<FilterDefinition<Question>>
+            {
                 fb.Eq(q => q.IsActive, true),
                 fb.Ne(q => q.IsDeleted, true),
                 fb.Ne(q => q.IsExamExclusive, true),
@@ -2858,14 +2986,19 @@ namespace QuestionBankService.Services
                 fb.In(q => q.Type, new[] { QuestionType.MCQ, QuestionType.MultipleCorrect, QuestionType.TrueFalse, QuestionType.FillInTheBlanks }),
                 fb.Or(
                     fb.Ne(q => q.CorrectAnswer, null),
-                    fb.SizeGt(q => q.CorrectOptions, 0)));
+                    fb.SizeGt(q => q.CorrectOptions, 0))
+            };
+
+            var scopeFilter = BuildAssignedScopeFilter(allowedCats, allowedSubs, allSubjects);
+            if (scopeFilter != null)
+                filters.Add(scopeFilter);
 
             var practiceCountsTask = _mongoDb.Questions
-                .Find(eligibleFilter)
+                .Find(fb.And(filters))
                 .Project(q => new { q.SubjectId, q.TopicId, q.CorrectAnswer, q.CorrectOptions })
                 .ToListAsync(ct);
 
-            await Task.WhenAll(subjectsTask, topicsTask, practiceCountsTask);
+            await Task.WhenAll(topicsTask, practiceCountsTask);
 
             var subCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             var topCounts = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -2883,16 +3016,61 @@ namespace QuestionBankService.Services
                     topCounts[q.TopicId] = topCounts.GetValueOrDefault(q.TopicId) + 1;
             }
 
-            return (await subjectsTask, await topicsTask, subCounts, topCounts, total);
+            return (allSubjects, await topicsTask, subCounts, topCounts, total);
         }
 
-        public async Task<List<Question>> SelectPracticeQuestionsWithAnswersAsync(
+        public Task<List<Question>> SelectPracticeQuestionsWithAnswersAsync(
             string? subjectId,
             string? topicId,
             string? difficultyId,
             int count,
+            CancellationToken ct = default) =>
+            SelectPracticeQuestionsWithAnswersAsync(
+                allowedCategoryIds: null,
+                allowedSubjectIds: null,
+                subjectIds: string.IsNullOrWhiteSpace(subjectId) ? null : new[] { subjectId },
+                topicIds: string.IsNullOrWhiteSpace(topicId) ? null : new[] { topicId },
+                difficultyId: difficultyId,
+                count: count,
+                ct: ct);
+
+        public async Task<List<Question>> SelectPracticeQuestionsWithAnswersAsync(
+            IEnumerable<string>? allowedCategoryIds,
+            IEnumerable<string>? allowedSubjectIds,
+            IEnumerable<string>? subjectIds,
+            IEnumerable<string>? topicIds,
+            string? difficultyId,
+            int count,
             CancellationToken ct = default)
         {
+            var allSubjectsTask = GetSubjectsAsync();
+            var allTopicsTask = GetTopicsAsync();
+            await Task.WhenAll(allSubjectsTask, allTopicsTask);
+            var allSubjects = await allSubjectsTask;
+            var allTopics = await allTopicsTask;
+
+            var allowedCats = (allowedCategoryIds ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToHashSet(StringComparer.Ordinal);
+            var allowedSubs = (allowedSubjectIds ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToHashSet(StringComparer.Ordinal);
+
+            var selectedSubs = (subjectIds ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToHashSet(StringComparer.Ordinal);
+            var selectedTops = (topicIds ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToHashSet(StringComparer.Ordinal);
+
             var fb = Builders<Question>.Filter;
             var filters = new List<FilterDefinition<Question>>
             {
@@ -2906,10 +3084,37 @@ namespace QuestionBankService.Services
                     fb.SizeGt(q => q.CorrectOptions, 0))
             };
 
-            if (!string.IsNullOrWhiteSpace(subjectId))
-                filters.Add(fb.Eq(q => q.SubjectId, subjectId.Trim()));
-            if (!string.IsNullOrWhiteSpace(topicId))
-                filters.Add(fb.Eq(q => q.TopicId, topicId.Trim()));
+            var scopeFilter = BuildAssignedScopeFilter(allowedCats, allowedSubs, allSubjects);
+            if (scopeFilter != null)
+                filters.Add(scopeFilter);
+
+            if (selectedTops.Count > 0 || selectedSubs.Count > 0)
+            {
+                var subTopicFilters = new List<FilterDefinition<Question>>();
+                if (selectedTops.Count > 0)
+                    subTopicFilters.Add(fb.In(q => q.TopicId, selectedTops));
+
+                if (selectedSubs.Count > 0)
+                {
+                    var subsWithExplicitTopics = allTopics
+                        .Where(t => selectedTops.Contains(t.Id) && !string.IsNullOrWhiteSpace(t.SubjectId))
+                        .Select(t => t.SubjectId)
+                        .ToHashSet(StringComparer.Ordinal);
+
+                    var wholeSubs = selectedSubs
+                        .Where(sid => !subsWithExplicitTopics.Contains(sid))
+                        .ToList();
+
+                    if (wholeSubs.Count > 0)
+                        subTopicFilters.Add(fb.In(q => q.SubjectId, wholeSubs));
+                }
+
+                if (subTopicFilters.Count == 1)
+                    filters.Add(subTopicFilters[0]);
+                else if (subTopicFilters.Count > 1)
+                    filters.Add(fb.Or(subTopicFilters));
+            }
+
             if (!string.IsNullOrWhiteSpace(difficultyId))
                 filters.Add(fb.Eq(q => q.DifficultyId, difficultyId.Trim()));
 

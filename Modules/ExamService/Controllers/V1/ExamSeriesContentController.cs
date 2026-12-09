@@ -342,7 +342,7 @@ public class ExamSeriesContentController : ControllerBase
         if (!await _seriesService.UserCanAccessSeriesContentAsync(series, userId, IsStaff(), ct))
             return Forbid();
 
-        return Ok(await _seriesService.GetPracticeCatalogAsync(ct));
+        return Ok(await _seriesService.GetPracticeCatalogAsync(series, ct));
     }
 
     [HttpPost("{seriesId}/practice/start")]

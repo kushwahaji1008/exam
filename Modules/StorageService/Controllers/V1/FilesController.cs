@@ -22,8 +22,10 @@ namespace StorageService.Controllers.V1
         private static readonly string[] AllowedImageExtensions = { ".jpg", ".jpeg", ".png", ".webp" };
         private static readonly string[] AllowedDocumentExtensions = { ".pdf" };
 
-        private const long MaxImageSize = 5 * 1024 * 1024; // 5 MB
-        private const long MaxPdfSize = 20 * 1024 * 1024;  // 20 MB
+        private const long MaxProfileImageSize = 200 * 1024; // 200 KB
+        private const long MaxThumbnailSize = 500 * 1024;    // 500 KB
+        private const long MultipartFormOverhead = 64 * 1024;
+        private const long MaxPdfSize = 20 * 1024 * 1024;    // 20 MB
 
         public FilesController(
             IStorageService storageService,
@@ -45,10 +47,16 @@ namespace StorageService.Controllers.V1
             User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
         private bool IsAdmin() => User.IsInRole("Admin") || User.IsInRole("SuperAdmin");
 
-        private async Task<(string? Url, IActionResult? Error)> UploadValidatedImageAsync(IFormFile? file, string folder, string ownerUserId)
+        private async Task<(string? Url, IActionResult? Error)> UploadValidatedImageAsync(
+            IFormFile? file,
+            string folder,
+            string ownerUserId,
+            long maxSizeBytes,
+            string label)
         {
             if (file == null || file.Length == 0) return (null, BadRequest(new { message = "No file uploaded." }));
-            if (file.Length > MaxImageSize) return (null, BadRequest(new { message = "Image size exceeds 5MB limit." }));
+            if (file.Length > maxSizeBytes)
+                return (null, BadRequest(new { message = $"{label} must be under {maxSizeBytes / 1024}KB." }));
 
             var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
             if (!AllowedImageExtensions.Contains(ext))
@@ -63,13 +71,18 @@ namespace StorageService.Controllers.V1
         }
 
         [HttpPost("upload-profile-image")]
-        [RequestSizeLimit(MaxImageSize)]
+        [RequestSizeLimit(MaxProfileImageSize + MultipartFormOverhead)]
         public async Task<IActionResult> UploadProfileImage(IFormFile file)
         {
             var userId = GetUserId();
             if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
 
-            var (url, error) = await UploadValidatedImageAsync(file, "profiles", userId);
+            var (url, error) = await UploadValidatedImageAsync(
+                file,
+                "profiles",
+                userId,
+                MaxProfileImageSize,
+                "Profile image size");
             if (error != null || url == null) return error ?? BadRequest(new { message = "Upload failed." });
 
             bool persistedOnProfile = false;
@@ -83,13 +96,18 @@ namespace StorageService.Controllers.V1
 
         [HttpPost("upload-thumbnail")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
-        [RequestSizeLimit(MaxImageSize)]
+        [RequestSizeLimit(MaxThumbnailSize + MultipartFormOverhead)]
         public async Task<IActionResult> UploadThumbnail(IFormFile file)
         {
             var userId = GetUserId();
             if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
 
-            var (url, error) = await UploadValidatedImageAsync(file, "thumbnails", userId);
+            var (url, error) = await UploadValidatedImageAsync(
+                file,
+                "thumbnails",
+                userId,
+                MaxThumbnailSize,
+                "Thumbnail image size");
             if (error != null || url == null) return error ?? BadRequest(new { message = "Upload failed." });
 
             return Ok(new { url, message = "Thumbnail uploaded successfully." });

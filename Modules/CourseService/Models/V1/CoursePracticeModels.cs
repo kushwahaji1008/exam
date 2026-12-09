@@ -16,8 +16,10 @@ public class CoursePracticeTestSession
     public string UserId { get; set; } = string.Empty;
 
     public string? SubjectId { get; set; }
+    public List<string> SubjectIds { get; set; } = new();
     public string? SubjectName { get; set; }
     public string? TopicId { get; set; }
+    public List<string> TopicIds { get; set; } = new();
     public string? TopicName { get; set; }
     public string? DifficultyId { get; set; }
 
@@ -78,7 +80,9 @@ public class CoursePracticeOptionItem
 public class StartCoursePracticeRequest
 {
     public string? SubjectId { get; set; }
+    public List<string>? SubjectIds { get; set; }
     public string? TopicId { get; set; }
+    public List<string>? TopicIds { get; set; }
     public string? DifficultyId { get; set; }
     public int QuestionCount { get; set; } = 10;
     public string? Language { get; set; }

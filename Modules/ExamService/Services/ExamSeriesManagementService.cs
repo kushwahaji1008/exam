@@ -56,6 +56,8 @@ namespace ExamService.Services
                 DiscountPrice = request.DiscountPrice,
                 IsPublished = request.IsPublished ?? false,
                 ExamIds = (request.ExamIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList(),
+                AssignedQuestionCategoryIds = CleanScopeIds(request.AssignedQuestionCategoryIds),
+                AssignedQuestionSubjectIds = CleanScopeIds(request.AssignedQuestionSubjectIds),
                 CreatedBy = userId,
                 CreatedAt = DateTime.UtcNow
             };
@@ -114,6 +116,14 @@ namespace ExamService.Services
                 var cleanExamIds = request.ExamIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
                 update = update.Set(s => s.ExamIds, cleanExamIds);
             }
+            if (request.AssignedQuestionCategoryIds != null)
+            {
+                update = update.Set(s => s.AssignedQuestionCategoryIds, CleanScopeIds(request.AssignedQuestionCategoryIds));
+            }
+            if (request.AssignedQuestionSubjectIds != null)
+            {
+                update = update.Set(s => s.AssignedQuestionSubjectIds, CleanScopeIds(request.AssignedQuestionSubjectIds));
+            }
 
             var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update);
             if (result.MatchedCount > 0 && _seriesPort != null)
@@ -121,6 +131,27 @@ namespace ExamService.Services
                 var updated = await GetSeriesByIdAsync(seriesId);
                 if (updated != null) await _seriesPort.SyncSeriesCatalogSqlAsync(updated);
             }
+            return result.MatchedCount > 0;
+        }
+
+        private static List<string> CleanScopeIds(IEnumerable<string>? ids) =>
+            (ids ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+        public async Task<bool> UpdateSeriesQuestionScopeAsync(
+            string seriesId,
+            IEnumerable<string>? categoryIds,
+            IEnumerable<string>? subjectIds,
+            CancellationToken ct = default)
+        {
+            var update = Builders<ExamSeries>.Update
+                .Set(s => s.AssignedQuestionCategoryIds, CleanScopeIds(categoryIds))
+                .Set(s => s.AssignedQuestionSubjectIds, CleanScopeIds(subjectIds))
+                .Set(s => s.UpdatedAt, DateTime.UtcNow);
+            var result = await _mongoDb.ExamSeries.UpdateOneAsync(s => s.SeriesId == seriesId, update, cancellationToken: ct);
             return result.MatchedCount > 0;
         }
 

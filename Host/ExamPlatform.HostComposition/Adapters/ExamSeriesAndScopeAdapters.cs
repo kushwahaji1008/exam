@@ -642,10 +642,16 @@ public sealed class ExamSeriesAccessAndContentAdapter : IExamSeriesAccessAndCont
         }
     }
 
-    public async Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(CancellationToken cancellationToken = default)
+    public Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(CancellationToken cancellationToken = default) =>
+        GetPracticeCatalogAsync(null, null, cancellationToken);
+
+    public async Task<SeriesPracticeCatalogDto> GetPracticeCatalogAsync(
+        IEnumerable<string>? allowedCategoryIds,
+        IEnumerable<string>? allowedSubjectIds,
+        CancellationToken cancellationToken = default)
     {
         var (subjects, topics, subCounts, topCounts, total) =
-            await _questionService.GetPracticeBankMetadataAsync(cancellationToken);
+            await _questionService.GetPracticeBankMetadataAsync(allowedCategoryIds, allowedSubjectIds, cancellationToken);
 
         var subjectList = subjects
             .Select(s => new SeriesPracticeSubjectInfo(s.Id, s.Name, s.CategoryId, subCounts.GetValueOrDefault(s.Id)))
@@ -662,15 +668,38 @@ public sealed class ExamSeriesAccessAndContentAdapter : IExamSeriesAccessAndCont
         return new SeriesPracticeCatalogDto(total, subjectList, topicList);
     }
 
-    public async Task<List<SeriesPracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+    public Task<List<SeriesPracticeSourceQuestion>> SelectPracticeQuestionsAsync(
         string? subjectId,
         string? topicId,
+        string? difficultyId,
+        int count,
+        CancellationToken cancellationToken = default) =>
+        SelectPracticeQuestionsAsync(
+            null,
+            null,
+            string.IsNullOrWhiteSpace(subjectId) ? null : new[] { subjectId },
+            string.IsNullOrWhiteSpace(topicId) ? null : new[] { topicId },
+            difficultyId,
+            count,
+            cancellationToken);
+
+    public async Task<List<SeriesPracticeSourceQuestion>> SelectPracticeQuestionsAsync(
+        IEnumerable<string>? allowedCategoryIds,
+        IEnumerable<string>? allowedSubjectIds,
+        IEnumerable<string>? subjectIds,
+        IEnumerable<string>? topicIds,
         string? difficultyId,
         int count,
         CancellationToken cancellationToken = default)
     {
         var selected = await _questionService.SelectPracticeQuestionsWithAnswersAsync(
-            subjectId, topicId, difficultyId, count, cancellationToken);
+            allowedCategoryIds,
+            allowedSubjectIds,
+            subjectIds,
+            topicIds,
+            difficultyId,
+            count,
+            cancellationToken);
 
         return selected.Select(q => new SeriesPracticeSourceQuestion(
             q.Id,

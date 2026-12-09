@@ -126,6 +126,29 @@ namespace ExamService.Controllers.V1
                 : StatusCode(statusCode, new { message });
         }
 
+        [HttpPut("{seriesId}/question-scope")]
+        [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+        public async Task<IActionResult> UpdateSeriesQuestionScope(
+            string seriesId,
+            [FromBody] UpdateSeriesQuestionScopeRequest request,
+            CancellationToken ct)
+        {
+            var series = await _seriesService.GetSeriesByIdAsync(seriesId);
+            if (series == null) return NotFound(new { message = "Exam series not found." });
+            var userId = ExamAuthorizationHelper.GetUserId(User) ?? string.Empty;
+            var role = ExamAuthorizationHelper.GetUserRole(User);
+            if (!await _seriesService.CanUserManageSeriesAsync(series, userId, role, "settings", ct)) return Forbid();
+
+            var updated = await _seriesService.UpdateSeriesQuestionScopeAsync(
+                series.SeriesId,
+                request?.CategoryIds,
+                request?.SubjectIds,
+                ct);
+            return updated
+                ? Ok(new { message = "Exam series practice question scope updated." })
+                : NotFound(new { message = "Exam series not found." });
+        }
+
         [HttpPost("{seriesId}/publish")]
         [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
         public async Task<IActionResult> PublishSeries(string seriesId, CancellationToken ct)
