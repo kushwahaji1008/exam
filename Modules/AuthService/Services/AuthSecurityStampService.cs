@@ -87,6 +87,7 @@ public sealed class AuthSecurityStampService : ITokenSecurityValidator
         await _cache.RemoveAsync(SecurityKey(userId), cancellationToken);
         var gen = await _cache.GetGenerationAsync("rbac", cancellationToken);
         await _cache.RemoveAsync($"auth:perms:v{gen}:{userId}", cancellationToken);
+        await _cache.RemoveAsync($"auth:effperms:v{gen}:{userId}", cancellationToken);
     }
 
     public async Task InvalidateRbacGenerationAsync(CancellationToken cancellationToken = default)

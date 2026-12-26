@@ -24,12 +24,21 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<AuthService.Services.AuthSecurityStampService>();
         services.AddScoped<AuthService.Services.AuthRelationalSyncService>();
         services.AddScoped<ITokenSecurityValidator>(sp => sp.GetRequiredService<AuthService.Services.AuthSecurityStampService>());
+        services.AddScoped<AuthService.Services.SecurityPolicyAndAlertsService>();
+        services.AddScoped<ISecurityPolicyProvider>(sp => sp.GetRequiredService<AuthService.Services.SecurityPolicyAndAlertsService>());
+        services.AddScoped<ISecurityAlertSink>(sp => sp.GetRequiredService<AuthService.Services.SecurityPolicyAndAlertsService>());
+        services.AddScoped<AuthService.Services.AuthPermissionAuthorizationService>();
+        services.AddScoped<IPermissionAuthorizationService>(sp => sp.GetRequiredService<AuthService.Services.AuthPermissionAuthorizationService>());
+        services.AddScoped<AuthService.Services.ReauthenticationService>();
+        services.AddScoped<IReauthenticationVerifier>(sp => sp.GetRequiredService<AuthService.Services.ReauthenticationService>());
         services.AddScoped<AuthService.Services.IReferralRewardHandler, AuthReferralRewardAdapter>();
         services.AddScoped<AuthService.Services.AuthenticationService>();
         services.AddScoped<AuthService.Services.UserService>();
         services.AddScoped<AuthService.Services.RoleService>();
         services.AddScoped<AuthService.Services.PermissionService>();
         services.AddScoped<AuthService.Services.AuditService>();
+        services.AddScoped<IPlatformAuditLogger>(sp => sp.GetRequiredService<AuthService.Services.AuditService>());
+        services.AddHostedService<AuthService.Services.SecurityAndRbacSeeder>();
 
         // --- ExamService ---
         services.AddSingleton<ExamService.Services.MongoDbService>();
@@ -140,6 +149,8 @@ public static class HostModuleRegistrationExtensions
         services.AddScoped<PlatformEngagementService.Services.StudyTrackingService>();
         services.AddScoped<IStudyActivityRecorderPort>(sp => sp.GetRequiredService<PlatformEngagementService.Services.StudyTrackingService>());
         services.AddScoped<PlatformEngagementService.Services.PresenceAndMonitoringService>();
+        services.AddScoped<PlatformEngagementService.Services.ActivityEventRecorderService>();
+        services.AddScoped<IActivityEventRecorder>(sp => sp.GetRequiredService<PlatformEngagementService.Services.ActivityEventRecorderService>());
 
         // --- Domain Integration Event Consumers ---
         services.AddScoped<AnalyticsIntegrationEventHandler>();
@@ -163,6 +174,7 @@ public static class HostModuleRegistrationExtensions
         services.AddHostedService<AttemptExpirationWorker>();
         services.AddHostedService<BackgroundJobWorker>();
         services.AddHostedService<PlatformEngagementService.Services.PresenceAndLeaderboardWorker>();
+        services.AddHostedService<MonitoringAggregationWorker>();
         return services;
     }
 }

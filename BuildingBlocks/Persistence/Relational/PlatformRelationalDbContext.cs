@@ -46,6 +46,21 @@ public sealed class PlatformRelationalDbContext : DbContext
     public DbSet<SqlTeacherAssignmentHistory> TeacherAssignmentHistory => Set<SqlTeacherAssignmentHistory>();
     public DbSet<SqlQuestionImportJobLog> QuestionImportJobLogs => Set<SqlQuestionImportJobLog>();
     public DbSet<SqlResponseSheetDownloadLog> ResponseSheetDownloadLogs => Set<SqlResponseSheetDownloadLog>();
+    public DbSet<SqlRoleDefinition> RoleDefinitions => Set<SqlRoleDefinition>();
+    public DbSet<SqlPermissionDefinition> PermissionDefinitions => Set<SqlPermissionDefinition>();
+    public DbSet<SqlRolePermission> RolePermissions => Set<SqlRolePermission>();
+    public DbSet<SqlUserRoleAssignment> UserRoleAssignments => Set<SqlUserRoleAssignment>();
+    public DbSet<SqlUserPermissionOverride> UserPermissionOverrides => Set<SqlUserPermissionOverride>();
+    public DbSet<SqlUserSessionRecord> UserSessions => Set<SqlUserSessionRecord>();
+    public DbSet<SqlMfaChallenge> MfaChallenges => Set<SqlMfaChallenge>();
+    public DbSet<SqlMfaEmailOtp> MfaEmailOtps => Set<SqlMfaEmailOtp>();
+    public DbSet<SqlSecurityPolicy> SecurityPolicies => Set<SqlSecurityPolicy>();
+    public DbSet<SqlApplicationSetting> ApplicationSettings => Set<SqlApplicationSetting>();
+    public DbSet<SqlImmutableAuditLog> ImmutableAuditLogs => Set<SqlImmutableAuditLog>();
+    public DbSet<SqlSecurityAlert> SecurityAlerts => Set<SqlSecurityAlert>();
+    public DbSet<SqlTrafficBucket> TrafficBuckets => Set<SqlTrafficBucket>();
+    public DbSet<SqlActivityEvent> ActivityEvents => Set<SqlActivityEvent>();
+    public DbSet<SqlSystemHealthSample> SystemHealthSamples => Set<SqlSystemHealthSample>();
 
     private bool IsPostgres => Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
 
@@ -209,6 +224,67 @@ public sealed class PlatformRelationalDbContext : DbContext
 
         var sheetLogs = MapTable<SqlResponseSheetDownloadLog>(modelBuilder, "results", "response_sheet_logs");
         sheetLogs.HasIndex(l => new { l.ResultId, l.UserId, l.DownloadedAtUtc });
+
+        // Dynamic RBAC, 2FA, Security Policies, Settings & Immutable Audit (auth_sec)
+        var roleDefs = MapTable<SqlRoleDefinition>(modelBuilder, "auth_sec", "role_definitions");
+        roleDefs.HasIndex(r => r.Name).IsUnique();
+
+        var permDefs = MapTable<SqlPermissionDefinition>(modelBuilder, "auth_sec", "permission_definitions");
+        permDefs.HasIndex(p => p.Name).IsUnique();
+
+        var rolePerms = MapTable<SqlRolePermission>(modelBuilder, "auth_sec", "role_permissions");
+        rolePerms.HasKey(rp => new { rp.RoleId, rp.PermissionId });
+        rolePerms.HasOne<SqlRoleDefinition>().WithMany().HasForeignKey(rp => rp.RoleId).OnDelete(DeleteBehavior.Cascade);
+        rolePerms.HasOne<SqlPermissionDefinition>().WithMany().HasForeignKey(rp => rp.PermissionId).OnDelete(DeleteBehavior.Cascade);
+
+        var userRoles = MapTable<SqlUserRoleAssignment>(modelBuilder, "auth_sec", "user_role_assignments");
+        userRoles.HasKey(ur => new { ur.UserId, ur.RoleId });
+        userRoles.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(ur => ur.UserId).OnDelete(DeleteBehavior.Cascade);
+        userRoles.HasOne<SqlRoleDefinition>().WithMany().HasForeignKey(ur => ur.RoleId).OnDelete(DeleteBehavior.Cascade);
+        userRoles.HasIndex(ur => ur.RoleId);
+
+        var userPermOverrides = MapTable<SqlUserPermissionOverride>(modelBuilder, "auth_sec", "user_permission_overrides");
+        userPermOverrides.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(o => o.UserId).OnDelete(DeleteBehavior.Cascade);
+        userPermOverrides.HasIndex(o => new { o.UserId, o.PermissionName }).IsUnique();
+
+        var userSessions = MapTable<SqlUserSessionRecord>(modelBuilder, "auth_sec", "user_sessions");
+        userSessions.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(s => s.UserId).OnDelete(DeleteBehavior.Cascade);
+        userSessions.HasIndex(s => new { s.UserId, s.IsActive, s.ExpiresAtUtc });
+        userSessions.HasIndex(s => new { s.IsActive, s.LastActivityAtUtc });
+
+        var mfaChallenges = MapTable<SqlMfaChallenge>(modelBuilder, "auth_sec", "mfa_challenges");
+        mfaChallenges.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(c => c.UserId).OnDelete(DeleteBehavior.Cascade);
+        mfaChallenges.HasIndex(c => c.TokenHash).IsUnique();
+        mfaChallenges.HasIndex(c => new { c.UserId, c.Purpose, c.ExpiresAtUtc });
+
+        var mfaEmailOtps = MapTable<SqlMfaEmailOtp>(modelBuilder, "auth_sec", "mfa_email_otps");
+        mfaEmailOtps.HasOne<SqlUserDirectory>().WithMany().HasForeignKey(o => o.UserId).OnDelete(DeleteBehavior.Cascade);
+        mfaEmailOtps.HasIndex(o => new { o.ChallengeId, o.ExpiresAtUtc });
+
+        MapTable<SqlSecurityPolicy>(modelBuilder, "auth_sec", "security_policies");
+        MapTable<SqlApplicationSetting>(modelBuilder, "auth_sec", "application_settings");
+
+        var immAudit = MapTable<SqlImmutableAuditLog>(modelBuilder, "auth_sec", "audit_logs_immutable");
+        immAudit.HasIndex(a => a.SequenceNumber).IsUnique();
+        immAudit.HasIndex(a => a.CreatedAtUtc);
+        immAudit.HasIndex(a => new { a.ActorUserId, a.CreatedAtUtc });
+        immAudit.HasIndex(a => new { a.Action, a.CreatedAtUtc });
+
+        // Monitoring schema
+        var secAlerts = MapTable<SqlSecurityAlert>(modelBuilder, "monitoring", "security_alerts");
+        secAlerts.HasIndex(a => new { a.Status, a.Severity, a.LastSeenAtUtc });
+        secAlerts.HasIndex(a => new { a.AlertType, a.LastSeenAtUtc });
+
+        var traffic = MapTable<SqlTrafficBucket>(modelBuilder, "monitoring", "traffic_buckets");
+        traffic.HasIndex(t => new { t.BucketStartUtc, t.HttpMethod, t.Endpoint }).IsUnique();
+        traffic.HasIndex(t => t.BucketStartUtc);
+
+        var actEvents = MapTable<SqlActivityEvent>(modelBuilder, "monitoring", "activity_events");
+        actEvents.HasIndex(e => e.OccurredAtUtc);
+        actEvents.HasIndex(e => new { e.UserId, e.OccurredAtUtc });
+
+        var healthSamples = MapTable<SqlSystemHealthSample>(modelBuilder, "monitoring", "system_health_samples");
+        healthSamples.HasIndex(h => h.CapturedAtUtc);
     }
 }
 

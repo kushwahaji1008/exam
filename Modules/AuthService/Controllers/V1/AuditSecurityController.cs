@@ -1,97 +1,95 @@
 using System.Security.Claims;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Authorization;
+using System.Text;
 using AuthService.Models;
 using AuthService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 
-namespace AuthService.Controllers.V1
+namespace AuthService.Controllers.V1;
+
+[ApiVersion("1.0")]
+[ApiController]
+[Route("api/v{version:apiVersion}/audit-security")]
+[Authorize]
+public class AuditSecurityController : ControllerBase
 {
-    [ApiVersion("1.0")]
-    [ApiController]
-    [Route("api/v{version:apiVersion}/audit-security")]
-    [Authorize(Roles = "Admin,SuperAdmin")] // Restrict to admin roles for audit compliance
-    public class AuditSecurityController : ControllerBase
+    private readonly AuditService _auditService;
+    private readonly ILogger<AuditSecurityController> _logger;
+    private readonly UserService? _userService;
+
+    public AuditSecurityController(
+        AuditService auditService,
+        ILogger<AuditSecurityController> logger,
+        UserService? userService = null)
     {
-        private readonly AuditService _auditService;
-        private readonly ILogger<AuditSecurityController> _logger;
-        private readonly UserService? _userService;
+        _auditService = auditService;
+        _logger = logger;
+        _userService = userService;
+    }
 
-        public AuditSecurityController(
-            AuditService auditService,
-            ILogger<AuditSecurityController> logger,
-            UserService? userService = null)
+    private string? GetCallerId() =>
+        User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+    private bool IsSuperAdmin() => User.IsInRole("SuperAdmin");
+
+    [HttpGet("audit-logs")]
+    [RequirePermission(PlatformPermissions.SecurityAuditView)]
+    public async Task<IActionResult> GetAllAuditLogs([FromQuery] AuditFilterRequest filter)
+    {
+        var logs = await _auditService.GetAllAuditLogsAsync(filter);
+        return Ok(logs);
+    }
+
+    [HttpGet("audit-logs/export")]
+    [RequirePermission(PlatformPermissions.ReportsExport)]
+    public async Task<IActionResult> ExportAuditLogs([FromQuery] AuditFilterRequest filter)
+    {
+        var csv = await _auditService.ExportAuditLogsCsvAsync(filter);
+        return File(Encoding.UTF8.GetBytes(csv), "text/csv; charset=utf-8", $"audit-logs-{DateTime.UtcNow:yyyyMMdd-HHmmss}.csv");
+    }
+
+    [HttpGet("audit-logs/{auditId}")]
+    [RequirePermission(PlatformPermissions.SecurityAuditView)]
+    public async Task<IActionResult> GetAuditLogById(string auditId)
+    {
+        var log = await _auditService.GetAuditLogByIdAsync(auditId);
+        if (log == null) return NotFound(new { message = "Audit log not found" });
+        return Ok(log);
+    }
+
+    [HttpGet("users/{userId}/audit-logs")]
+    [RequirePermission(PlatformPermissions.SecurityAuditView)]
+    public async Task<IActionResult> GetUserAuditLogs(string userId, [FromQuery] AuditFilterRequest filter)
+    {
+        if (!IsSuperAdmin() &&
+            !string.Equals(userId, GetCallerId(), StringComparison.Ordinal) &&
+            _userService != null)
         {
-            _auditService = auditService;
-            _logger = logger;
-            _userService = userService;
+            var targetRole = await _userService.GetUserRoleAsync(userId);
+            if (targetRole.HasValue && targetRole.Value is not (UserRole.Student or UserRole.Teacher))
+                return Forbid();
         }
 
-        private string? GetCallerId() =>
-            User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-        private bool IsSuperAdmin() => User.IsInRole("SuperAdmin");
+        var logs = await _auditService.GetUserAuditLogsAsync(userId, filter);
+        if (logs == null) return NotFound(new { message = "User not found or no logs available" });
+        return Ok(logs);
+    }
 
-        // ==========================================
-        // 1. AUDIT LOGS
-        // ==========================================
+    [HttpGet("security-events")]
+    [RequirePermission(PlatformPermissions.SecurityEventsView)]
+    public async Task<IActionResult> GetAllSecurityEvents([FromQuery] SecurityEventFilterRequest filter)
+    {
+        var events = await _auditService.GetAllSecurityEventsAsync(filter);
+        return Ok(events);
+    }
 
-        [HttpGet("audit-logs")]
-        public async Task<IActionResult> GetAllAuditLogs([FromQuery] AuditFilterRequest filter)
-        {
-            // TODO: Implement pagination, date range filtering, and action type filtering
-            var logs = await _auditService.GetAllAuditLogsAsync(filter);
-            return Ok(logs);
-        }
-
-        [HttpGet("audit-logs/{auditId}")]
-        public async Task<IActionResult> GetAuditLogById(string auditId)
-        {
-            var log = await _auditService.GetAuditLogByIdAsync(auditId);
-            if (log == null) return NotFound(new { message = "Audit log not found" });
-
-            return Ok(log);
-        }
-
-        [HttpGet("users/{userId}/audit-logs")]
-        public async Task<IActionResult> GetUserAuditLogs(string userId, [FromQuery] AuditFilterRequest filter)
-        {
-            if (!IsSuperAdmin() &&
-                !string.Equals(userId, GetCallerId(), StringComparison.Ordinal) &&
-                _userService != null)
-            {
-                var targetRole = await _userService.GetUserRoleAsync(userId);
-                if (targetRole.HasValue && targetRole.Value is not (UserRole.Student or UserRole.Teacher))
-                {
-                    return Forbid();
-                }
-            }
-
-            // Retrieves all actions performed BY the user, or actions performed ON the user
-            var logs = await _auditService.GetUserAuditLogsAsync(userId, filter);
-            if (logs == null) return NotFound(new { message = "User not found or no logs available" });
-
-            return Ok(logs);
-        }
-
-        // ==========================================
-        // 2. SECURITY EVENTS
-        // ==========================================
-
-        [HttpGet("security-events")]
-        [Authorize(Roles = "SuperAdmin")]
-        public async Task<IActionResult> GetAllSecurityEvents([FromQuery] SecurityEventFilterRequest filter)
-        {
-            var events = await _auditService.GetAllSecurityEventsAsync(filter);
-            return Ok(events);
-        }
-
-        [HttpGet("security-events/{eventId}")]
-        [Authorize(Roles = "SuperAdmin")]
-        public async Task<IActionResult> GetSecurityEventById(string eventId)
-        {
-            var securityEvent = await _auditService.GetSecurityEventByIdAsync(eventId);
-            if (securityEvent == null) return NotFound(new { message = "Security event not found" });
-
-            return Ok(securityEvent);
-        }
+    [HttpGet("security-events/{eventId}")]
+    [RequirePermission(PlatformPermissions.SecurityEventsView)]
+    public async Task<IActionResult> GetSecurityEventById(string eventId)
+    {
+        var securityEvent = await _auditService.GetSecurityEventByIdAsync(eventId);
+        if (securityEvent == null) return NotFound(new { message = "Security event not found" });
+        return Ok(securityEvent);
     }
 }

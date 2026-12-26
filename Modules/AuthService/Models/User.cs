@@ -40,9 +40,12 @@ namespace AuthService.Models
         [Required]
         public UserRole Role { get; set; } = UserRole.Student;
 
-        // Dynamic roles assigned by Admin (supports /roles endpoints)
+        // Dynamic roles assigned by SuperAdmin (supports /roles endpoints)
         public List<string> AssignedRoleIds { get; set; } = new();
         public List<string> Permissions { get; set; } = new();
+        public List<string> DirectPermissionAllows { get; set; } = new();
+        public List<string> DirectPermissionDenies { get; set; } = new();
+        public List<UserPermissionOverrideItem> PermissionOverrides { get; set; } = new();
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime? LastLoginAt { get; set; }
@@ -53,6 +56,11 @@ namespace AuthService.Models
         public bool IsPhoneVerified { get; set; } = false;
         public bool IsDeleted { get; set; } = false;
 
+        // Suspension metadata
+        public string? SuspendedReason { get; set; }
+        public DateTime? SuspendedAtUtc { get; set; }
+        public string? SuspendedByUserId { get; set; }
+
         // Security & Account Lockout
         public bool IsLocked { get; set; } = false;
         public int FailedLoginAttempts { get; set; } = 0;
@@ -62,8 +70,15 @@ namespace AuthService.Models
         // Multi-Factor Authentication (MFA)
         public bool MfaEnabled { get; set; } = false;
         public string? MfaSecret { get; set; }
+        public string? MfaPendingSecret { get; set; }
+        public string MfaMethod { get; set; } = "TOTP";
+        public DateTime? MfaEnrolledAtUtc { get; set; }
+        public DateTime? MfaLastVerifiedAtUtc { get; set; }
         public long? LastTotpTimeStep { get; set; }
+        /// <summary>Legacy plaintext recovery codes retained ONLY for one-way migration; cleared upon upgrade/regeneration.</summary>
         public List<string> MfaRecoveryCodes { get; set; } = new();
+        /// <summary>Salted SHA-256 hashes of single-use recovery codes (format: base64salt$base64hash).</summary>
+        public List<string> MfaRecoveryCodeHashes { get; set; } = new();
 
         // Profile details
         public string Gender { get; set; } = string.Empty;
@@ -111,10 +126,25 @@ namespace AuthService.Models
         public string RefreshToken { get; set; } = string.Empty;
         public DateTime Expiry { get; set; }
         public string? DeviceInfo { get; set; }
+        public string? UserAgent { get; set; }
         public string? IpAddress { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+        public DateTime LastActivityAtUtc { get; set; } = DateTime.UtcNow;
+        public bool MfaVerified { get; set; } = false;
+        public DateTime? RevokedAtUtc { get; set; }
     }
 
+    public class UserPermissionOverrideItem
+    {
+        public string PermissionName { get; set; } = string.Empty;
+        public string Effect { get; set; } = "Allow"; // Allow | Deny
+        public string? Reason { get; set; }
+        public string? GrantedByUserId { get; set; }
+        public DateTime? ExpiresAtUtc { get; set; }
+        public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    }
+
+    [BsonIgnoreExtraElements]
     public class Role
     {
         [BsonId]
@@ -124,9 +154,16 @@ namespace AuthService.Models
         [Required]
         public string Name { get; set; } = string.Empty;
         public string? Description { get; set; }
+        public bool IsSystem { get; set; } = false;
+        public bool RequireMfa { get; set; } = false;
+        public bool IsDefault { get; set; } = false;
+        public string? CreatedByUserId { get; set; }
+        public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+        public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
         public List<string> PermissionIds { get; set; } = new();
     }
 
+    [BsonIgnoreExtraElements]
     public class Permission
     {
         [BsonId]
@@ -135,7 +172,10 @@ namespace AuthService.Models
 
         [Required]
         public string Name { get; set; } = string.Empty;
+        public string Category { get; set; } = "General";
         public string? Description { get; set; }
+        public bool IsSystem { get; set; } = false;
+        public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     }
 
     // ==========================================
@@ -250,11 +290,12 @@ namespace AuthService.Models
     public class MfaVerifyRequest
     {
         [Required] public string Code { get; set; } = string.Empty;
+        public string? Password { get; set; }
     }
 
     public class MfaChallengeRequest
     {
-        [Required] public string UserId { get; set; } = string.Empty;
+        public string UserId { get; set; } = string.Empty;
         [Required] public string Code { get; set; } = string.Empty;
         public string? MfaChallengeToken { get; set; }
     }
@@ -288,6 +329,10 @@ namespace AuthService.Models
         public string? ProfilePicture { get; set; }
         public bool IsEmailVerified { get; set; }
         public bool MfaEnabled { get; set; }
+        public bool RequiresMandatoryMfa { get; set; }
+        public List<string> AssignedRoleIds { get; set; } = new();
+        public List<string> DynamicRoleNames { get; set; } = new();
+        public List<string> EffectivePermissions { get; set; } = new();
         public string? ReferralCode { get; set; }
         public string? ReferredByCode { get; set; }
         public bool ReferralRewarded { get; set; }
@@ -360,12 +405,15 @@ namespace AuthService.Models
     {
         [Required] public string Name { get; set; } = string.Empty;
         public string? Description { get; set; }
+        public bool RequireMfa { get; set; } = false;
+        public List<string>? PermissionIds { get; set; }
     }
 
     public class UpdateRoleRequest
     {
         [Required] public string Name { get; set; } = string.Empty;
         public string? Description { get; set; }
+        public bool? RequireMfa { get; set; }
     }
 
     public class AssignPermissionsRequest
@@ -376,12 +424,14 @@ namespace AuthService.Models
     public class CreatePermissionRequest
     {
         [Required] public string Name { get; set; } = string.Empty;
+        public string Category { get; set; } = "Custom";
         public string? Description { get; set; }
     }
 
     public class UpdatePermissionRequest
     {
         [Required] public string Name { get; set; } = string.Empty;
+        public string? Category { get; set; }
         public string? Description { get; set; }
     }
 
@@ -397,6 +447,10 @@ namespace AuthService.Models
         public DateTime? EndDate { get; set; }
         public string? ActionType { get; set; }
         public string? UserId { get; set; }
+        public string? ActorRole { get; set; }
+        public string? ResourceType { get; set; }
+        public string? Outcome { get; set; }
+        public string? Search { get; set; }
     }
 
     public class SecurityEventFilterRequest : AuditFilterRequest
@@ -404,19 +458,32 @@ namespace AuthService.Models
         public string? EventLevel { get; set; } // Info, Warning, Critical
     }
 
+    [BsonIgnoreExtraElements]
     public class AuditLog
     {
         [BsonId]
         [BsonRepresentation(BsonType.String)]
         public string Id { get; set; } = Guid.NewGuid().ToString();
+        public long SequenceNumber { get; set; }
         public string UserId { get; set; } = string.Empty;
+        public string ActorUserId { get; set; } = string.Empty;
+        public string ActorRole { get; set; } = "System";
         public string ActionType { get; set; } = string.Empty; // e.g., "UserCreated", "ProfileUpdated"
+        public string ResourceType { get; set; } = "System";
+        public string ResourceId { get; set; } = string.Empty;
+        public string Outcome { get; set; } = "Success"; // Success | Failure
         public string Details { get; set; } = string.Empty;
+        public string? BeforeJson { get; set; }
+        public string? AfterJson { get; set; }
         public string? IpAddress { get; set; }
         public string? UserAgent { get; set; }
+        public string? CorrelationId { get; set; }
+        public string PreviousHash { get; set; } = string.Empty;
+        public string RecordHash { get; set; } = string.Empty;
         public DateTime Timestamp { get; set; } = DateTime.UtcNow;
     }
 
+    [BsonIgnoreExtraElements]
     public class SecurityEvent
     {
         [BsonId]
@@ -427,6 +494,10 @@ namespace AuthService.Models
         public string EventLevel { get; set; } = "Info"; // Info, Warning, Critical
         public string Details { get; set; } = string.Empty;
         public string? IpAddress { get; set; }
+        public string? Endpoint { get; set; }
+        public string? CorrelationId { get; set; }
+        public string? MetadataJson { get; set; }
+        public bool Acknowledged { get; set; }
         public DateTime Timestamp { get; set; } = DateTime.UtcNow;
     }
 }

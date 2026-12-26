@@ -103,9 +103,28 @@ public class Phase7IntegrationTests : IClassFixture<ExamApiFactory>
         }
 
         var loginResp = await client.PostAsJsonAsync("/api/v1/auth/login", new { email, password });
-        loginResp.EnsureSuccessStatusCode();
+        JsonElement loginJson;
+        if (loginResp.StatusCode == HttpStatusCode.Unauthorized && role is UserRole.Admin or UserRole.SuperAdmin)
+        {
+            var challenge = await loginResp.Content.ReadFromJsonAsync<JsonElement>();
+            var enrollTok = challenge.GetProperty("mfaChallengeToken").GetString()!;
+            var startResp = await client.PostAsJsonAsync("/api/v1/auth/mfa/enroll/start", new { mfaChallengeToken = enrollTok });
+            startResp.EnsureSuccessStatusCode();
+            var secret = (await startResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("secret").GetString()!;
+            var confirmResp = await client.PostAsJsonAsync("/api/v1/auth/mfa/enroll/confirm", new
+            {
+                mfaChallengeToken = enrollTok,
+                code = AuthService.Services.TotpHelper.ComputeCode(secret, DateTime.UtcNow)
+            });
+            confirmResp.EnsureSuccessStatusCode();
+            loginJson = await confirmResp.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        else
+        {
+            loginResp.EnsureSuccessStatusCode();
+            loginJson = await loginResp.Content.ReadFromJsonAsync<JsonElement>();
+        }
 
-        var loginJson = await loginResp.Content.ReadFromJsonAsync<JsonElement>();
         var token = loginJson.GetProperty("token").GetString()!;
         var userId = loginJson.GetProperty("user").GetProperty("userId").GetString()!;
         return (token, userId, email);

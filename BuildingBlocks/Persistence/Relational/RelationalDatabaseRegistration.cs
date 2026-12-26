@@ -195,6 +195,12 @@ public static class RelationalDatabaseExtensions
             dirty = true;
         }
 
+        if (!await db.SecurityPolicies.AnyAsync(p => p.PolicyKey == "DEFAULT", cancellationToken))
+        {
+            db.SecurityPolicies.Add(new SqlSecurityPolicy());
+            dirty = true;
+        }
+
         if (dirty)
             await db.SaveChangesAsync(cancellationToken);
     }
@@ -240,6 +246,7 @@ public sealed class RelationalMigrationHostedService : IHostedService
                     CREATE SCHEMA IF NOT EXISTS "courses";
                     CREATE SCHEMA IF NOT EXISTS "qbank";
                     CREATE SCHEMA IF NOT EXISTS "results";
+                    CREATE SCHEMA IF NOT EXISTS "monitoring";
                     """,
                     cancellationToken);
                 var migrations = db.Database.GetMigrations();

@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PlatformEngagementService.Models;
@@ -52,7 +54,7 @@ public sealed class MonitoringController : ControllerBase
     }
 
     [HttpGet("monitoring/live")]
-    [Authorize(Roles = "Admin,SuperAdmin")]
+    [RequirePermission(PlatformPermissions.MonitoringUsersView)]
     public async Task<IActionResult> GetLiveMonitoring(
         [FromQuery] string? courseId = null,
         [FromQuery] string? seriesId = null,

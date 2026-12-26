@@ -66,16 +66,40 @@ public class RestoredFeaturesIntegrationTests : IClassFixture<ExamApiFactory>
         }
 
         var login = await rawClient.PostAsJsonAsync("/api/v1/auth/login", new { email, password });
-        login.EnsureSuccessStatusCode();
-        var json = await login.Content.ReadFromJsonAsync<JsonElement>();
+        JsonElement json;
+        string? enrolledSecret = null;
+        if (login.StatusCode == HttpStatusCode.Unauthorized && role is UserRole.Admin or UserRole.SuperAdmin)
+        {
+            var challenge = await login.Content.ReadFromJsonAsync<JsonElement>();
+            var enrollTok = challenge.GetProperty("mfaChallengeToken").GetString()!;
+            var startResp = await rawClient.PostAsJsonAsync("/api/v1/auth/mfa/enroll/start", new { mfaChallengeToken = enrollTok });
+            startResp.EnsureSuccessStatusCode();
+            enrolledSecret = (await startResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("secret").GetString()!;
+            var confirmResp = await rawClient.PostAsJsonAsync("/api/v1/auth/mfa/enroll/confirm", new
+            {
+                mfaChallengeToken = enrollTok,
+                code = AuthService.Services.TotpHelper.ComputeCode(enrolledSecret, DateTime.UtcNow)
+            });
+            confirmResp.EnsureSuccessStatusCode();
+            json = await confirmResp.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        else
+        {
+            login.EnsureSuccessStatusCode();
+            json = await login.Content.ReadFromJsonAsync<JsonElement>();
+        }
         var token = json.GetProperty("token").GetString()!;
         var userId = json.GetProperty("user").GetProperty("userId").GetString()!;
+        if (enrolledSecret != null)
+            _mfaSecrets[userId] = (enrolledSecret, password);
 
         var authed = _factory.CreateClient();
         authed.Timeout = TimeSpan.FromMinutes(6);
         authed.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return (authed, token, userId, email);
     }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Secret, string Password)> _mfaSecrets = new();
 
     [Fact]
     public async Task HelpRequest_ScopedTeacherReply_Statuses_And_Notifications_Work()
@@ -373,7 +397,7 @@ public class RestoredFeaturesIntegrationTests : IClassFixture<ExamApiFactory>
     [Fact]
     public async Task RolePortals_SuperAdminConnections_AdminIsolation_And_UserIsActive_Work()
     {
-        var (superAdmin, _, _, _) = await CreateAuthenticatedUserAsync(UserRole.SuperAdmin, "iso_sa");
+        var (superAdmin, _, superAdminId, _) = await CreateAuthenticatedUserAsync(UserRole.SuperAdmin, "iso_sa");
         var (adminA, _, adminAId, _) = await CreateAuthenticatedUserAsync(UserRole.Admin, "iso_aa");
         var (adminB, _, _, _) = await CreateAuthenticatedUserAsync(UserRole.Admin, "iso_ab");
         var (_, _, teacherAId, _) = await CreateAuthenticatedUserAsync(UserRole.Teacher, "iso_ta");
@@ -430,8 +454,14 @@ public class RestoredFeaturesIntegrationTests : IClassFixture<ExamApiFactory>
             amount = 500
         })).StatusCode);
 
-        // 4. Admins cannot delete roles (SuperAdmin-only) and cannot assign roles to other Admins/SuperAdmins
-        var customRoleResp = await adminA.PostAsJsonAsync("/api/v1/roles", new
+        // 4. Admins cannot create or delete roles (SuperAdmin-only) and cannot assign roles to other Admins/SuperAdmins
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminA.PostAsJsonAsync("/api/v1/roles", new
+        {
+            name = $"Grader_{Guid.NewGuid():N}"[..16],
+            description = "Blocked admin role creation"
+        })).StatusCode);
+
+        var customRoleResp = await superAdmin.PostAsJsonAsync("/api/v1/roles", new
         {
             name = $"Grader_{Guid.NewGuid():N}"[..16],
             description = "Scoped grader role"
@@ -441,7 +471,18 @@ public class RestoredFeaturesIntegrationTests : IClassFixture<ExamApiFactory>
 
         Assert.Equal(HttpStatusCode.Forbidden, (await adminB.PostAsync($"/api/v1/roles/{customRoleId}/users/{adminAId}", null)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await adminA.DeleteAsync($"/api/v1/roles/{customRoleId}")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await superAdmin.DeleteAsync($"/api/v1/roles/{customRoleId}")).StatusCode);
+
+        var (saSecret, saPassword) = _mfaSecrets[superAdminId];
+        var reauthResp = await superAdmin.PostAsJsonAsync("/api/v1/auth/reauthenticate", new
+        {
+            password = saPassword,
+            code = AuthService.Services.TotpHelper.ComputeCode(saSecret, DateTime.UtcNow)
+        });
+        reauthResp.EnsureSuccessStatusCode();
+        var reauthTok = (await reauthResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("reauthToken").GetString()!;
+        var delReq = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/roles/{customRoleId}");
+        delReq.Headers.Add("X-Reauth-Token", reauthTok);
+        Assert.Equal(HttpStatusCode.OK, (await superAdmin.SendAsync(delReq)).StatusCode);
 
         // 5. UserDto in paginated /users list exposes real IsActive state when deactivated
         (await superAdmin.PostAsync($"/api/v1/users/{teacherAId}/deactivate", null)).EnsureSuccessStatusCode();

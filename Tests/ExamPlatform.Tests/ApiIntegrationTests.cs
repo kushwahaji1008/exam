@@ -102,6 +102,21 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         _factory = factory;
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Secret, string Password)> _mfaSecrets = new();
+
+    private async Task<string> GetReauthTokenAsync(HttpClient authedClient, string userId)
+    {
+        var (secret, password) = _mfaSecrets[userId];
+        var resp = await authedClient.PostAsJsonAsync("/api/v1/auth/reauthenticate", new
+        {
+            password,
+            code = AuthService.Services.TotpHelper.ComputeCode(secret, DateTime.UtcNow)
+        });
+        resp.EnsureSuccessStatusCode();
+        var body = await resp.Content.ReadFromJsonAsync<JsonElement>();
+        return body.GetProperty("reauthToken").GetString()!;
+    }
+
     private async Task<(string UserId, string Token, string RefreshToken)> SeedAndLoginUserAsync(
         string email, UserRole role, string password = "Password123!")
     {
@@ -129,10 +144,33 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
 
         using var client = _factory.CreateClient();
         var resp = await client.PostAsJsonAsync("/api/v1/auth/login", new { email, password });
-        resp.EnsureSuccessStatusCode();
-        var doc = await resp.Content.ReadFromJsonAsync<JsonElement>();
+        JsonElement doc;
+        string? enrolledSecret = null;
+        if (resp.StatusCode == HttpStatusCode.Unauthorized && role is UserRole.Admin or UserRole.SuperAdmin)
+        {
+            var challenge = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            var enrollTok = challenge.GetProperty("mfaChallengeToken").GetString()!;
+            var startResp = await client.PostAsJsonAsync("/api/v1/auth/mfa/enroll/start", new { mfaChallengeToken = enrollTok });
+            startResp.EnsureSuccessStatusCode();
+            enrolledSecret = (await startResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("secret").GetString()!;
+            var confirmResp = await client.PostAsJsonAsync("/api/v1/auth/mfa/enroll/confirm", new
+            {
+                mfaChallengeToken = enrollTok,
+                code = AuthService.Services.TotpHelper.ComputeCode(enrolledSecret, DateTime.UtcNow)
+            });
+            confirmResp.EnsureSuccessStatusCode();
+            doc = await confirmResp.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        else
+        {
+            resp.EnsureSuccessStatusCode();
+            doc = await resp.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        var userId = doc.GetProperty("user").GetProperty("userId").GetString()!;
+        if (enrolledSecret != null)
+            _mfaSecrets[userId] = (enrolledSecret, password);
         return (
-            doc.GetProperty("user").GetProperty("userId").GetString()!,
+            userId,
             doc.GetProperty("token").GetString()!,
             doc.GetProperty("refreshToken").GetString()!
         );
@@ -209,22 +247,30 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var approveResp = await adminClient.PostAsync($"/api/v1/users/{teacherUserId}/approve", null);
         approveResp.EnsureSuccessStatusCode();
 
+        // Dynamic RBAC mutations are SuperAdmin-only; Admin gets 403 Forbidden
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PostAsJsonAsync("/api/v1/permissions", new { name = "exams.grade", description = "Can grade exams" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await adminClient.PostAsJsonAsync("/api/v1/roles", new { name = "Grader", description = "Grader role" })).StatusCode);
+
+        var (_, superAdminToken, _) = await SeedAndLoginUserAsync($"super_{Guid.NewGuid():N}@example.com", UserRole.SuperAdmin);
+        using var superAdminClient = _factory.CreateClient();
+        superAdminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", superAdminToken);
+
         // Create Permission & Role, Patch Role (tests JsonElement BSON fix), Assign Role to userId (tests u.UserId lookup fix)
-        var createPerm = await adminClient.PostAsJsonAsync("/api/v1/permissions", new { name = "exams.grade", description = "Can grade exams" });
+        var createPerm = await superAdminClient.PostAsJsonAsync("/api/v1/permissions", new { name = "exams.grade", description = "Can grade exams" });
         createPerm.EnsureSuccessStatusCode();
         var permId = (await createPerm.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("permissionId").GetString()!;
 
-        var createRole = await adminClient.PostAsJsonAsync("/api/v1/roles", new { name = "Grader", description = "Grader role" });
+        var createRole = await superAdminClient.PostAsJsonAsync("/api/v1/roles", new { name = "Grader", description = "Grader role" });
         createRole.EnsureSuccessStatusCode();
         var roleId = (await createRole.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("roleId").GetString()!;
 
-        var patchRole = await adminClient.PatchAsJsonAsync($"/api/v1/roles/{roleId}", new { description = "Updated grader role" });
+        var patchRole = await superAdminClient.PatchAsJsonAsync($"/api/v1/roles/{roleId}", new { description = "Updated grader role" });
         patchRole.EnsureSuccessStatusCode();
 
-        var assignPerm = await adminClient.PostAsJsonAsync($"/api/v1/roles/{roleId}/permissions", new { permissionIds = new[] { permId } });
+        var assignPerm = await superAdminClient.PostAsJsonAsync($"/api/v1/roles/{roleId}/permissions", new { permissionIds = new[] { permId } });
         assignPerm.EnsureSuccessStatusCode();
 
-        var assignRoleUser = await adminClient.PostAsync($"/api/v1/roles/{roleId}/users/{teacherUserId}", null);
+        var assignRoleUser = await superAdminClient.PostAsync($"/api/v1/roles/{roleId}/users/{teacherUserId}", null);
         assignRoleUser.EnsureSuccessStatusCode();
 
         // Now Teacher can log in
@@ -274,7 +320,8 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var mfaChallengeToken = mfaChallengePayload.GetProperty("mfaChallengeToken").GetString();
         Assert.False(string.IsNullOrEmpty(mfaChallengeToken));
 
-        var liveTotpCode = TotpHelper.ComputeCode(secret, DateTime.UtcNow);
+        // Enrollment consumed the current TOTP time step (replay prevention), so use the next 30s window step (+1 drift)
+        var liveTotpCode = TotpHelper.ComputeCode(secret, DateTime.UtcNow.AddSeconds(30));
 
         // Missing challenge token must be rejected
         var missingTokenMfa = await client.PostAsJsonAsync("/api/v1/auth/mfa/challenge", new
@@ -1827,7 +1874,7 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
             name = "Admin",
             description = "Attempt to shadow built-in Admin role"
         });
-        Assert.Equal(HttpStatusCode.BadRequest, createReservedRole.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, createReservedRole.StatusCode);
 
         // 2. QuestionBank: Formula-trigger export neutralization, self-approval block, and owner scoping
         var qCreate = await teacherAClient.PostAsJsonAsync("/api/v1/questions", new
@@ -3035,7 +3082,10 @@ public class ApiIntegrationTests : IClassFixture<ExamApiFactory>
         var customRoleResp = await superClient.PostAsJsonAsync("/api/v1/roles", new { name = $"Reviewer_{Guid.NewGuid():N}"[..16], description = "Custom role" });
         customRoleResp.EnsureSuccessStatusCode();
         var customRoleId = (await customRoleResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("roleId").GetString()!;
-        (await superClient.DeleteAsync($"/api/v1/roles/{customRoleId}")).EnsureSuccessStatusCode();
+        var reauthTok = await GetReauthTokenAsync(superClient, superId);
+        var delRoleReq = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/roles/{customRoleId}");
+        delRoleReq.Headers.Add("X-Reauth-Token", reauthTok);
+        (await superClient.SendAsync(delRoleReq)).EnsureSuccessStatusCode();
     }
 
     [Fact]

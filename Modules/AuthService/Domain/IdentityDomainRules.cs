@@ -13,6 +13,19 @@ public static class IdentityDomainRules
         "Student",
         "Teacher",
         "Admin",
+        "SuperAdmin",
+        "Security Manager",
+        "Monitoring Manager",
+        "Operations Manager",
+        "Developer",
+        "Support Manager"
+    };
+
+    private static readonly HashSet<string> ReservedBuiltInRoleNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Student",
+        "Teacher",
+        "Admin",
         "SuperAdmin"
     };
 
@@ -21,6 +34,113 @@ public static class IdentityDomainRules
 
     public static bool IsReservedSystemRoleName(string? roleName) =>
         !string.IsNullOrWhiteSpace(roleName) && ReservedSystemRoleNames.Contains(roleName.Trim());
+
+    public static bool IsBuiltInRoleName(string? roleName) =>
+        !string.IsNullOrWhiteSpace(roleName) && ReservedBuiltInRoleNames.Contains(roleName.Trim());
+
+    public static string GenerateOpaqueToken(int byteLength = 32) =>
+        Base64UrlEncode(RandomNumberGenerator.GetBytes(byteLength));
+
+    public static string HashTokenSha256(string rawToken) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawToken ?? string.Empty)));
+
+    public static string HashRecoveryCode(string plainCode)
+    {
+        var normalized = (plainCode ?? string.Empty).Trim().ToUpperInvariant();
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var hash = SHA256.HashData(Concat(salt, Encoding.UTF8.GetBytes(normalized)));
+        return $"{Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
+    }
+
+    public static bool VerifyRecoveryCodeHash(string plainCode, string? storedSaltedHash)
+    {
+        if (string.IsNullOrWhiteSpace(plainCode) || string.IsNullOrWhiteSpace(storedSaltedHash))
+            return false;
+
+        var parts = storedSaltedHash.Split('$');
+        if (parts.Length != 2) return false;
+
+        try
+        {
+            var salt = Convert.FromBase64String(parts[0]);
+            var expected = Convert.FromBase64String(parts[1]);
+            var normalized = plainCode.Trim().ToUpperInvariant();
+            var actual = SHA256.HashData(Concat(salt, Encoding.UTF8.GetBytes(normalized)));
+            return CryptographicOperations.FixedTimeEquals(actual, expected);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static string HashShortCode(string code, string saltContext)
+    {
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var payload = Encoding.UTF8.GetBytes($"{saltContext}:{(code ?? string.Empty).Trim()}");
+        var hash = SHA256.HashData(Concat(salt, payload));
+        return $"{Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
+    }
+
+    public static bool VerifyShortCodeHash(string code, string saltContext, string? storedSaltedHash)
+    {
+        if (string.IsNullOrWhiteSpace(code) || string.IsNullOrWhiteSpace(storedSaltedHash))
+            return false;
+
+        var parts = storedSaltedHash.Split('$');
+        if (parts.Length != 2) return false;
+
+        try
+        {
+            var salt = Convert.FromBase64String(parts[0]);
+            var expected = Convert.FromBase64String(parts[1]);
+            var payload = Encoding.UTF8.GetBytes($"{saltContext}:{code.Trim()}");
+            var actual = SHA256.HashData(Concat(salt, payload));
+            return CryptographicOperations.FixedTimeEquals(actual, expected);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static (bool Valid, string? ErrorMessage) ValidatePasswordPolicy(
+        string? password,
+        int minLength = 8,
+        bool requireUppercase = true,
+        bool requireLowercase = true,
+        bool requireDigit = true,
+        bool requireSymbol = false)
+    {
+        if (string.IsNullOrEmpty(password))
+            return (false, "Password is required.");
+
+        var effectiveMin = Math.Max(6, minLength);
+        if (password.Length < effectiveMin)
+            return (false, $"Password must be at least {effectiveMin} characters long.");
+
+        if (requireUppercase && !password.Any(char.IsUpper))
+            return (false, "Password must contain at least one uppercase letter.");
+
+        if (requireLowercase && !password.Any(char.IsLower))
+            return (false, "Password must contain at least one lowercase letter.");
+
+        if (requireDigit && !password.Any(char.IsDigit))
+            return (false, "Password must contain at least one digit.");
+
+        if (requireSymbol && !password.Any(c => !char.IsLetterOrDigit(c)))
+            return (false, "Password must contain at least one special character.");
+
+        return (true, null);
+    }
+
+    private static byte[] Concat(byte[] a, byte[] b)
+    {
+        var result = new byte[a.Length + b.Length];
+        Buffer.BlockCopy(a, 0, result, 0, a.Length);
+        Buffer.BlockCopy(b, 0, result, a.Length, b.Length);
+        return result;
+    }
 
     public static string CreateMfaChallengeToken(string userId, string jwtSigningKey, TimeSpan? lifetime = null)
     {

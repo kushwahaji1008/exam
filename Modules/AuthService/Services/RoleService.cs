@@ -10,11 +10,16 @@ namespace AuthService.Services
     {
         private readonly MongoDbService _mongoDb;
         private readonly AuthSecurityStampService? _securityStampService;
+        private readonly AuditService? _auditService;
 
-        public RoleService(MongoDbService mongoDb, AuthSecurityStampService? securityStampService = null)
+        public RoleService(
+            MongoDbService mongoDb,
+            AuthSecurityStampService? securityStampService = null,
+            AuditService? auditService = null)
         {
             _mongoDb = mongoDb;
             _securityStampService = securityStampService;
+            _auditService = auditService;
         }
 
         // ==========================================
@@ -23,26 +28,45 @@ namespace AuthService.Services
 
         public async Task<List<Role>> GetAllRolesAsync()
         {
-            return await _mongoDb.Roles.Find(_ => true).ToListAsync();
+            return await _mongoDb.Roles.Find(_ => true).SortByDescending(r => r.IsSystem).ThenBy(r => r.Name).ToListAsync();
         }
 
-        public async Task<(bool Success, string Message, string? RoleId)> CreateRoleAsync(CreateRoleRequest request)
+        public async Task<(bool Success, string Message, string? RoleId)> CreateRoleAsync(CreateRoleRequest request, string? actorUserId = null)
         {
             if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
                 return (false, "Cannot create custom roles matching reserved built-in system roles.", null);
 
-            // Check if role name already exists
-            var exists = await _mongoDb.Roles.Find(r => r.Name.ToLower() == request.Name.ToLower()).AnyAsync();
+            var exists = await _mongoDb.Roles.Find(r => r.Name.ToLower() == request.Name.Trim().ToLower()).AnyAsync();
             if (exists) return (false, "A role with this name already exists.", null);
 
+            var permIds = new List<string>();
+            if (request.PermissionIds != null && request.PermissionIds.Count > 0)
+            {
+                permIds = await _mongoDb.Permissions
+                    .Find(p => request.PermissionIds.Contains(p.Id))
+                    .Project(p => p.Id)
+                    .ToListAsync();
+            }
+
+            var now = DateTime.UtcNow;
             var role = new Role
             {
-                Name = request.Name,
+                Name = request.Name.Trim(),
                 Description = request.Description,
-                PermissionIds = new List<string>()
+                IsSystem = false,
+                IsDefault = false,
+                RequireMfa = request.RequireMfa,
+                CreatedByUserId = actorUserId,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+                PermissionIds = permIds
             };
 
             await _mongoDb.Roles.InsertOneAsync(role);
+            if (_securityStampService != null)
+                await _securityStampService.InvalidateRbacGenerationAsync();
+            if (_auditService != null)
+                await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RoleCreated", $"Created custom role '{role.Name}' (RequireMfa={role.RequireMfa}).", actorRole: "SuperAdmin", resourceType: "Role", resourceId: role.Id);
             return (true, "Role created successfully.", role.Id);
         }
 
@@ -51,22 +75,44 @@ namespace AuthService.Services
             return await _mongoDb.Roles.Find(r => r.Id == roleId).FirstOrDefaultAsync();
         }
 
-        public async Task<bool> UpdateRoleAsync(string roleId, UpdateRoleRequest request)
+        public async Task<bool> UpdateRoleAsync(string roleId, UpdateRoleRequest request, string? actorUserId = null)
         {
-            if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
+            var current = await _mongoDb.Roles.Find(r => r.Id == roleId).FirstOrDefaultAsync();
+            if (current == null) return false;
+
+            // Built-in system roles cannot be renamed or have mandatory MFA weakened for SuperAdmin/Admin
+            if (current.IsSystem && !string.Equals(current.Name, request.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (!current.IsSystem && IdentityDomainRules.IsReservedSystemRoleName(request.Name))
                 return false;
 
-            // Check if another role is already using this name
-            var existingRole = await _mongoDb.Roles.Find(r => r.Name.ToLower() == request.Name.ToLower() && r.Id != roleId).AnyAsync();
-            if (existingRole) return false; // Name conflict
+            var existingRole = await _mongoDb.Roles.Find(r => r.Name.ToLower() == request.Name.Trim().ToLower() && r.Id != roleId).AnyAsync();
+            if (existingRole) return false;
+
+            var requireMfa = request.RequireMfa ?? current.RequireMfa;
+            if (current.IsSystem && (current.Name.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase) || current.Name.Equals("Admin", StringComparison.OrdinalIgnoreCase)))
+                requireMfa = true;
 
             var update = Builders<Role>.Update
-                .Set(r => r.Name, request.Name)
-                .Set(r => r.Description, request.Description);
+                .Set(r => r.Name, current.IsSystem ? current.Name : request.Name.Trim())
+                .Set(r => r.Description, request.Description)
+                .Set(r => r.RequireMfa, requireMfa)
+                .Set(r => r.UpdatedAtUtc, DateTime.UtcNow);
 
             var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
-            if (result.MatchedCount > 0 && _securityStampService != null)
-                await _securityStampService.InvalidateRbacGenerationAsync();
+            if (result.MatchedCount > 0)
+            {
+                // If RequireMfa was newly enabled, revoke sessions of un-enrolled users holding this role!
+                if (!current.RequireMfa && requireMfa)
+                {
+                    await RevokeUnenrolledRoleMembersAsync(roleId);
+                }
+
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateRbacGenerationAsync();
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RoleUpdated", $"Updated role '{current.Name}' (RequireMfa={requireMfa}).", actorRole: "SuperAdmin", resourceType: "Role", resourceId: roleId);
+            }
             return result.MatchedCount > 0;
         }
 
@@ -114,17 +160,23 @@ namespace AuthService.Services
             }
         }
 
-        public async Task<bool> DeleteRoleAsync(string roleId)
+        public async Task<bool> DeleteRoleAsync(string roleId, string? actorUserId = null)
         {
-            // Optional Safety Check: Ensure no users currently hold this role before deleting
+            var role = await _mongoDb.Roles.Find(r => r.Id == roleId).FirstOrDefaultAsync();
+            if (role == null || role.IsSystem) return false;
+
             var usersWithRole = await _mongoDb.Users.Find(u => u.AssignedRoleIds.Contains(roleId) && !u.IsDeleted).AnyAsync();
             if (usersWithRole)
-            {
-                // Refuse to delete if it's currently assigned to active users
-                return false; 
-            }
+                return false;
 
             var result = await _mongoDb.Roles.DeleteOneAsync(r => r.Id == roleId);
+            if (result.DeletedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateRbacGenerationAsync();
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RoleDeleted", $"Deleted custom role '{role.Name}'.", actorRole: "SuperAdmin", resourceType: "Role", resourceId: roleId);
+            }
             return result.DeletedCount > 0;
         }
 
@@ -132,30 +184,52 @@ namespace AuthService.Services
         // 2. USER-ROLE MAPPING
         // ==========================================
 
-        public async Task<bool> AssignRoleToUserAsync(string roleId, string userId)
+        public async Task<bool> AssignRoleToUserAsync(string roleId, string userId, string? actorUserId = null)
         {
-            var roleExists = await _mongoDb.Roles.Find(r => r.Id == roleId).AnyAsync();
-            if (!roleExists) return false;
+            var role = await _mongoDb.Roles.Find(r => r.Id == roleId).FirstOrDefaultAsync();
+            if (role == null) return false;
+
+            var user = await _mongoDb.Users.Find(u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted).FirstOrDefaultAsync();
+            if (user == null) return false;
 
             var update = Builders<User>.Update.AddToSet(u => u.AssignedRoleIds, roleId);
+            // If promoted to a mandatory-MFA role while not yet enrolled, immediately revoke active sessions!
+            if (role.RequireMfa && !user.MfaEnabled)
+            {
+                update = update
+                    .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                    .Set(u => u.Sessions, new List<ActiveSession>());
+            }
+
             var result = await _mongoDb.Users.UpdateOneAsync(
                 u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted,
                 update);
 
-            if (result.MatchedCount > 0 && _securityStampService != null)
-                await _securityStampService.InvalidateUserAsync(userId);
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(user.UserId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RoleAssignedToUser", $"Assigned role '{role.Name}' to user {user.UserId}.", actorRole: "SuperAdmin", resourceType: "User", resourceId: user.UserId);
+            }
             return result.MatchedCount > 0;
         }
 
-        public async Task<bool> RemoveRoleFromUserAsync(string roleId, string userId)
+        public async Task<bool> RemoveRoleFromUserAsync(string roleId, string userId, string? actorUserId = null)
         {
+            var role = await _mongoDb.Roles.Find(r => r.Id == roleId).FirstOrDefaultAsync();
             var update = Builders<User>.Update.Pull(u => u.AssignedRoleIds, roleId);
             var result = await _mongoDb.Users.UpdateOneAsync(
                 u => (u.UserId == userId || u.Id == userId) && !u.IsDeleted,
                 update);
 
-            if (result.ModifiedCount > 0 && _securityStampService != null)
-                await _securityStampService.InvalidateUserAsync(userId);
+            if (result.ModifiedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(userId);
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RoleRemovedFromUser", $"Removed role '{role?.Name ?? roleId}' from user {userId}.", actorRole: "SuperAdmin", resourceType: "User", resourceId: userId);
+            }
             return result.ModifiedCount > 0;
         }
 
@@ -171,20 +245,16 @@ namespace AuthService.Services
             if (role.PermissionIds == null || !role.PermissionIds.Any())
                 return new List<Permission>();
 
-            // Fetch the actual permission objects based on the IDs stored in the role
-            var permissions = await _mongoDb.Permissions
+            return await _mongoDb.Permissions
                 .Find(p => role.PermissionIds.Contains(p.Id))
                 .ToListAsync();
-
-            return permissions;
         }
 
-        public async Task<bool> AssignPermissionsToRoleAsync(string roleId, List<string> permissionIds)
+        public async Task<bool> AssignPermissionsToRoleAsync(string roleId, List<string> permissionIds, string? actorUserId = null)
         {
             var roleExists = await _mongoDb.Roles.Find(r => r.Id == roleId).AnyAsync();
             if (!roleExists) return false;
 
-            // Verify that the permission IDs actually exist in the DB (optional but recommended)
             var existingPermissions = await _mongoDb.Permissions
                 .Find(p => permissionIds.Contains(p.Id))
                 .Project(p => p.Id)
@@ -192,24 +262,78 @@ namespace AuthService.Services
 
             if (!existingPermissions.Any()) return false;
 
-            // AddToSetEach ensures no duplicates are added to the PermissionIds array
-            var update = Builders<Role>.Update.AddToSetEach(r => r.PermissionIds, existingPermissions);
+            var update = Builders<Role>.Update
+                .AddToSetEach(r => r.PermissionIds, existingPermissions)
+                .Set(r => r.UpdatedAtUtc, DateTime.UtcNow);
             var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
-            if (result.ModifiedCount > 0 && _securityStampService != null)
-                await _securityStampService.InvalidateRbacGenerationAsync();
-            
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateRbacGenerationAsync();
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RolePermissionsAssigned", $"Added {existingPermissions.Count} permission(s) to role {roleId}.", actorRole: "SuperAdmin", resourceType: "Role", resourceId: roleId);
+            }
+            return result.MatchedCount > 0;
+        }
+
+        public async Task<bool> ReplacePermissionsOnRoleAsync(string roleId, List<string> permissionIds, string? actorUserId = null)
+        {
+            var role = await _mongoDb.Roles.Find(r => r.Id == roleId).FirstOrDefaultAsync();
+            if (role == null) return false;
+
+            var validIds = permissionIds.Count > 0
+                ? await _mongoDb.Permissions.Find(p => permissionIds.Contains(p.Id)).Project(p => p.Id).ToListAsync()
+                : new List<string>();
+
+            var result = await _mongoDb.Roles.UpdateOneAsync(
+                r => r.Id == roleId,
+                Builders<Role>.Update
+                    .Set(r => r.PermissionIds, validIds.Distinct().ToList())
+                    .Set(r => r.UpdatedAtUtc, DateTime.UtcNow));
+
+            if (result.MatchedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateRbacGenerationAsync();
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RolePermissionsReplaced", $"Synced {validIds.Count} permission(s) on role '{role.Name}'.", actorRole: "SuperAdmin", resourceType: "Role", resourceId: roleId);
+            }
+            return result.MatchedCount > 0;
+        }
+
+        public async Task<bool> RemovePermissionFromRoleAsync(string roleId, string permissionId, string? actorUserId = null)
+        {
+            var update = Builders<Role>.Update
+                .Pull(r => r.PermissionIds, permissionId)
+                .Set(r => r.UpdatedAtUtc, DateTime.UtcNow);
+            var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
+            if (result.ModifiedCount > 0)
+            {
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateRbacGenerationAsync();
+                if (_auditService != null)
+                    await _auditService.LogAuditAsync(actorUserId ?? "SuperAdmin", "RolePermissionRemoved", $"Removed permission {permissionId} from role {roleId}.", actorRole: "SuperAdmin", resourceType: "Role", resourceId: roleId);
+            }
             return result.ModifiedCount > 0;
         }
 
-        public async Task<bool> RemovePermissionFromRoleAsync(string roleId, string permissionId)
+        private async Task RevokeUnenrolledRoleMembersAsync(string roleId)
         {
-            // Pull removes the specific permissionId from the array
-            var update = Builders<Role>.Update.Pull(r => r.PermissionIds, permissionId);
-            var result = await _mongoDb.Roles.UpdateOneAsync(r => r.Id == roleId, update);
-            if (result.ModifiedCount > 0 && _securityStampService != null)
-                await _securityStampService.InvalidateRbacGenerationAsync();
-            
-            return result.ModifiedCount > 0;
+            var filter = Builders<User>.Filter.And(
+                Builders<User>.Filter.AnyEq(u => u.AssignedRoleIds, roleId),
+                Builders<User>.Filter.Eq(u => u.MfaEnabled, false),
+                Builders<User>.Filter.Eq(u => u.IsDeleted, false));
+            var users = await _mongoDb.Users.Find(filter).Project(u => u.UserId).ToListAsync();
+            foreach (var uid in users)
+            {
+                await _mongoDb.Users.UpdateOneAsync(
+                    u => u.UserId == uid,
+                    Builders<User>.Update
+                        .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                        .Set(u => u.Sessions, new List<ActiveSession>()));
+                if (_securityStampService != null)
+                    await _securityStampService.InvalidateUserAsync(uid);
+            }
         }
     }
 }

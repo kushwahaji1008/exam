@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.RateLimiting;
 using AuthService.Models;
 using AuthService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
 using ExamPlatform.BuildingBlocks.Security;
 using System.Security.Claims;
 
@@ -17,18 +18,24 @@ namespace AuthService.Controllers.V1
         private readonly IPhoneService _phoneService;
         private readonly ILogger<AuthController> _logger;
         private readonly ICurrentUser? _currentUser;
+        private readonly IPermissionAuthorizationService? _permissionService;
 
         public AuthController(
             AuthenticationService authService,
             IPhoneService phoneService,
             ILogger<AuthController> logger,
-            ICurrentUser? currentUser = null)
+            ICurrentUser? currentUser = null,
+            IPermissionAuthorizationService? permissionService = null)
         {
             _authService = authService;
             _phoneService = phoneService;
             _logger = logger;
             _currentUser = currentUser;
+            _permissionService = permissionService;
         }
+
+        private string? GetClientIp() => HttpContext?.Connection?.RemoteIpAddress?.ToString();
+        private string? GetUserAgent() => Request?.Headers["User-Agent"].ToString();
 
         // Helper to extract User ID from claims
         private string? GetCurrentUserId() =>
@@ -55,14 +62,65 @@ namespace AuthService.Controllers.V1
             var (success, message, token, refreshToken, userDto) = await _authService.LoginAsync(request);
             if (!success)
             {
-                if (message == "MFA_REQUIRED")
+                if (message == "MFA_REQUIRED" && userDto != null)
                 {
-                    var mfaChallengeToken = userDto != null ? _authService.IssueMfaChallengeToken(userDto.UserId) : null;
-                    return Unauthorized(new { message = "MFA_REQUIRED", requiresMfa = true, userId = userDto?.UserId, mfaChallengeToken });
+                    var challengeToken = await _authService.CreatePersistedMfaChallengeAsync(userDto.UserId, "Verify", GetClientIp(), TimeSpan.FromMinutes(5));
+                    return Unauthorized(new
+                    {
+                        message = "MFA_REQUIRED",
+                        requiresMfa = true,
+                        requiresMfaEnrollment = false,
+                        mfaStatus = "verify_required",
+                        userId = userDto.UserId,
+                        mfaChallengeToken = challengeToken,
+                        methods = new[] { "totp", "recovery_code", "email_otp" },
+                        expiresAtUtc = DateTime.UtcNow.AddMinutes(5)
+                    });
+                }
+                if (message == "MFA_ENROLLMENT_REQUIRED" && userDto != null)
+                {
+                    var enrollToken = await _authService.CreatePersistedMfaChallengeAsync(userDto.UserId, "Enroll", GetClientIp(), TimeSpan.FromMinutes(10));
+                    return Unauthorized(new
+                    {
+                        message = "MFA_ENROLLMENT_REQUIRED",
+                        requiresMfa = true,
+                        requiresMfaEnrollment = true,
+                        mfaStatus = "enrollment_required",
+                        userId = userDto.UserId,
+                        mfaChallengeToken = enrollToken,
+                        methods = new[] { "totp" },
+                        expiresAtUtc = DateTime.UtcNow.AddMinutes(10)
+                    });
                 }
                 return Unauthorized(new { message });
             }
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
+        }
+
+        [HttpPost("reauthenticate")]
+        [Authorize]
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> Reauthenticate([FromBody] ReauthenticateRequest request)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+
+            var (success, message, reauthToken, expiresAtUtc) = await _authService.ReauthenticateAsync(userId, request.Password, request.Code, GetClientIp());
+            if (!success) return Unauthorized(new { message });
+            return Ok(new { message, reauthToken, expiresAtUtc });
+        }
+
+        [HttpGet("me/effective-permissions")]
+        [Authorize]
+        public async Task<IActionResult> GetMyEffectivePermissions()
+        {
+            var userId = GetCurrentUserId();
+            if (string.IsNullOrEmpty(userId)) return Unauthorized();
+            if (_permissionService == null) return Ok(new { userId, effectivePermissions = Array.Empty<string>() });
+
+            var eff = await _permissionService.GetEffectivePermissionsAsync(userId);
+            return Ok(eff);
         }
 
         [HttpPost("logout")]
@@ -234,7 +292,7 @@ namespace AuthService.Controllers.V1
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
             var success = await _authService.DeleteUserAsync(userId);
-            return success ? Ok(new { message = "Account deleted" }) : BadRequest();
+            return success ? Ok(new { message = "Account deleted" }) : Conflict(new { message = "Account could not be deleted (for example, the last active SuperAdmin cannot be deleted)." });
         }
 
         [HttpGet("me/profile")]
@@ -465,6 +523,34 @@ namespace AuthService.Controllers.V1
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
+        [HttpPost("mfa/enroll/start")]
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> StartMandatoryMfaEnrollment([FromBody] MfaEnrollStartRequest request)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (success, message, secret, qrCodeUrl, accountName) = await _authService.StartMandatoryMfaEnrollmentAsync(request.MfaChallengeToken);
+            if (!success) return Unauthorized(new { message });
+            return Ok(new { message, secret, qrCodeUrl, issuer = "ExamSolutionX", accountName });
+        }
+
+        [HttpPost("mfa/enroll/confirm")]
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> ConfirmMandatoryMfaEnrollment([FromBody] MfaEnrollConfirmRequest request)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (success, message, token, refreshToken, userDto, recoveryCodes) =
+                await _authService.ConfirmMandatoryMfaEnrollmentAsync(request.MfaChallengeToken, request.Code, GetClientIp(), GetUserAgent());
+            if (!success) return Unauthorized(new { message });
+            return Ok(new
+            {
+                message,
+                token,
+                refreshToken,
+                user = userDto,
+                recoveryCodes
+            });
+        }
+
         [HttpPost("mfa/enable")]
         [Authorize]
         [EnableRateLimiting("auth")]
@@ -472,9 +558,9 @@ namespace AuthService.Controllers.V1
         {
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
-            var (success, message) = await _authService.EnableMfaAsync(userId, request.Code);
+            var (success, message, recoveryCodes) = await _authService.EnableMfaWithRecoveryCodesAsync(userId, request.Code);
 
-            return success ? Ok(new { message }) : BadRequest(new { message });
+            return success ? Ok(new { message, recoveryCodes }) : BadRequest(new { message });
         }
 
         [HttpPost("mfa/disable")]
@@ -484,8 +570,9 @@ namespace AuthService.Controllers.V1
         {
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
-            var (success, message) = await _authService.DisableMfaAsync(userId, request.Code);
+            var (success, forbidden, message) = await _authService.DisableMfaSecureAsync(userId, request.Code, request.Password);
 
+            if (forbidden) return StatusCode(StatusCodes.Status403Forbidden, new { message });
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
 
@@ -493,9 +580,29 @@ namespace AuthService.Controllers.V1
         [EnableRateLimiting("auth")]
         public async Task<IActionResult> MfaChallenge([FromBody] MfaChallengeRequest request)
         {
-            // Note: Not [Authorize] because the user is currently trying to log in
-            var (success, message, token, refreshToken, userDto) = await _authService.MfaChallengeAsync(request.UserId, request.Code, request.MfaChallengeToken);
+            var (success, message, token, refreshToken, userDto) =
+                await _authService.MfaChallengeAsync(request.UserId, request.Code, request.MfaChallengeToken, GetClientIp(), GetUserAgent());
 
+            if (!success) return Unauthorized(new { message });
+            return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
+        }
+
+        [HttpPost("mfa/email-otp/send")]
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> SendEmailMfaOtp([FromBody] MfaEmailOtpSendRequest request)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (success, message) = await _authService.SendEmailMfaOtpAsync(request.MfaChallengeToken, GetClientIp());
+            return success ? Ok(new { message }) : BadRequest(new { message });
+        }
+
+        [HttpPost("mfa/email-otp/verify")]
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> VerifyEmailMfaOtp([FromBody] MfaEmailOtpVerifyRequest request)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var (success, message, token, refreshToken, userDto) =
+                await _authService.VerifyEmailMfaOtpAsync(request.MfaChallengeToken, request.Code, GetClientIp(), GetUserAgent());
             if (!success) return Unauthorized(new { message });
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
         }
@@ -506,30 +613,32 @@ namespace AuthService.Controllers.V1
         {
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
-            var codes = await _authService.GetRecoveryCodesAsync(userId);
+            var summary = await _authService.GetRecoveryCodesSummaryAsync(userId);
 
-            if (codes == null || !codes.Any()) return BadRequest(new { message = "MFA is not enabled or codes not found." });
-            return Ok(new { codes });
+            if (summary == null) return BadRequest(new { message = "MFA is not enabled." });
+            return Ok(summary);
         }
 
         [HttpPost("mfa/recovery-codes/regenerate")]
         [Authorize]
-        public async Task<IActionResult> RegenerateRecoveryCodes()
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> RegenerateRecoveryCodes([FromBody] MfaStepUpRequest request)
         {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
             var userId = GetCurrentUserId();
             if (string.IsNullOrEmpty(userId)) return Unauthorized();
-            var (success, message, codes) = await _authService.RegenerateRecoveryCodesAsync(userId);
+            var (success, message, codes) = await _authService.RegenerateRecoveryCodesSecureAsync(userId, request.Password, request.Code);
 
             if (!success) return BadRequest(new { message });
-            return Ok(new { codes });
+            return Ok(new { message, codes });
         }
 
         [HttpPost("mfa/recovery-codes/verify")]
         [EnableRateLimiting("auth")]
         public async Task<IActionResult> VerifyRecoveryCode([FromBody] MfaChallengeRequest request)
         {
-            // Note: Also used during login, so no [Authorize] tag
-            var (success, message, token, refreshToken, userDto) = await _authService.VerifyRecoveryCodeAsync(request.UserId, request.Code, request.MfaChallengeToken);
+            var (success, message, token, refreshToken, userDto) =
+                await _authService.VerifyRecoveryCodeAsync(request.UserId, request.Code, request.MfaChallengeToken, GetClientIp(), GetUserAgent());
 
             if (!success) return Unauthorized(new { message });
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });

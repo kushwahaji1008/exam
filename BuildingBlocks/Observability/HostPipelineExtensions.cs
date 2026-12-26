@@ -34,6 +34,9 @@ public static class BuildingBlocksServiceCollectionExtensions
         services.AddSingleton<IDateTimeProvider, SystemDateTimeProvider>();
         services.AddScoped<ICurrentUser, HttpContextCurrentUser>();
         services.AddScoped<IResourceAuthorizationService, ResourceOwnershipAuthorizationService>();
+        services.AddDynamicPermissionAuthorization();
+        services.AddSingleton<ITrafficTelemetryStore, TrafficMonitoringService>();
+        services.AddSingleton<ISystemHealthProvider, SystemHealthService>();
 
         services.AddScoped<ICqrsDispatcher, NativeCqrsDispatcher>();
         services.AddScoped(typeof(IPipelineBehavior<,>), typeof(ValidationPipelineBehavior<,>));

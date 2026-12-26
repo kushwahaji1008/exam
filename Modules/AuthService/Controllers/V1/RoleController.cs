@@ -1,168 +1,175 @@
+using System.Security.Claims;
 using AuthService.Domain;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Authorization;
 using AuthService.Models;
 using AuthService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 
-namespace AuthService.Controllers.V1
+namespace AuthService.Controllers.V1;
+
+[ApiVersion("1.0")]
+[ApiController]
+[Route("api/v{version:apiVersion}/roles")]
+[Authorize]
+public class RoleController : ControllerBase
 {
-    [ApiVersion("1.0")]
-    [ApiController]
-    [Route("api/v{version:apiVersion}/roles")]
-    [Authorize(Roles = "Admin,SuperAdmin")]
-    public class RoleController : ControllerBase
+    private readonly RoleService _roleService;
+    private readonly IReauthenticationVerifier? _reauthVerifier;
+    private readonly ILogger<RoleController> _logger;
+
+    public RoleController(
+        RoleService roleService,
+        ILogger<RoleController> logger,
+        IReauthenticationVerifier? reauthVerifier = null)
     {
-        private readonly RoleService _roleService;
-        private readonly UserService? _userService;
-        private readonly ILogger<RoleController> _logger;
+        _roleService = roleService;
+        _logger = logger;
+        _reauthVerifier = reauthVerifier;
+    }
 
-        public RoleController(RoleService roleService, ILogger<RoleController> logger, UserService? userService = null)
-        {
-            _roleService = roleService;
-            _userService = userService;
-            _logger = logger;
-        }
+    private string? GetActorId() =>
+        User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
-        private bool CallerIsSuperAdmin() => User.IsInRole("SuperAdmin");
+    private async Task<IActionResult?> CheckReauthIfRequiredAsync()
+    {
+        if (_reauthVerifier == null) return null;
+        var actorId = GetActorId();
+        var token = Request.Headers[IReauthenticationVerifier.HeaderName].FirstOrDefault();
+        if (string.IsNullOrEmpty(actorId) || !await _reauthVerifier.ValidateReauthTokenAsync(actorId, token))
+            return StatusCode(StatusCodes.Status403Forbidden, new { code = "REAUTH_REQUIRED", message = "Strong re-authentication is required for this critical action." });
+        return null;
+    }
 
-        // ==========================================
-        // 1. CORE ROLE CRUD OPERATIONS
-        // ==========================================
+    [HttpGet]
+    [RequirePermission(PlatformPermissions.RolesView)]
+    public async Task<IActionResult> GetAllRoles()
+    {
+        var roles = await _roleService.GetAllRolesAsync();
+        return Ok(roles);
+    }
 
-        [HttpGet]
-        public async Task<IActionResult> GetAllRoles()
-        {
-            var roles = await _roleService.GetAllRolesAsync();
-            return Ok(roles);
-        }
+    [HttpGet("{roleId}")]
+    [RequirePermission(PlatformPermissions.RolesView)]
+    public async Task<IActionResult> GetRoleById(string roleId)
+    {
+        var role = await _roleService.GetRoleByIdAsync(roleId);
+        if (role == null) return NotFound(new { message = "Role not found" });
+        return Ok(role);
+    }
 
-        private async Task<bool> IsRestrictedTargetUserAsync(string userId)
-        {
-            if (CallerIsSuperAdmin() || _userService == null) return false;
-            var targetRole = await _userService.GetUserRoleAsync(userId);
-            return targetRole.HasValue && targetRole.Value is not (UserRole.Student or UserRole.Teacher);
-        }
+    // ONLY SuperAdmin can create, modify, delete roles or assign permissions / roles!
+    [HttpPost]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> CreateRole([FromBody] CreateRoleRequest request)
+    {
+        if (!ModelState.IsValid) return BadRequest(ModelState);
+        if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
+            return BadRequest(new { message = "Cannot create custom roles matching reserved built-in system roles." });
 
-        [HttpPost]
-        public async Task<IActionResult> CreateRole([FromBody] CreateRoleRequest request)
-        {
-            if (!ModelState.IsValid) return BadRequest(ModelState);
-            if (IdentityDomainRules.IsReservedSystemRoleName(request.Name))
-                return BadRequest(new { message = "Cannot create custom roles matching reserved built-in system roles." });
+        var (success, message, roleId) = await _roleService.CreateRoleAsync(request, GetActorId());
+        if (!success) return BadRequest(new { message });
 
-            var (success, message, roleId) = await _roleService.CreateRoleAsync(request);
-            if (!success) return BadRequest(new { message });
+        return CreatedAtAction(nameof(GetRoleById), new { roleId }, new { message, roleId });
+    }
 
-            return CreatedAtAction(nameof(GetRoleById), new { roleId }, new { message, roleId });
-        }
+    [HttpPut("{roleId}")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> UpdateRole(string roleId, [FromBody] UpdateRoleRequest request)
+    {
+        if (!ModelState.IsValid) return BadRequest(ModelState);
 
-        [HttpGet("{roleId}")]
-        public async Task<IActionResult> GetRoleById(string roleId)
-        {
-            var role = await _roleService.GetRoleByIdAsync(roleId);
-            if (role == null) return NotFound(new { message = "Role not found" });
+        var success = await _roleService.UpdateRoleAsync(roleId, request, GetActorId());
+        if (!success) return BadRequest(new { message = "Role not found, reserved system name conflict, or update failed." });
 
-            return Ok(role);
-        }
+        return Ok(new { message = "Role updated successfully" });
+    }
 
-        [HttpPut("{roleId}")]
-        public async Task<IActionResult> UpdateRole(string roleId, [FromBody] UpdateRoleRequest request)
-        {
-            if (!ModelState.IsValid) return BadRequest(ModelState);
+    [HttpPatch("{roleId}")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> PatchRole(string roleId, [FromBody] object request)
+    {
+        var success = await _roleService.PatchRoleAsync(roleId, request);
+        if (!success) return NotFound(new { message = "Role not found or patch failed" });
 
-            var success = await _roleService.UpdateRoleAsync(roleId, request);
-            if (!success) return NotFound(new { message = "Role not found or update failed" });
+        return Ok(new { message = "Role patched successfully" });
+    }
 
-            return Ok(new { message = "Role updated successfully" });
-        }
+    [HttpDelete("{roleId}")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> DeleteRole(string roleId)
+    {
+        var reauthFail = await CheckReauthIfRequiredAsync();
+        if (reauthFail != null) return reauthFail;
 
-        [HttpPatch("{roleId}")]
-        public async Task<IActionResult> PatchRole(string roleId, [FromBody] object request)
-        {
-            var success = await _roleService.PatchRoleAsync(roleId, request);
-            if (!success) return NotFound(new { message = "Role not found or patch failed" });
+        var success = await _roleService.DeleteRoleAsync(roleId, GetActorId());
+        if (!success) return BadRequest(new { message = "Role not found, is a protected system role, or is currently assigned to users." });
 
-            return Ok(new { message = "Role patched successfully" });
-        }
+        return Ok(new { message = "Role deleted successfully" });
+    }
 
-        [HttpDelete("{roleId}")]
-        [Authorize(Roles = "SuperAdmin")]
-        public async Task<IActionResult> DeleteRole(string roleId)
-        {
-            var success = await _roleService.DeleteRoleAsync(roleId);
-            if (!success) return NotFound(new { message = "Role not found or cannot be deleted (e.g., in use)" });
+    [HttpPost("{roleId}/users/{userId}")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> AssignRoleToUser(string roleId, string userId)
+    {
+        var success = await _roleService.AssignRoleToUserAsync(roleId, userId, GetActorId());
+        if (!success) return BadRequest(new { message = "Failed to assign role. User or Role may not exist." });
 
-            return Ok(new { message = "Role deleted successfully" });
-        }
+        return Ok(new { message = "Role assigned to user successfully" });
+    }
 
-        // ==========================================
-        // 2. USER-ROLE MAPPING
-        // ==========================================
+    [HttpDelete("{roleId}/users/{userId}")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> RemoveRoleFromUser(string roleId, string userId)
+    {
+        var success = await _roleService.RemoveRoleFromUserAsync(roleId, userId, GetActorId());
+        if (!success) return NotFound(new { message = "Assignment not found or removal failed" });
 
-        [HttpPost("{roleId}/users/{userId}")]
-        public async Task<IActionResult> AssignRoleToUser(string roleId, string userId)
-        {
-            if (await IsRestrictedTargetUserAsync(userId)) return Forbid();
-            if (!CallerIsSuperAdmin())
-            {
-                var roleObj = await _roleService.GetRoleByIdAsync(roleId);
-                if (roleObj != null && roleObj.Name is "Admin" or "SuperAdmin" or "System")
-                    return Forbid();
-            }
-            if (_userService != null)
-            {
-                var role = await _userService.GetUserRoleAsync(userId);
-                if (role == null) return NotFound(new { message = "User not found." });
-            }
+        return Ok(new { message = "Role removed from user successfully" });
+    }
 
-            var success = await _roleService.AssignRoleToUserAsync(roleId, userId);
-            if (!success) return BadRequest(new { message = "Failed to assign role. User or Role may not exist, or assignment already exists." });
+    [HttpGet("{roleId}/permissions")]
+    [RequirePermission(PlatformPermissions.RolesView)]
+    public async Task<IActionResult> GetRolePermissions(string roleId)
+    {
+        var permissions = await _roleService.GetRolePermissionsAsync(roleId);
+        if (permissions == null) return NotFound(new { message = "Role not found" });
 
-            return Ok(new { message = "Role assigned to user successfully" });
-        }
+        return Ok(new { permissions });
+    }
 
-        [HttpDelete("{roleId}/users/{userId}")]
-        public async Task<IActionResult> RemoveRoleFromUser(string roleId, string userId)
-        {
-            if (await IsRestrictedTargetUserAsync(userId)) return Forbid();
-            var success = await _roleService.RemoveRoleFromUserAsync(roleId, userId);
-            if (!success) return NotFound(new { message = "Assignment not found or removal failed" });
+    [HttpPost("{roleId}/permissions")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> AssignPermissionsToRole(string roleId, [FromBody] AssignPermissionsRequest request)
+    {
+        if (!ModelState.IsValid) return BadRequest(ModelState);
 
-            return Ok(new { message = "Role removed from user successfully" });
-        }
+        var success = await _roleService.AssignPermissionsToRoleAsync(roleId, request.PermissionIds, GetActorId());
+        if (!success) return BadRequest(new { message = "Failed to assign permissions. Role or permissions may not exist." });
 
-        // ==========================================
-        // 3. ROLE-PERMISSION MAPPING
-        // ==========================================
+        return Ok(new { message = "Permissions assigned to role successfully" });
+    }
 
-        [HttpGet("{roleId}/permissions")]
-        public async Task<IActionResult> GetRolePermissions(string roleId)
-        {
-            var permissions = await _roleService.GetRolePermissionsAsync(roleId);
-            if (permissions == null) return NotFound(new { message = "Role not found" });
+    [HttpPut("{roleId}/permissions")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> ReplaceRolePermissions(string roleId, [FromBody] AssignPermissionsRequest request)
+    {
+        if (!ModelState.IsValid) return BadRequest(ModelState);
 
-            return Ok(new { permissions });
-        }
+        var success = await _roleService.ReplacePermissionsOnRoleAsync(roleId, request.PermissionIds, GetActorId());
+        if (!success) return BadRequest(new { message = "Failed to update role permissions. Role may not exist." });
 
-        [HttpPost("{roleId}/permissions")]
-        public async Task<IActionResult> AssignPermissionsToRole(string roleId, [FromBody] AssignPermissionsRequest request)
-        {
-            if (!ModelState.IsValid) return BadRequest(ModelState);
+        return Ok(new { message = "Role permissions synchronized successfully" });
+    }
 
-            var success = await _roleService.AssignPermissionsToRoleAsync(roleId, request.PermissionIds);
-            if (!success) return BadRequest(new { message = "Failed to assign permissions. Role may not exist." });
+    [HttpDelete("{roleId}/permissions/{permissionId}")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> RemovePermissionFromRole(string roleId, string permissionId)
+    {
+        var success = await _roleService.RemovePermissionFromRoleAsync(roleId, permissionId, GetActorId());
+        if (!success) return NotFound(new { message = "Role or Permission mapping not found" });
 
-            return Ok(new { message = "Permissions assigned to role successfully" });
-        }
-
-        [HttpDelete("{roleId}/permissions/{permissionId}")]
-        [Authorize(Roles = "SuperAdmin")]
-        public async Task<IActionResult> RemovePermissionFromRole(string roleId, string permissionId)
-        {
-            var success = await _roleService.RemovePermissionFromRoleAsync(roleId, permissionId);
-            if (!success) return NotFound(new { message = "Role or Permission mapping not found" });
-
-            return Ok(new { message = "Permission removed from role successfully" });
-        }
+        return Ok(new { message = "Permission removed from role successfully" });
     }
 }

@@ -1,26 +1,49 @@
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Authorization;
+using System.Security.Claims;
 using AuthService.Models;
 using AuthService.Services;
+using ExamPlatform.BuildingBlocks.Abstractions;
+using ExamPlatform.BuildingBlocks.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
 
 namespace AuthService.Controllers.V1
 {
     [ApiVersion("1.0")]
     [ApiController]
     [Route("api/v{version:apiVersion}/users")]
-    [Authorize(Roles = "Admin,SuperAdmin")] // Restrict to admin roles
+    [Authorize]
     public class UserController : ControllerBase
     {
         private readonly UserService _userService;
         private readonly ILogger<UserController> _logger;
+        private readonly IPermissionAuthorizationService? _permissionService;
+        private readonly IReauthenticationVerifier? _reauthVerifier;
 
-        public UserController(UserService userService, ILogger<UserController> logger)
+        public UserController(
+            UserService userService,
+            ILogger<UserController> logger,
+            IPermissionAuthorizationService? permissionService = null,
+            IReauthenticationVerifier? reauthVerifier = null)
         {
             _userService = userService;
             _logger = logger;
+            _permissionService = permissionService;
+            _reauthVerifier = reauthVerifier;
         }
 
         private bool CallerIsSuperAdmin() => User.IsInRole("SuperAdmin");
+        private string? GetActorId() =>
+            User.FindFirst("userId")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+        private async Task<IActionResult?> CheckReauthIfSuperAdminCriticalAsync()
+        {
+            if (_reauthVerifier == null || !CallerIsSuperAdmin()) return null;
+            var actorId = GetActorId();
+            var token = Request.Headers[IReauthenticationVerifier.HeaderName].FirstOrDefault();
+            if (string.IsNullOrEmpty(actorId) || !await _reauthVerifier.ValidateReauthTokenAsync(actorId, token))
+                return StatusCode(StatusCodes.Status403Forbidden, new { code = "REAUTH_REQUIRED", message = "Strong re-authentication is required for this critical action." });
+            return null;
+        }
 
         private static bool IsManageableByAdmin(UserRole role) =>
             role is UserRole.Student or UserRole.Teacher;
@@ -49,6 +72,7 @@ namespace AuthService.Controllers.V1
         // ==========================================
 
         [HttpGet]
+        [RequirePermission(PlatformPermissions.UsersView)]
         public async Task<IActionResult> GetAllUsers([FromQuery] UserFilterRequest filter)
         {
             var users = await _userService.GetAllUsersAsync(filter, restrictToStudentAndTeacher: !CallerIsSuperAdmin());
@@ -56,20 +80,20 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPost]
+        [RequirePermission(PlatformPermissions.UsersCreate)]
         public async Task<IActionResult> CreateUser([FromBody] CreateUserAdminRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
             if (!CallerIsSuperAdmin() && !IsManageableByAdmin(request.Role)) return Forbid();
 
-            var creatorId = User.FindFirst("userId")?.Value
-                ?? User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
-            var (success, message, userId) = await _userService.CreateUserAsync(request, creatorId);
+            var (success, message, userId) = await _userService.CreateUserAsync(request, GetActorId());
             if (!success) return BadRequest(new { message });
 
             return CreatedAtAction(nameof(GetUserById), new { userId }, new { message, userId });
         }
 
         [HttpGet("{userId}")]
+        [RequirePermission(PlatformPermissions.UsersView)]
         public async Task<IActionResult> GetUserById(string userId)
         {
             var user = await _userService.GetUserByIdAsync(userId);
@@ -80,34 +104,49 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPut("{userId}")]
+        [RequirePermission(PlatformPermissions.UsersEdit)]
         public async Task<IActionResult> UpdateUser(string userId, [FromBody] UpdateUserAdminRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
             if (!CallerIsSuperAdmin() && !IsManageableByAdmin(request.Role)) return Forbid();
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
 
-            var success = await _userService.UpdateUserAsync(userId, request);
+            if (!request.IsActive || request.Role != UserRole.SuperAdmin)
+            {
+                if (await _userService.WouldLeaveNoActiveSuperAdminAsync(userId))
+                    return Conflict(new { message = "Cannot deactivate or demote the last active SuperAdmin account." });
+            }
+
+            var success = await _userService.UpdateUserAsync(userId, request, GetActorId());
             if (!success) return NotFound(new { message = "User not found or update failed" });
 
             return Ok(new { message = "User updated successfully" });
         }
 
         [HttpPatch("{userId}")]
+        [RequirePermission(PlatformPermissions.UsersEdit)]
         public async Task<IActionResult> PatchUser(string userId, [FromBody] object request)
         {
             if (!CallerIsSuperAdmin() && ContainsRoleProperty(request)) return Forbid();
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
             var success = await _userService.PatchUserAsync(userId, request);
-            if (!success) return NotFound(new { message = "User not found, invalid payload, or patch failed" });
+            if (!success) return BadRequest(new { message = "User not found, invalid payload, last active SuperAdmin protection triggered, or patch failed." });
 
             return Ok(new { message = "User patched successfully" });
         }
 
         [HttpDelete("{userId}")]
+        [RequirePermission(PlatformPermissions.UsersDelete)]
         public async Task<IActionResult> DeleteUser(string userId)
         {
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
-            var success = await _userService.DeleteUserAsync(userId);
+            if (await _userService.WouldLeaveNoActiveSuperAdminAsync(userId))
+                return Conflict(new { message = "Cannot delete the last active SuperAdmin account." });
+
+            var reauthFail = await CheckReauthIfSuperAdminCriticalAsync();
+            if (reauthFail != null) return reauthFail;
+
+            var success = await _userService.DeleteUserAsync(userId, GetActorId());
             if (!success) return NotFound(new { message = "User not found" });
 
             return Ok(new { message = "User deleted successfully" });
@@ -118,43 +157,117 @@ namespace AuthService.Controllers.V1
         // ==========================================
 
         [HttpPost("{userId}/activate")]
+        [RequirePermission(PlatformPermissions.UsersActivate)]
         public async Task<IActionResult> ActivateUser(string userId)
         {
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
-            var success = await _userService.SetUserActiveStatusAsync(userId, isActive: true);
+            var success = await _userService.SetUserActiveStatusAsync(userId, isActive: true, GetActorId());
             if (!success) return NotFound(new { message = "User not found" });
 
             return Ok(new { message = "User account activated" });
         }
 
         [HttpPost("{userId}/deactivate")]
+        [RequirePermission(PlatformPermissions.UsersSuspend)]
         public async Task<IActionResult> DeactivateUser(string userId)
         {
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
-            var success = await _userService.SetUserActiveStatusAsync(userId, isActive: false);
+            if (await _userService.WouldLeaveNoActiveSuperAdminAsync(userId))
+                return Conflict(new { message = "Cannot deactivate the last active SuperAdmin account." });
+
+            var success = await _userService.SetUserActiveStatusAsync(userId, isActive: false, GetActorId());
             if (!success) return NotFound(new { message = "User not found" });
 
             return Ok(new { message = "User account deactivated" });
         }
 
+        [HttpPost("{userId}/suspend")]
+        [RequirePermission(PlatformPermissions.UsersSuspend)]
+        public async Task<IActionResult> SuspendUser(string userId, [FromBody] SuspendUserRequest? request = null)
+        {
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
+            if (await _userService.WouldLeaveNoActiveSuperAdminAsync(userId))
+                return Conflict(new { message = "Cannot suspend the last active SuperAdmin account." });
+
+            var success = await _userService.SuspendUserAsync(userId, request?.Reason, GetActorId());
+            if (!success) return NotFound(new { message = "User not found" });
+
+            return Ok(new { message = "User account suspended and active sessions revoked." });
+        }
+
         [HttpPost("{userId}/lock")]
+        [RequirePermission(PlatformPermissions.UsersSuspend)]
         public async Task<IActionResult> LockUser(string userId)
         {
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
-            var success = await _userService.SetUserLockStatusAsync(userId, isLocked: true);
+            if (await _userService.WouldLeaveNoActiveSuperAdminAsync(userId))
+                return Conflict(new { message = "Cannot lock the last active SuperAdmin account." });
+
+            var success = await _userService.SetUserLockStatusAsync(userId, isLocked: true, GetActorId());
             if (!success) return NotFound(new { message = "User not found" });
 
             return Ok(new { message = "User account locked" });
         }
 
         [HttpPost("{userId}/unlock")]
+        [RequirePermission(PlatformPermissions.UsersActivate)]
         public async Task<IActionResult> UnlockUser(string userId)
         {
             if (await IsRestrictedTargetAsync(userId)) return Forbid();
-            var success = await _userService.SetUserLockStatusAsync(userId, isLocked: false);
+            var success = await _userService.SetUserLockStatusAsync(userId, isLocked: false, GetActorId());
             if (!success) return NotFound(new { message = "User not found" });
 
             return Ok(new { message = "User account unlocked" });
+        }
+
+        // ==========================================
+        // 2B. DYNAMIC ROLES & PERMISSION OVERRIDES
+        // ==========================================
+
+        [HttpGet("{userId}/roles")]
+        [RequirePermission(PlatformPermissions.UsersView)]
+        public async Task<IActionResult> GetUserRoles(string userId)
+        {
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
+            var roles = await _userService.GetUserRolesAsync(userId);
+            return Ok(new { roles });
+        }
+
+        [HttpGet("{userId}/permissions")]
+        [RequirePermission(PlatformPermissions.UsersView)]
+        public async Task<IActionResult> GetUserPermissions(string userId)
+        {
+            if (await IsRestrictedTargetAsync(userId)) return Forbid();
+            var detail = await _userService.GetUserByIdAsync(userId);
+            if (detail == null) return NotFound(new { message = "User not found" });
+
+            var effective = _permissionService != null
+                ? await _permissionService.GetEffectivePermissionsAsync(userId)
+                : null;
+
+            return Ok(new
+            {
+                userId,
+                effective,
+                overrides = detail.PermissionOverrides ?? new List<UserPermissionOverrideItem>()
+            });
+        }
+
+        [HttpPost("{userId}/permissions")]
+        [Authorize(Roles = "SuperAdmin")]
+        public async Task<IActionResult> GrantUserPermissionOverride(string userId, [FromBody] GrantUserPermissionRequest request)
+        {
+            if (!ModelState.IsValid) return BadRequest(ModelState);
+            var ok = await _userService.GrantPermissionOverrideAsync(userId, request, GetActorId() ?? "SuperAdmin");
+            return ok ? Ok(new { message = "Permission override applied successfully." }) : BadRequest(new { message = "Failed to apply permission override." });
+        }
+
+        [HttpDelete("{userId}/permissions/{permissionName}")]
+        [Authorize(Roles = "SuperAdmin")]
+        public async Task<IActionResult> RevokeUserPermissionOverride(string userId, string permissionName)
+        {
+            var ok = await _userService.RevokePermissionOverrideAsync(userId, permissionName, GetActorId() ?? "SuperAdmin");
+            return ok ? Ok(new { message = "Permission override removed." }) : NotFound(new { message = "User not found." });
         }
 
         // ==========================================
@@ -182,13 +295,16 @@ namespace AuthService.Controllers.V1
         }
 
         [HttpPost("{userId}/reset-mfa")]
+        [Authorize(Roles = "SuperAdmin")]
         public async Task<IActionResult> ResetMfa(string userId)
         {
-            if (await IsRestrictedTargetAsync(userId)) return Forbid();
-            var success = await _userService.ResetUserMfaAsync(userId);
+            var reauthFail = await CheckReauthIfSuperAdminCriticalAsync();
+            if (reauthFail != null) return reauthFail;
+
+            var success = await _userService.ResetUserMfaAsync(userId, GetActorId());
             if (!success) return NotFound(new { message = "User not found" });
 
-            return Ok(new { message = "MFA has been reset for the user" });
+            return Ok(new { message = "MFA has been reset for the user and all active sessions revoked." });
         }
 
         [HttpPost("{userId}/revoke-sessions")]

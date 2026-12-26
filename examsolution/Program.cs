@@ -261,6 +261,7 @@ if (app.Environment.IsDevelopment())
 app.UseCors("AllowFrontend");
 
 app.UseRouting();
+app.UseMiddleware<TrafficMonitoringMiddleware>();
 app.UseMiddleware<DistributedRateLimitingMiddleware>();
 
 app.UseAuthentication();

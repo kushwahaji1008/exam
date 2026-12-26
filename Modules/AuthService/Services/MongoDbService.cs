@@ -98,6 +98,22 @@ public class MongoDbService : IMongoIndexDefinitionProvider
         await MongoIndexHelper.EnsureIndexAsync(SecurityEvents, new CreateIndexModel<SecurityEvent>(
             Builders<SecurityEvent>.IndexKeys.Descending(s => s.Timestamp),
             new CreateIndexOptions { Name = "idx_security_ts" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(MfaChallenges, new CreateIndexModel<MfaChallengeDocument>(
+            Builders<MfaChallengeDocument>.IndexKeys.Ascending(c => c.TokenHash),
+            new CreateIndexOptions { Unique = true, Name = "idx_mfa_challenges_hash" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(MfaChallenges, new CreateIndexModel<MfaChallengeDocument>(
+            Builders<MfaChallengeDocument>.IndexKeys.Ascending(c => c.UserId).Ascending(c => c.Purpose).Descending(c => c.ExpiresAtUtc),
+            new CreateIndexOptions { Name = "idx_mfa_challenges_user_purpose" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(MfaEmailOtps, new CreateIndexModel<MfaEmailOtpDocument>(
+            Builders<MfaEmailOtpDocument>.IndexKeys.Ascending(o => o.ChallengeId).Descending(o => o.ExpiresAtUtc),
+            new CreateIndexOptions { Name = "idx_mfa_email_otps_challenge" }), _logger, cancellationToken);
+
+        await MongoIndexHelper.EnsureIndexAsync(AuditLogs, new CreateIndexModel<AuditLog>(
+            Builders<AuditLog>.IndexKeys.Descending(a => a.SequenceNumber),
+            new CreateIndexOptions { Name = "idx_audit_seq" }), _logger, cancellationToken);
     }
 
     public IMongoCollection<User> Users => _database.GetCollection<User>("users");
@@ -105,4 +121,8 @@ public class MongoDbService : IMongoIndexDefinitionProvider
     public IMongoCollection<Permission> Permissions => _database.GetCollection<Permission>("permissions");
     public IMongoCollection<AuditLog> AuditLogs => _database.GetCollection<AuditLog>("audit_logs");
     public IMongoCollection<SecurityEvent> SecurityEvents => _database.GetCollection<SecurityEvent>("security_events");
+    public IMongoCollection<MfaChallengeDocument> MfaChallenges => _database.GetCollection<MfaChallengeDocument>("mfa_challenges");
+    public IMongoCollection<MfaEmailOtpDocument> MfaEmailOtps => _database.GetCollection<MfaEmailOtpDocument>("mfa_email_otps");
+    public IMongoCollection<SecurityPolicyDocument> SecurityPolicies => _database.GetCollection<SecurityPolicyDocument>("security_policies");
+    public IMongoCollection<ApplicationSettingDocument> ApplicationSettings => _database.GetCollection<ApplicationSettingDocument>("application_settings");
 }

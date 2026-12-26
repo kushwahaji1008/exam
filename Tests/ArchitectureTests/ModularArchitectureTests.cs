@@ -46,11 +46,11 @@ public class ModularArchitectureTests
     }
 
     [Fact]
-    public void HostProgram_MustTargetNet9AndWireBuildingBlocks()
+    public void HostProgram_MustTargetNet10AndWireBuildingBlocks()
     {
         var hostAssembly = typeof(Program).Assembly;
         var tfm = hostAssembly.GetCustomAttribute<System.Runtime.Versioning.TargetFrameworkAttribute>()?.FrameworkName;
-        Assert.Equal(".NETCoreApp,Version=v9.0", tfm);
+        Assert.Equal(".NETCoreApp,Version=v10.0", tfm);
 
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<Assembly>();
