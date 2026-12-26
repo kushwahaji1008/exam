@@ -1103,6 +1103,10 @@ namespace AuthService.Services
                 .Set(u => u.MfaMethod, "TOTP")
                 .Set(u => u.MfaEnrolledAtUtc, now)
                 .Set(u => u.MfaLastVerifiedAtUtc, now)
+                .Set(u => u.MfaReenrollmentRequired, false)
+                .Set(u => u.MfaRejectedReason, null)
+                .Set(u => u.MfaRejectedAtUtc, null)
+                .Set(u => u.MfaRejectedByUserId, null)
                 .Set(u => u.LastTotpTimeStep, matchedStep)
                 .Set(u => u.MfaRecoveryCodeHashes, hashedCodes)
                 .Set(u => u.MfaRecoveryCodes, new List<string>())
@@ -1169,6 +1173,10 @@ namespace AuthService.Services
                 .Set(u => u.MfaMethod, "TOTP")
                 .Set(u => u.MfaEnrolledAtUtc, now)
                 .Set(u => u.MfaLastVerifiedAtUtc, now)
+                .Set(u => u.MfaReenrollmentRequired, false)
+                .Set(u => u.MfaRejectedReason, null)
+                .Set(u => u.MfaRejectedAtUtc, null)
+                .Set(u => u.MfaRejectedByUserId, null)
                 .Set(u => u.MfaRecoveryCodeHashes, hashedCodes)
                 .Set(u => u.MfaRecoveryCodes, new List<string>())
                 .Set(u => u.LastTotpTimeStep, matchedStep);
@@ -2299,6 +2307,9 @@ namespace AuthService.Services
                 ProfilePicture = user.ProfilePicture,
                 IsEmailVerified = user.IsEmailVerified,
                 MfaEnabled = user.MfaEnabled,
+                MfaReenrollmentRequired = user.MfaReenrollmentRequired,
+                MfaRejectedReason = user.MfaRejectedReason,
+                MfaRejectedAtUtc = user.MfaRejectedAtUtc,
                 AssignedRoleIds = user.AssignedRoleIds ?? new List<string>(),
                 ReferralCode = user.ReferralCode,
                 ReferredByCode = user.ReferredByCode,

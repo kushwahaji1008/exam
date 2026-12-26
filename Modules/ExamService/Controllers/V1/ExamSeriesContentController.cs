@@ -284,6 +284,26 @@ public class ExamSeriesContentController : ControllerBase
         return ok ? Ok(new { success = true, message }) : BadRequest(new { success = false, message });
     }
 
+    [HttpPut("{seriesId}/exams/{examId}/free-preview")]
+    [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
+    public async Task<IActionResult> SetExamFreePreview(
+        string seriesId,
+        string examId,
+        [FromBody] SetSeriesExamFreePreviewRequest request,
+        CancellationToken ct)
+    {
+        var (_, err) = await LoadManagedSeriesAsync(seriesId, "exams", ct);
+        if (err != null) return err;
+
+        var (ok, message, isFreePreview) = await _seriesService.SetExamFreePreviewInSeriesAsync(
+            seriesId, examId, request?.IsFreePreview ?? false, ct);
+        if (ok)
+            await _examService.InvalidateExamCacheAsync(examId);
+        return ok
+            ? Ok(new { success = true, message, isFreePreview })
+            : BadRequest(new { success = false, message });
+    }
+
     [HttpPost("{seriesId}/materials")]
     [Authorize(Roles = "Teacher,Admin,SuperAdmin")]
     public async Task<IActionResult> AddMaterial(

@@ -83,6 +83,7 @@ namespace EnrollmentService.Controllers.V1
                 hasAccess = detail.HasAccess,
                 isPurchased = detail.IsPurchased,
                 requiresCourseOrSeries = detail.RequiresCourseOrSeries,
+                isFreePreview = detail.IsFreePreview,
                 courseId = detail.CourseId,
                 containingSeries = detail.ContainingSeries.Select(s => new
                 {

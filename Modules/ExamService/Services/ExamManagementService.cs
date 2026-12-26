@@ -44,7 +44,7 @@ namespace ExamService.Services
 
         private static string ExamCacheKey(string key) => $"exam:def:{key}";
 
-        private async Task InvalidateExamCacheAsync(string keyOrId, Exam? knownExam = null)
+        public async Task InvalidateExamCacheAsync(string keyOrId, Exam? knownExam = null)
         {
             if (_cache == null) return;
 
@@ -180,6 +180,7 @@ namespace ExamService.Services
                 CourseId = cleanCourseId,
                 ExamSeriesId = cleanSeriesId,
                 ExamSeriesSectionId = string.IsNullOrWhiteSpace(request.ExamSeriesSectionId) ? null : request.ExamSeriesSectionId.Trim(),
+                IsFreePreview = !string.IsNullOrWhiteSpace(cleanSeriesId) && request.IsFreePreview,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
                 ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
@@ -572,6 +573,7 @@ namespace ExamService.Services
                 CourseId = string.Empty,
                 ExamSeriesId = cleanSeriesId,
                 ExamSeriesSectionId = string.IsNullOrWhiteSpace(request.ExamSeriesSectionId) ? null : request.ExamSeriesSectionId.Trim(),
+                IsFreePreview = !string.IsNullOrWhiteSpace(cleanSeriesId) && request.IsFreePreview,
                 Title = request.Title.Trim(),
                 Description = request.Description ?? string.Empty,
                 ThumbnailUrl = request.ThumbnailUrl?.Trim() ?? string.Empty,
@@ -1222,6 +1224,7 @@ namespace ExamService.Services
                 CourseId = exam.CourseId,
                 ExamSeriesId = exam.ExamSeriesId ?? string.Empty,
                 ExamSeriesSectionId = exam.ExamSeriesSectionId,
+                IsFreePreview = exam.IsFreePreview,
                 Title = exam.Title,
                 Description = exam.Description,
                 ThumbnailUrl = exam.ThumbnailUrl ?? string.Empty,

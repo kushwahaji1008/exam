@@ -649,6 +649,31 @@ public partial class ExamSeriesManagementService
         return (true, "Exam section assignment updated.");
     }
 
+    public async Task<(bool Success, string Message, bool IsFreePreview)> SetExamFreePreviewInSeriesAsync(
+        string seriesId,
+        string examId,
+        bool isFreePreview,
+        CancellationToken ct = default)
+    {
+        var series = await GetSeriesByIdAsync(seriesId);
+        if (series == null) return (false, "Exam Series not found.", false);
+
+        var exam = await _mongoDb.Exams
+            .Find(e => (e.ExamId == examId || e.Id == examId) &&
+                       (e.ExamSeriesId == series.SeriesId || (series.ExamIds != null && series.ExamIds.Contains(e.ExamId))))
+            .FirstOrDefaultAsync(ct);
+        if (exam == null) return (false, "Exam not found in this Exam Series.", false);
+
+        await _mongoDb.Exams.UpdateOneAsync(
+            e => e.Id == exam.Id,
+            Builders<Exam>.Update
+                .Set(e => e.IsFreePreview, isFreePreview)
+                .Set(e => e.UpdatedAt, DateTime.UtcNow),
+            cancellationToken: ct);
+
+        return (true, isFreePreview ? "Exam marked as free preview." : "Free preview removed from exam.", isFreePreview);
+    }
+
     public async Task<object> GetSeriesTreeAsync(
         ExamSeries series,
         IReadOnlyCollection<object> examDtos,

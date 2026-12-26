@@ -423,19 +423,20 @@ namespace EnrollmentService.Services
             return (detail.HasAccess, detail.IsPurchased, 0m, 0m, 0m);
         }
 
-        public async Task<(bool HasAccess, bool IsPurchased, bool RequiresCourseOrSeries, string CourseId, List<PurchaseableSeriesSummary> ContainingSeries)> GetDetailedExamAccessAsync(string userId, string examId)
+        public async Task<(bool HasAccess, bool IsPurchased, bool RequiresCourseOrSeries, bool IsFreePreview, string CourseId, List<PurchaseableSeriesSummary> ContainingSeries)> GetDetailedExamAccessAsync(string userId, string examId)
         {
             var info = _examCatalog != null ? await _examCatalog.GetExamInfoAsync(examId) : null;
             var canonicalExamId = info?.ExamId ?? examId;
             var courseId = info?.CourseId ?? string.Empty;
             var containingSeries = info?.ContainingSeries ?? new List<PurchaseableSeriesSummary>();
+            bool isSeriesFreePreview = (info?.IsFreePreview ?? false) && containingSeries.Any(s => s.IsPublished);
 
             // Legacy direct enrollment fallback (if any prior records exist)
             var directLegacy = await _examEnrollments
                 .Find(e => e.UserId == userId && (e.ExamId == canonicalExamId || e.ExamId == examId) && e.Status == EnrollmentStatus.Active)
                 .AnyAsync();
             if (directLegacy)
-                return (true, true, false, courseId, containingSeries);
+                return (true, true, false, isSeriesFreePreview, courseId, containingSeries);
 
             bool hasCourseAccess = false;
             bool requiresPaidCourse = false;
@@ -485,13 +486,16 @@ namespace EnrollmentService.Services
             }
 
             if (hasCourseAccess || hasSeriesAccess)
-                return (true, true, false, courseId, containingSeries);
+                return (true, true, false, isSeriesFreePreview, courseId, containingSeries);
+
+            if (isSeriesFreePreview)
+                return (true, false, false, true, courseId, containingSeries);
 
             if (requiresPaidCourse || requiresPaidSeries)
-                return (false, false, true, courseId, containingSeries);
+                return (false, false, true, false, courseId, containingSeries);
 
             // Standalone exam (not gated by any paid Course or paid ExamSeries) is Free
-            return (true, false, false, courseId, containingSeries);
+            return (true, false, false, false, courseId, containingSeries);
         }
 
         public async Task<bool> HasSeriesAccessAsync(string userId, string seriesId)

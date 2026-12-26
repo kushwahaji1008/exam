@@ -971,6 +971,7 @@ public sealed class ExamPurchaseCatalogAdapter : IExamPurchaseCatalog
             CourseId = exam.CourseId ?? string.Empty,
             Title = exam.Title,
             IsOpenForPurchase = exam.Status is ExamStatus.Published or ExamStatus.Scheduled or ExamStatus.Active,
+            IsFreePreview = exam.IsFreePreview,
             BlockedStudents = exam.BlockedStudents ?? new List<string>(),
             ContainingSeries = containing.Select(s => new PurchaseableSeriesSummary
             {

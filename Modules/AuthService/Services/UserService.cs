@@ -16,19 +16,22 @@ namespace AuthService.Services
         private readonly AuthSecurityStampService? _securityStampService;
         private readonly AuthRelationalSyncService? _relationalSync;
         private readonly ISecurityPolicyProvider? _policyProvider;
+        private readonly ISecurityAlertSink? _alertSink;
 
         public UserService(
             MongoDbService mongoDb,
             AuditService? auditService = null,
             AuthSecurityStampService? securityStampService = null,
             AuthRelationalSyncService? relationalSync = null,
-            ISecurityPolicyProvider? policyProvider = null)
+            ISecurityPolicyProvider? policyProvider = null,
+            ISecurityAlertSink? alertSink = null)
         {
             _mongoDb = mongoDb;
             _auditService = auditService;
             _securityStampService = securityStampService;
             _relationalSync = relationalSync;
             _policyProvider = policyProvider;
+            _alertSink = alertSink;
         }
 
         public async Task<bool> WouldLeaveNoActiveSuperAdminAsync(string targetUserId)
@@ -620,6 +623,74 @@ namespace AuthService.Services
             }
 
             return result.MatchedCount > 0;
+        }
+
+        /// <summary>
+        /// Refuses/rejects a user's current MFA setup, immediately revokes all active sessions,
+        /// and sets MfaReenrollmentRequired = true so the user MUST create a new authenticator setup
+        /// on their next login (even for normally optional roles).
+        /// </summary>
+        public async Task<bool> RefuseUserMfaAsync(string userId, string actorUserId, string? reason = null)
+        {
+            var now = DateTime.UtcNow;
+            var cleanReason = string.IsNullOrWhiteSpace(reason)
+                ? "Your previous 2FA setup was refused by a SuperAdmin. Please create a new authenticator setup."
+                : reason.Trim();
+            if (cleanReason.Length > 500)
+                cleanReason = cleanReason[..500];
+
+            var target = await _mongoDb.Users.Find(u => u.UserId == userId && !u.IsDeleted).FirstOrDefaultAsync();
+            if (target == null) return false;
+
+            var update = Builders<User>.Update
+                .Set(u => u.MfaEnabled, false)
+                .Set(u => u.MfaSecret, null)
+                .Set(u => u.MfaPendingSecret, null)
+                .Set(u => u.MfaMethod, "TOTP")
+                .Set(u => u.MfaRecoveryCodes, new List<string>())
+                .Set(u => u.MfaRecoveryCodeHashes, new List<string>())
+                .Set(u => u.LastTotpTimeStep, null)
+                .Set(u => u.MfaReenrollmentRequired, true)
+                .Set(u => u.MfaRejectedReason, cleanReason)
+                .Set(u => u.MfaRejectedAtUtc, now)
+                .Set(u => u.MfaRejectedByUserId, actorUserId)
+                .Set(u => u.SecurityStamp, AuthSecurityStampService.NewStamp())
+                .Set(u => u.Sessions, new List<ActiveSession>());
+
+            var result = await _mongoDb.Users.UpdateOneAsync(u => u.UserId == userId && !u.IsDeleted, update);
+            if (result.MatchedCount == 0) return false;
+
+            // Cancel any outstanding pre-auth challenges for this user
+            await _mongoDb.MfaChallenges.DeleteManyAsync(c => c.UserId == userId);
+
+            if (_securityStampService != null)
+                await _securityStampService.InvalidateUserAsync(userId);
+            if (_relationalSync != null)
+                await _relationalSync.SyncUserByIdAsync(userId);
+            if (_auditService != null)
+            {
+                await _auditService.LogSecurityEventAsync(userId, "MfaRefusedBySuperAdmin", "Warning", $"MFA refused by SuperAdmin {actorUserId}; re-enrollment forced. Reason: {cleanReason}");
+                await _auditService.LogAuditAsync(
+                    actorUserId,
+                    "MfaRefusedBySuperAdmin",
+                    $"Refused 2FA for user {userId} and forced fresh re-enrollment. Reason: {cleanReason}",
+                    actorRole: "SuperAdmin",
+                    resourceType: "UserSecurity",
+                    resourceId: userId,
+                    afterJson: JsonSerializer.Serialize(new { mfaEnabled = false, mfaReenrollmentRequired = true, reason = cleanReason }));
+            }
+            if (_alertSink != null)
+            {
+                await _alertSink.RaiseAlertAsync(new PendingSecurityAlert(
+                    "MfaRefused",
+                    "Medium",
+                    "2FA Setup Refused — Re-Enrollment Required",
+                    $"SuperAdmin {actorUserId} refused 2FA for user {userId}. Sessions revoked; user must re-enroll on next login.",
+                    UserId: userId,
+                    Endpoint: "/api/v1/security/2fa/users/{userId}/refuse"));
+            }
+
+            return true;
         }
 
         public async Task<bool> RevokeAllUserSessionsAsync(string userId)

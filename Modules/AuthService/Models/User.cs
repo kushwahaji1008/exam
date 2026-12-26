@@ -74,6 +74,10 @@ namespace AuthService.Models
         public string MfaMethod { get; set; } = "TOTP";
         public DateTime? MfaEnrolledAtUtc { get; set; }
         public DateTime? MfaLastVerifiedAtUtc { get; set; }
+        public bool MfaReenrollmentRequired { get; set; } = false;
+        public string? MfaRejectedReason { get; set; }
+        public DateTime? MfaRejectedAtUtc { get; set; }
+        public string? MfaRejectedByUserId { get; set; }
         public long? LastTotpTimeStep { get; set; }
         /// <summary>Legacy plaintext recovery codes retained ONLY for one-way migration; cleared upon upgrade/regeneration.</summary>
         public List<string> MfaRecoveryCodes { get; set; } = new();
@@ -330,6 +334,9 @@ namespace AuthService.Models
         public bool IsEmailVerified { get; set; }
         public bool MfaEnabled { get; set; }
         public bool RequiresMandatoryMfa { get; set; }
+        public bool MfaReenrollmentRequired { get; set; }
+        public string? MfaRejectedReason { get; set; }
+        public DateTime? MfaRejectedAtUtc { get; set; }
         public List<string> AssignedRoleIds { get; set; } = new();
         public List<string> DynamicRoleNames { get; set; } = new();
         public List<string> EffectivePermissions { get; set; } = new();

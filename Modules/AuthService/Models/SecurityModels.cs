@@ -128,6 +128,12 @@ public class SuspendUserRequest
     public string? Reason { get; set; }
 }
 
+public class RefuseMfaRequest
+{
+    [StringLength(500)]
+    public string? Reason { get; set; }
+}
+
 public class GrantUserPermissionRequest
 {
     [Required] public string PermissionName { get; set; } = string.Empty;

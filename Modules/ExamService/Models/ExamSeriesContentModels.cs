@@ -64,6 +64,11 @@ public class UpdateSeriesRulesRequest
     public bool? IsArchived { get; set; }
 }
 
+public class SetSeriesExamFreePreviewRequest
+{
+    public bool IsFreePreview { get; set; }
+}
+
 [BsonIgnoreExtraElements]
 public class ExamSeriesPracticeSession
 {

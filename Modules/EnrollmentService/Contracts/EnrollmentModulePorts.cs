@@ -37,6 +37,7 @@ namespace EnrollmentService.Services
         public string CourseId { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public bool IsOpenForPurchase { get; set; }
+        public bool IsFreePreview { get; set; } = false;
         public List<string> BlockedStudents { get; set; } = new();
         public List<PurchaseableSeriesSummary> ContainingSeries { get; set; } = new();
     }

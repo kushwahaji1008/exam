@@ -376,4 +376,178 @@ public class EnterpriseSecurityAndMonitoringTests : IClassFixture<ExamApiFactory
         Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsJsonAsync($"/api/v1/users/{sole.UserId}", new { fullName = "Demote", role = (int)UserRole.Admin, isActive = true, isEmailVerified = true })).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await client.DeleteAsync("/api/v1/auth/me")).StatusCode);
     }
+
+    [Fact]
+    public async Task ExamSeries_FreePreviewExams_AllowUnenrolledAttempt_WhileLockedExamsStayGated()
+    {
+        var teacherUser = await SeedUserAsync("prev_tch", UserRole.Teacher);
+        var teacherLogin = await (await _factory.CreateClient().PostAsJsonAsync("/api/v1/auth/login", new { email = teacherUser.Email, password = StrongPassword })).Content.ReadFromJsonAsync<JsonElement>();
+        var teacherClient = _factory.CreateClient();
+        teacherClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", teacherLogin.GetProperty("token").GetString()!);
+
+        var stuUser = await SeedUserAsync("prev_stu", UserRole.Student);
+        var stuLogin = await (await _factory.CreateClient().PostAsJsonAsync("/api/v1/auth/login", new { email = stuUser.Email, password = StrongPassword })).Content.ReadFromJsonAsync<JsonElement>();
+        var stuClient = _factory.CreateClient();
+        stuClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", stuLogin.GetProperty("token").GetString()!);
+
+        // Create published question
+        var qResp = await teacherClient.PostAsJsonAsync("/api/v1/questions", new
+        {
+            questionText = "What is 2 + 2?",
+            type = 0,
+            options = new[] { new { id = "A", text = "4" }, new { id = "B", text = "5" } },
+            correctAnswer = "A",
+            marks = 2.0,
+            difficultyId = "easy"
+        });
+        qResp.EnsureSuccessStatusCode();
+        var qId = (await qResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question").GetProperty("id").GetString()!;
+        (await teacherClient.PostAsync($"/api/v1/questions/{qId}/publish", null)).EnsureSuccessStatusCode();
+
+        // Create paid published Exam Series
+        var seriesResp = await teacherClient.PostAsJsonAsync("/api/v1/exam-series", new
+        {
+            title = "Paid Preview Series",
+            description = "Series with free preview exam",
+            price = 500m,
+            discountPrice = 0m,
+            isPublished = true
+        });
+        seriesResp.EnsureSuccessStatusCode();
+        var seriesId = (await seriesResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("data").GetProperty("seriesId").GetString()!;
+
+        // Create two active exams inside the series (one preview, one locked)
+        var previewCreate = await teacherClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/exams", new
+        {
+            title = "Preview Mock Test",
+            durationMinutes = 30,
+            type = 0,
+            status = 3, // Active
+            questionIds = new[] { qId },
+            totalMarks = 2,
+            passingMarks = 1,
+            isFreePreview = true
+        });
+        previewCreate.EnsureSuccessStatusCode();
+        var previewExamId = (await previewCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        var lockedCreate = await teacherClient.PostAsJsonAsync($"/api/v1/exam-series/{seriesId}/exams", new
+        {
+            title = "Full Paid Mock Test",
+            durationMinutes = 30,
+            type = 0,
+            status = 3, // Active
+            questionIds = new[] { qId },
+            totalMarks = 2,
+            passingMarks = 1,
+            isFreePreview = false
+        });
+        lockedCreate.EnsureSuccessStatusCode();
+        var lockedExamId = (await lockedCreate.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("exam").GetProperty("examId").GetString()!;
+
+        // Student cannot toggle free-preview flag
+        Assert.Equal(HttpStatusCode.Forbidden, (await stuClient.PutAsJsonAsync($"/api/v1/exam-series/{seriesId}/exams/{lockedExamId}/free-preview", new { isFreePreview = true })).StatusCode);
+
+        // Series listing exposes isFreePreview to student
+        var seriesExams = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/exam-series/{seriesId}/exams");
+        var prevItem = seriesExams.GetProperty("exams").EnumerateArray().First(e => e.GetProperty("examId").GetString() == previewExamId);
+        var lockItem = seriesExams.GetProperty("exams").EnumerateArray().First(e => e.GetProperty("examId").GetString() == lockedExamId);
+        Assert.True(prevItem.GetProperty("isFreePreview").GetBoolean());
+        Assert.False(lockItem.GetProperty("isFreePreview").GetBoolean());
+
+        // Access checks
+        var prevAccess = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/enrollment/check-exam-access/{previewExamId}");
+        Assert.True(prevAccess.GetProperty("hasAccess").GetBoolean());
+        Assert.False(prevAccess.GetProperty("isPurchased").GetBoolean());
+        Assert.True(prevAccess.GetProperty("isFreePreview").GetBoolean());
+
+        var lockAccess = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/enrollment/check-exam-access/{lockedExamId}");
+        Assert.False(lockAccess.GetProperty("hasAccess").GetBoolean());
+        Assert.False(lockAccess.GetProperty("isFreePreview").GetBoolean());
+
+        // Un-enrolled student CAN start the free preview exam, CANNOT start the paid exam
+        var startPreview = await stuClient.PostAsJsonAsync("/api/v1/attempts", new { examId = previewExamId });
+        startPreview.EnsureSuccessStatusCode();
+        var startLocked = await stuClient.PostAsJsonAsync("/api/v1/attempts", new { examId = lockedExamId });
+        Assert.Equal(HttpStatusCode.BadRequest, startLocked.StatusCode);
+
+        // Teacher disables free preview -> access flips back to locked
+        (await teacherClient.PutAsJsonAsync($"/api/v1/exam-series/{seriesId}/exams/{previewExamId}/free-preview", new { isFreePreview = false })).EnsureSuccessStatusCode();
+        var prevAccessOff = await stuClient.GetFromJsonAsync<JsonElement>($"/api/v1/enrollment/check-exam-access/{previewExamId}");
+        Assert.False(prevAccessOff.GetProperty("hasAccess").GetBoolean());
+        Assert.False(prevAccessOff.GetProperty("isFreePreview").GetBoolean());
+    }
+
+    [Fact]
+    public async Task SuperAdmin_RefuseUserMfa_RevokesSessions_ForcesFreshEnrollment_AndClearsAfterReEnroll()
+    {
+        var supUser = await SeedUserAsync("ref_sup", UserRole.SuperAdmin);
+        var admUser = await SeedUserAsync("ref_adm", UserRole.Admin);
+        var stuUser = await SeedUserAsync("ref_stu", UserRole.Student);
+
+        var (supClient, _, _, supSecret, _, _) = await EnrollAndLoginPrivilegedAsync(supUser);
+        var (admClient, _, _, _, _, _) = await EnrollAndLoginPrivilegedAsync(admUser);
+
+        // Student (optional role!) logs in and enables optional 2FA
+        var anon = _factory.CreateClient();
+        var stuLogin = await (await anon.PostAsJsonAsync("/api/v1/auth/login", new { email = stuUser.Email, password = StrongPassword })).Content.ReadFromJsonAsync<JsonElement>();
+        var stuToken = stuLogin.GetProperty("token").GetString()!;
+        var stuClient = _factory.CreateClient();
+        stuClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", stuToken);
+        var setup = await (await stuClient.PostAsJsonAsync("/api/v1/auth/mfa/setup", new { method = "Authenticator" })).Content.ReadFromJsonAsync<JsonElement>();
+        var oldSecret = setup.GetProperty("secret").GetString()!;
+        (await stuClient.PostAsJsonAsync("/api/v1/auth/mfa/enable", new { code = TotpHelper.ComputeCode(oldSecret, DateTime.UtcNow) })).EnsureSuccessStatusCode();
+
+        // Admin cannot refuse MFA; SuperAdmin must pass X-Reauth-Token
+        Assert.Equal(HttpStatusCode.Forbidden, (await admClient.PostAsJsonAsync($"/api/v1/security/2fa/users/{stuUser.UserId}/refuse", new { reason = "nope" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await supClient.PostAsJsonAsync($"/api/v1/security/2fa/users/{stuUser.UserId}/refuse", new { reason = "missing reauth" })).StatusCode);
+
+        var reauthResp = await supClient.PostAsJsonAsync("/api/v1/auth/reauthenticate", new
+        {
+            password = StrongPassword,
+            code = TotpHelper.ComputeCode(supSecret, DateTime.UtcNow)
+        });
+        reauthResp.EnsureSuccessStatusCode();
+        var reauthToken = (await reauthResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("reauthToken").GetString()!;
+
+        const string refuseReason = "Suspected device compromise — create a new authenticator.";
+        var refuseReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/security/2fa/users/{stuUser.UserId}/refuse")
+        {
+            Content = JsonContent.Create(new { reason = refuseReason })
+        };
+        refuseReq.Headers.Add("X-Reauth-Token", reauthToken);
+        var refuseResp = await supClient.SendAsync(refuseReq);
+        refuseResp.EnsureSuccessStatusCode();
+
+        // Active session is revoked immediately
+        Assert.Equal(HttpStatusCode.Unauthorized, (await stuClient.GetAsync("/api/v1/auth/me")).StatusCode);
+
+        // Next login for this normally optional Student MUST force fresh enrollment with refusal reason (no JWT!)
+        var reLogin = await anon.PostAsJsonAsync("/api/v1/auth/login", new { email = stuUser.Email, password = StrongPassword });
+        Assert.Equal(HttpStatusCode.Unauthorized, reLogin.StatusCode);
+        var body = await reLogin.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("MFA_ENROLLMENT_REQUIRED", body.GetProperty("message").GetString());
+        Assert.True(body.GetProperty("mfaReenrollmentRequired").GetBoolean());
+        Assert.Equal(refuseReason, body.GetProperty("mfaRejectedReason").GetString());
+        var enrollTok = body.GetProperty("mfaChallengeToken").GetString()!;
+
+        // 2FA directory exposes re-enrollment flag & reason without exposing secrets
+        var dirJson = await supClient.GetStringAsync($"/api/v1/security/2fa/users?search={Uri.EscapeDataString(stuUser.UserId)}");
+        Assert.Contains("\"mfaReenrollmentRequired\":true", dirJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("mfaSecret", dirJson, StringComparison.OrdinalIgnoreCase);
+
+        // Student enrolls a brand-new TOTP setup -> flag & reason cleared, authenticated session returned
+        var enrollStart = await (await anon.PostAsJsonAsync("/api/v1/auth/mfa/enroll/start", new { mfaChallengeToken = enrollTok })).Content.ReadFromJsonAsync<JsonElement>();
+        var newSecret = enrollStart.GetProperty("secret").GetString()!;
+        Assert.NotEqual(oldSecret, newSecret);
+        var confirmResp = await anon.PostAsJsonAsync("/api/v1/auth/mfa/enroll/confirm", new
+        {
+            mfaChallengeToken = enrollTok,
+            code = TotpHelper.ComputeCode(newSecret, DateTime.UtcNow)
+        });
+        confirmResp.EnsureSuccessStatusCode();
+        var confirmed = await confirmResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(confirmed.GetProperty("user").GetProperty("mfaReenrollmentRequired").GetBoolean());
+        Assert.True(confirmed.GetProperty("user").GetProperty("mfaEnabled").GetBoolean());
+    }
 }

@@ -81,7 +81,7 @@ public sealed class AuthPermissionAuthorizationService : IPermissionAuthorizatio
 
     public async Task<bool> RequiresMandatoryMfaAsync(User user, CancellationToken ct = default)
     {
-        if (user.Role == UserRole.SuperAdmin)
+        if (user.Role == UserRole.SuperAdmin || user.MfaReenrollmentRequired)
             return true;
 
         if (user.Role == UserRole.Admin)

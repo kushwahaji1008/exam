@@ -22,6 +22,7 @@ namespace ExamService.Models
         public string CourseId { get; set; } = string.Empty;
         public string ExamSeriesId { get; set; } = string.Empty;
         public string? ExamSeriesSectionId { get; set; }
+        public bool IsFreePreview { get; set; } = false;
 
         [Required]
         public string Title { get; set; } = string.Empty;
@@ -149,6 +150,7 @@ namespace ExamService.Models
         public string CourseId { get; set; } = string.Empty;
         public string? ExamSeriesId { get; set; }
         public string? ExamSeriesSectionId { get; set; }
+        public bool IsFreePreview { get; set; } = false;
 
         [Required]
         public string Title { get; set; } = string.Empty;
@@ -246,6 +248,7 @@ namespace ExamService.Models
         public string CourseId { get; set; } = string.Empty;
         public string ExamSeriesId { get; set; } = string.Empty;
         public string? ExamSeriesSectionId { get; set; }
+        public bool IsFreePreview { get; set; } = false;
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public string ThumbnailUrl { get; set; } = string.Empty;
@@ -390,6 +393,7 @@ namespace ExamService.Models
         public string CourseId { get; set; } = string.Empty;
         public string? ExamSeriesId { get; set; }
         public string? ExamSeriesSectionId { get; set; }
+        public bool IsFreePreview { get; set; } = false;
         [Required]
         public string Title { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;

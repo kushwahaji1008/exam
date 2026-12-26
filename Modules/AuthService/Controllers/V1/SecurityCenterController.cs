@@ -110,7 +110,7 @@ public sealed class SecurityCenterController : ControllerBase
     {
         var users = await _mongoDb.Users
             .Find(u => !u.IsDeleted)
-            .Project(u => new { u.UserId, u.Role, u.MfaEnabled, u.AssignedRoleIds })
+            .Project(u => new { u.UserId, u.Role, u.MfaEnabled, u.MfaReenrollmentRequired, u.AssignedRoleIds })
             .ToListAsync(ct);
 
         var mandatoryRoleIds = (await _mongoDb.Roles.Find(r => r.RequireMfa).Project(r => r.Id).ToListAsync(ct))
@@ -146,13 +146,14 @@ public sealed class SecurityCenterController : ControllerBase
             e => (e.EventType == "MfaFailed" || e.EventType == "MfaReplayBlocked" || e.EventType == "MfaEmailOtpFailed") && e.Timestamp >= since7d,
             cancellationToken: ct);
         var recoveryEvents7d = await _mongoDb.SecurityEvents.CountDocumentsAsync(
-            e => (e.EventType == "MfaRecoveryCodeUsed" || e.EventType == "MfaRecoveryCodesRegenerated" || e.EventType == "MfaResetByAdmin") && e.Timestamp >= since7d,
+            e => (e.EventType == "MfaRecoveryCodeUsed" || e.EventType == "MfaRecoveryCodesRegenerated" || e.EventType == "MfaResetByAdmin" || e.EventType == "MfaRefusedBySuperAdmin") && e.Timestamp >= since7d,
             cancellationToken: ct);
 
         return Ok(new
         {
             totalUsers = users.Count,
             totalEnabled = users.Count(u => u.MfaEnabled),
+            pendingReenrollment = users.Count(u => u.MfaReenrollmentRequired),
             adoptionPct = users.Count > 0 ? Math.Round(users.Count(u => u.MfaEnabled) * 100.0 / users.Count, 1) : 0,
             enforceAdminMfa = policy.EnforceAdminMfa,
             superAdminTotal = superAdmins,
@@ -207,6 +208,9 @@ public sealed class SecurityCenterController : ControllerBase
                 u.MfaMethod,
                 u.MfaEnrolledAtUtc,
                 u.MfaLastVerifiedAtUtc,
+                u.MfaReenrollmentRequired,
+                u.MfaRejectedReason,
+                u.MfaRejectedAtUtc,
                 u.AssignedRoleIds,
                 RecoveryCodesRemaining = (u.MfaRecoveryCodeHashes != null ? u.MfaRecoveryCodeHashes.Count : 0) + (u.MfaRecoveryCodes != null ? u.MfaRecoveryCodes.Count : 0)
             })
@@ -224,7 +228,11 @@ public sealed class SecurityCenterController : ControllerBase
             Role = u.Role.ToString(),
             u.IsActive,
             u.MfaEnabled,
+            u.MfaReenrollmentRequired,
+            u.MfaRejectedReason,
+            u.MfaRejectedAtUtc,
             MfaMandatory = u.Role == UserRole.SuperAdmin ||
+                           u.MfaReenrollmentRequired ||
                            (u.Role == UserRole.Admin && policy.EnforceAdminMfa) ||
                            (u.AssignedRoleIds != null && u.AssignedRoleIds.Any(id => mandatoryRoleIds.Contains(id))),
             u.MfaMethod,
@@ -246,6 +254,19 @@ public sealed class SecurityCenterController : ControllerBase
         var ok = await _userService.ResetUserMfaAsync(userId, GetActorId());
         return ok
             ? Ok(new { message = "2FA reset completed. User sessions revoked; privileged roles must re-enroll on next login." })
+            : NotFound(new { message = "User not found." });
+    }
+
+    [HttpPost("2fa/users/{userId}/refuse")]
+    [Authorize(Roles = "SuperAdmin")]
+    public async Task<IActionResult> RefuseUserMfa(string userId, [FromBody] RefuseMfaRequest? request = null)
+    {
+        var reauthFail = await RequireReauthAsync();
+        if (reauthFail != null) return reauthFail;
+
+        var ok = await _userService.RefuseUserMfaAsync(userId, GetActorId() ?? "SYSTEM", request?.Reason);
+        return ok
+            ? Ok(new { message = "2FA refused. All sessions revoked — user must create a new 2FA setup on their next login." })
             : NotFound(new { message = "User not found." });
     }
 

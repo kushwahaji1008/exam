@@ -85,6 +85,8 @@ namespace AuthService.Controllers.V1
                         message = "MFA_ENROLLMENT_REQUIRED",
                         requiresMfa = true,
                         requiresMfaEnrollment = true,
+                        mfaReenrollmentRequired = userDto.MfaReenrollmentRequired,
+                        mfaRejectedReason = userDto.MfaRejectedReason,
                         mfaStatus = "enrollment_required",
                         userId = userDto.UserId,
                         mfaChallengeToken = enrollToken,
