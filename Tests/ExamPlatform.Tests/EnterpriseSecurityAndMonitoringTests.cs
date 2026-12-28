@@ -550,4 +550,63 @@ public class EnterpriseSecurityAndMonitoringTests : IClassFixture<ExamApiFactory
         Assert.False(confirmed.GetProperty("user").GetProperty("mfaReenrollmentRequired").GetBoolean());
         Assert.True(confirmed.GetProperty("user").GetProperty("mfaEnabled").GetBoolean());
     }
+
+    [Fact]
+    public async Task AndroidStudentClientHeader_BlocksNonStudentsAcrossAuthAndApis_AllowsStudents()
+    {
+        var supUser = await SeedUserAsync("and_sup", UserRole.SuperAdmin);
+        var admUser = await SeedUserAsync("and_adm", UserRole.Admin);
+        var tchUser = await SeedUserAsync("and_tch", UserRole.Teacher);
+        var stuUser = await SeedUserAsync("and_stu", UserRole.Student);
+
+        // Non-student login from Android client is rejected with 403 STUDENT_ONLY_CLIENT (no JWT / no MFA challenge)
+        var androidAnon = _factory.CreateClient();
+        androidAnon.DefaultRequestHeaders.Add("X-Client-App", "android-student");
+
+        foreach (var blocked in new[] { supUser, admUser, tchUser })
+        {
+            var resp = await androidAnon.PostAsJsonAsync("/api/v1/auth/login", new { email = blocked.Email, password = StrongPassword });
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+            var body = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("STUDENT_ONLY_CLIENT", body.GetProperty("code").GetString());
+        }
+
+        // Non-student registration from Android client is rejected
+        var badReg = await androidAnon.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            email = $"bad_reg_{Guid.NewGuid():N}@secverify.example.com",
+            userName = $"badreg_{Guid.NewGuid():N}"[..16],
+            password = StrongPassword,
+            confirmPassword = StrongPassword,
+            fullName = "Blocked Teacher",
+            role = (int)UserRole.Teacher
+        });
+        Assert.Equal(HttpStatusCode.Forbidden, badReg.StatusCode);
+
+        // Even a web-issued Teacher JWT & refresh token cannot be used with X-Client-App: android-student
+        var webTchLogin = await (await _factory.CreateClient().PostAsJsonAsync("/api/v1/auth/login", new { email = tchUser.Email, password = StrongPassword })).Content.ReadFromJsonAsync<JsonElement>();
+        var tchToken = webTchLogin.GetProperty("token").GetString()!;
+        var tchRefresh = webTchLogin.GetProperty("refreshToken").GetString()!;
+
+        var androidWithTchJwt = _factory.CreateClient();
+        androidWithTchJwt.DefaultRequestHeaders.Add("X-Client-App", "android-student");
+        androidWithTchJwt.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tchToken);
+        Assert.Equal(HttpStatusCode.Forbidden, (await androidWithTchJwt.GetAsync("/api/v1/auth/me")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await androidAnon.PostAsJsonAsync("/api/v1/auth/refresh-token", new { token = tchToken, refreshToken = tchRefresh })).StatusCode);
+
+        // Student logs in and accesses /auth/me & /refresh-token normally from Android client
+        var stuLoginResp = await androidAnon.PostAsJsonAsync("/api/v1/auth/login", new { email = stuUser.Email, password = StrongPassword });
+        stuLoginResp.EnsureSuccessStatusCode();
+        var stuBody = await stuLoginResp.Content.ReadFromJsonAsync<JsonElement>();
+        var stuToken = stuBody.GetProperty("token").GetString()!;
+        var stuRefresh = stuBody.GetProperty("refreshToken").GetString()!;
+
+        var androidStu = _factory.CreateClient();
+        androidStu.DefaultRequestHeaders.Add("X-Client-App", "android-student");
+        androidStu.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", stuToken);
+        (await androidStu.GetAsync("/api/v1/auth/me")).EnsureSuccessStatusCode();
+
+        var stuRefResp = await androidAnon.PostAsJsonAsync("/api/v1/auth/refresh-token", new { token = stuToken, refreshToken = stuRefresh });
+        stuRefResp.EnsureSuccessStatusCode();
+    }
 }

@@ -20,7 +20,7 @@ var builder = WebApplication.CreateBuilder(args);
 // CORS CONFIGURATION
 // ==========================================
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
-    ?? new[] { "http://localhost:3000", "https://exam.rnsoft.in", "https://exam-solution-pi.vercel.app" }; // Default allowed origins
+    ?? new[] { "http://localhost:3000","", "https://exam.rnsoft.in", "https://exam-solution-pi.vercel.app" }; // Default allowed origins
 
 builder.Services.AddCors(options =>
 {
@@ -265,6 +265,25 @@ app.UseMiddleware<TrafficMonitoringMiddleware>();
 app.UseMiddleware<DistributedRateLimitingMiddleware>();
 
 app.UseAuthentication();
+// Enforce student-only access when requests identify as the native Android Student app.
+app.Use(async (context, next) =>
+{
+    var clientApp = context.Request.Headers["X-Client-App"].ToString()?.Trim();
+    if (string.Equals(clientApp, "android-student", StringComparison.OrdinalIgnoreCase) &&
+        context.User.Identity?.IsAuthenticated == true &&
+        !context.User.IsInRole("Student"))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsJsonAsync(new
+        {
+            message = "This Android app is for students only. Teachers and Admins must sign in on the web portal.",
+            code = "STUDENT_ONLY_CLIENT"
+        });
+        return;
+    }
+    await next();
+});
 app.UseAuthorization();
 
 app.MapControllers();

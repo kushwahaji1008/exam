@@ -502,7 +502,7 @@ namespace AuthService.Services
         // ==========================================
         // 2. LOGIN & LOGOUT
         // ==========================================
-        public async Task<(bool Success, string Message, string Token, string RefreshToken, UserDto? User)> LoginAsync(LoginRequest request)
+        public async Task<(bool Success, string Message, string Token, string RefreshToken, UserDto? User)> LoginAsync(LoginRequest request, bool studentOnlyClient = false)
         {
             var normalizedEmail = IdentityDomainRules.NormalizeIdentifier(request.Email);
             var user = await FindActiveUserByEmailAsync(request.Email);
@@ -538,6 +538,12 @@ namespace AuthService.Services
             if (user.RequiresPasswordReset)
             {
                 return (false, "Password reset is required before logging in. Please reset your password.", string.Empty, string.Empty, null);
+            }
+            if (studentOnlyClient && user.Role != UserRole.Student)
+            {
+                if (_auditService != null)
+                    await _auditService.LogSecurityEventAsync(user.UserId, "AndroidNonStudentBlocked", "Warning", $"Blocked non-student role ({user.Role}) from signing in via android-student client.");
+                return (false, "STUDENT_ONLY_CLIENT", string.Empty, string.Empty, null);
             }
 
             if (user.MfaEnabled)
@@ -729,7 +735,7 @@ namespace AuthService.Services
             return (true, "Password changed successfully.");
         }
 
-        public async Task<(bool Success, string Message, string Token, string RefreshToken, UserDto? User)> RefreshTokenAsync(RefreshTokenRequest request)
+        public async Task<(bool Success, string Message, string Token, string RefreshToken, UserDto? User)> RefreshTokenAsync(RefreshTokenRequest request, bool studentOnlyClient = false)
         {
             if (string.IsNullOrWhiteSpace(request.RefreshToken))
                 return (false, "Refresh token is required.", string.Empty, string.Empty, null);
@@ -750,6 +756,9 @@ namespace AuthService.Services
 
             if (!user.IsActive || !user.IsApproved || user.RequiresPasswordReset || (user.IsLocked && user.LockoutEnd > DateTime.UtcNow))
                 return (false, "Account is not eligible to refresh tokens.", string.Empty, string.Empty, null);
+
+            if (studentOnlyClient && user.Role != UserRole.Student)
+                return (false, "STUDENT_ONLY_CLIENT", string.Empty, string.Empty, null);
 
             if (!user.MfaEnabled && await IsMandatoryMfaAsync(user))
                 return (false, "MFA_ENROLLMENT_REQUIRED", string.Empty, string.Empty, null);

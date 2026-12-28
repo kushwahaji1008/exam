@@ -36,6 +36,15 @@ namespace AuthService.Controllers.V1
 
         private string? GetClientIp() => HttpContext?.Connection?.RemoteIpAddress?.ToString();
         private string? GetUserAgent() => Request?.Headers["User-Agent"].ToString();
+        private bool IsAndroidStudentClient() =>
+            string.Equals(Request?.Headers["X-Client-App"].ToString()?.Trim(), "android-student", StringComparison.OrdinalIgnoreCase);
+
+        private IActionResult StudentOnlyForbidden() =>
+            StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                message = "This Android app is for students only. Teachers, Admins, and SuperAdmins must sign in on the web portal.",
+                code = "STUDENT_ONLY_CLIENT"
+            });
 
         // Helper to extract User ID from claims
         private string? GetCurrentUserId() =>
@@ -50,6 +59,8 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> Register([FromBody] RegisterRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
+            if (IsAndroidStudentClient() && request.Role != UserRole.Student)
+                return StudentOnlyForbidden();
             var (success, message) = await _authService.RegisterAsync(request);
             return success ? Ok(new { message }) : BadRequest(new { message });
         }
@@ -59,9 +70,11 @@ namespace AuthService.Controllers.V1
         public async Task<IActionResult> Login([FromBody] LoginRequest request)
         {
             if (!ModelState.IsValid) return BadRequest(ModelState);
-            var (success, message, token, refreshToken, userDto) = await _authService.LoginAsync(request);
+            var (success, message, token, refreshToken, userDto) = await _authService.LoginAsync(request, IsAndroidStudentClient());
             if (!success)
             {
+                if (message == "STUDENT_ONLY_CLIENT")
+                    return StudentOnlyForbidden();
                 if (message == "MFA_REQUIRED" && userDto != null)
                 {
                     var challengeToken = await _authService.CreatePersistedMfaChallengeAsync(userDto.UserId, "Verify", GetClientIp(), TimeSpan.FromMinutes(5));
@@ -146,8 +159,12 @@ namespace AuthService.Controllers.V1
         [EnableRateLimiting("auth")]
         public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenRequest request)
         {
-            var (success, message, token, refreshToken, user) = await _authService.RefreshTokenAsync(request);
-            if (!success) return Unauthorized(new { message });
+            var (success, message, token, refreshToken, user) = await _authService.RefreshTokenAsync(request, IsAndroidStudentClient());
+            if (!success)
+            {
+                if (message == "STUDENT_ONLY_CLIENT") return StudentOnlyForbidden();
+                return Unauthorized(new { message });
+            }
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = user! });
         }
 
@@ -543,6 +560,8 @@ namespace AuthService.Controllers.V1
             var (success, message, token, refreshToken, userDto, recoveryCodes) =
                 await _authService.ConfirmMandatoryMfaEnrollmentAsync(request.MfaChallengeToken, request.Code, GetClientIp(), GetUserAgent());
             if (!success) return Unauthorized(new { message });
+            if (IsAndroidStudentClient() && userDto != null && userDto.Role != UserRole.Student)
+                return StudentOnlyForbidden();
             return Ok(new
             {
                 message,
@@ -586,6 +605,8 @@ namespace AuthService.Controllers.V1
                 await _authService.MfaChallengeAsync(request.UserId, request.Code, request.MfaChallengeToken, GetClientIp(), GetUserAgent());
 
             if (!success) return Unauthorized(new { message });
+            if (IsAndroidStudentClient() && userDto != null && userDto.Role != UserRole.Student)
+                return StudentOnlyForbidden();
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
         }
 
@@ -606,6 +627,8 @@ namespace AuthService.Controllers.V1
             var (success, message, token, refreshToken, userDto) =
                 await _authService.VerifyEmailMfaOtpAsync(request.MfaChallengeToken, request.Code, GetClientIp(), GetUserAgent());
             if (!success) return Unauthorized(new { message });
+            if (IsAndroidStudentClient() && userDto != null && userDto.Role != UserRole.Student)
+                return StudentOnlyForbidden();
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
         }
 
@@ -643,6 +666,8 @@ namespace AuthService.Controllers.V1
                 await _authService.VerifyRecoveryCodeAsync(request.UserId, request.Code, request.MfaChallengeToken, GetClientIp(), GetUserAgent());
 
             if (!success) return Unauthorized(new { message });
+            if (IsAndroidStudentClient() && userDto != null && userDto.Role != UserRole.Student)
+                return StudentOnlyForbidden();
             return Ok(new LoginResponse { Token = token, RefreshToken = refreshToken, User = userDto! });
         }
 
